@@ -25,6 +25,12 @@
   <img src="https://img.shields.io/badge/License-MIT-green" alt="License">
 </p>
 
+## 界面预览
+
+| 主界面总览 | Ryzen SMU 调节 |
+| :---: | :---: |
+| <img src="Doc/MainR.png" alt="JiaoLong Control-Forge 主界面" width="440" /> | <img src="Doc/SMU.png" alt="Ryzen SMU 调节" width="440" /> |
+
 ---
 
 ## 下载与安装
@@ -120,12 +126,6 @@ dotnet build JiaoLongControl.sln -p:Platform=x64
 # 发布
 dotnet publish JiaoLongControl/JiaoLongControl.csproj -c Release
 ```
-
-原版截图预览：
-
-<p align="center">
-  <img src="Doc/Main.png" alt="原版主界面" width="760" />
-</p>
 
 </details>
 
