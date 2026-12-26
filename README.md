@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="Doc/Main.png" alt="主界面" width="800" />
+  <img src="Doc/MainR.png" alt="主界面" width="800" />
 </p>
 
 <p align="center">
