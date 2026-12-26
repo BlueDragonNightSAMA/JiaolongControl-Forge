@@ -320,6 +320,8 @@ fn start_with_mode(config: FanConfig, initial_manual_speed: Option<u8>) -> Resul
             let mut last_applied: Option<(u8, u8)> = None;
             let mut smoothed_cpu: Option<f64> = None;
             let mut smoothed_gpu: Option<f64> = None;
+            let mut cpu_temp_reader = crate::modules::oem::MiValueReader::default();
+            let mut last_nvidia_smi_fallback: Option<std::time::Instant> = None;
             while worker_running.load(Ordering::Relaxed) {
                 let config = worker_config
                     .read()
@@ -330,13 +332,23 @@ fn start_with_mode(config: FanConfig, initial_manual_speed: Option<u8>) -> Resul
                     .map(|speed| *speed)
                     .unwrap_or(None);
                 let targets = if let Some(speed) = manual {
+                    cpu_temp_reader.stop();
                     Some((speed, speed))
                 } else {
-                    let cpu_temp = crate::modules::oem::get_oem_value(22)
-                        .ok()
+                    let cpu_temp = cpu_temp_reader
+                        .read(22)
                         .filter(|value| (20..=120).contains(value))
                         .map(f64::from);
-                    let gpu_temp = read_nvidia_temperature();
+                    let gpu_temp = crate::modules::nvapi::read_gpu_temperature_c(0).or_else(|| {
+                        let due = last_nvidia_smi_fallback
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(5));
+                        if due {
+                            last_nvidia_smi_fallback = Some(std::time::Instant::now());
+                            read_nvidia_temperature()
+                        } else {
+                            None
+                        }
+                    });
                     smoothed_cpu = smooth_temperature(smoothed_cpu, cpu_temp);
                     smoothed_gpu = smooth_temperature(smoothed_gpu, gpu_temp);
                     smoothed_cpu.map(|temp| {

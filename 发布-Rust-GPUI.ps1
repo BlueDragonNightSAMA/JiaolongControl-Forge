@@ -40,19 +40,6 @@ foreach ($assetName in @("logo_icon.png", "logo.ico", "bg_minimal.jpg", "bg_wate
     }
 }
 
-$dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
-if (-not $dotnet) {
-    throw "CPU 电压与封装功耗遥测需要 .NET SDK 8 来打包传感器模块。请安装 .NET 8 SDK 后重新运行。"
-}
-$sensorProject = Join-Path $rustProject "sensor-bridge\JiaoLongSensorBridge.csproj"
-$sensorOutput = Join-Path $rustProject "target\sensor-bridge-publish"
-& $dotnet.Source publish $sensorProject --configuration Release --runtime win-x64 --self-contained true --output $sensorOutput
-if ($LASTEXITCODE -ne 0) {
-    throw "CPU 传感器模块打包失败"
-}
-Copy-Item -LiteralPath (Join-Path $sensorOutput "JiaoLongSensorBridge.exe") -Destination $Output
-Copy-Item -LiteralPath (Join-Path $rustProject "sensor-bridge\NOTICE.txt") -Destination (Join-Path $Output "THIRD-PARTY-NOTICES.txt")
-
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "JiaoLongControl\Drivers\Blding\JiaoLongDriver64.dll") -Destination (Join-Path $Output "Drivers\Blding")
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "JiaoLongControl\Drivers\Blding\JiaoLongDriver64.sys") -Destination (Join-Path $Output "Drivers\Blding")
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "JiaoLongControl\Drivers\PawnIO\PawnIO.LICENSE.txt") -Destination (Join-Path $Output "Drivers\PawnIO")
@@ -65,7 +52,7 @@ $usage = @(
     "Boot startup: JiaoLongControl-Forge.exe --boot",
     "",
     "Config: config\rust-controlforge.json (generated automatically on first run).",
-    "CPU sensor bridge JiaoLongSensorBridge.exe supplies voltage, temperature and package power telemetry.",
+    "Pure native Rust runtime (COM WMI + NVML + NVAPI + WinRT, no .NET/C# bridge required).",
     "Ryzen SMU & Curve Optimizer require PawnIO from https://pawnio.eu/",
     "Fan control may require administrator rights.",
     "",

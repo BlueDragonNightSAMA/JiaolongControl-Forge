@@ -43,17 +43,82 @@ struct PawnIo {
 
 unsafe impl Send for PawnIo {}
 
-pub fn is_pawnio_installed() -> bool {
-    if !cfg!(target_os = "windows") {
-        return false;
+#[cfg(target_os = "windows")]
+fn reg_key_exists(sub_key: &str) -> bool {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
     }
-    let has_dll = pawnio_candidates().into_iter().any(|path| path.is_file());
-    let has_service = crate::modules::background_command("reg.exe")
-        .args(["query", r"HKLM\SYSTEM\CurrentControlSet\Services\PawnIO"])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
-    has_dll && has_service
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    let wide: Vec<u16> = sub_key.encode_utf16().chain(Some(0)).collect();
+    let mut handle: isize = 0;
+    let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, KEY_READ, &mut handle) };
+    if status == 0 {
+        unsafe { RegCloseKey(handle) };
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn reg_read_string(sub_key: &str, value_name: &str) -> Option<String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    let sub: Vec<u16> = sub_key.encode_utf16().chain(Some(0)).collect();
+    let val: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 260];
+    let mut byte_len = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut byte_len,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let units = (byte_len as usize / 2).min(buf.len());
+    let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+    Some(String::from_utf16_lossy(&buf[..end]).trim().to_owned())
+}
+
+pub fn is_pawnio_installed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let has_dll = pawnio_candidates().into_iter().any(|path| path.is_file());
+        let has_service = reg_key_exists(r"SYSTEM\CurrentControlSet\Services\PawnIO");
+        has_dll && has_service
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
 }
 
 fn pawnio_candidates() -> Vec<PathBuf> {
@@ -63,20 +128,12 @@ fn pawnio_candidates() -> Vec<PathBuf> {
             candidates.push(dir.join("Drivers").join("PawnIO").join("PawnIOLib.dll"));
         }
     }
-    if let Ok(output) = crate::modules::background_command("reg.exe")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO",
-            "/v",
-            "InstallLocation",
-        ])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        if let Some(location) = text.lines().find_map(|line| {
-            line.split_once("REG_SZ")
-                .map(|(_, value)| value.trim().to_owned())
-        }) {
+    #[cfg(target_os = "windows")]
+    if let Some(location) = reg_read_string(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO",
+        "InstallLocation",
+    ) {
+        if !location.is_empty() {
             candidates.push(PathBuf::from(location).join("PawnIOLib.dll"));
         }
     }
@@ -198,28 +255,21 @@ enum Family {
 }
 
 fn family() -> Family {
-    let identifier = crate::modules::background_command("reg.exe")
-        .args([
-            "query",
-            r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-            "/v",
+    #[cfg(target_os = "windows")]
+    let (identifier, brand) = (
+        reg_read_string(
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
             "Identifier",
-        ])
-        .output()
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
-        .unwrap_or_default();
-    let brand = crate::modules::background_command("reg.exe")
-        .args([
-            "query",
-            r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-            "/v",
+        )
+        .unwrap_or_default(),
+        reg_read_string(
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
             "ProcessorNameString",
-        ])
-        .output()
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
-        .unwrap_or_default();
+        )
+        .unwrap_or_default(),
+    );
+    #[cfg(not(target_os = "windows"))]
+    let (identifier, brand) = (String::new(), String::new());
     if identifier.contains("Family 25 Model 80")
         || identifier.contains("Family 23 Model 60")
         || identifier.contains("Family 23 Model 68")
@@ -308,7 +358,11 @@ fn send(cmd: u32, arg: u32, mp1: bool, label: &str) -> Result<(), String> {
     })
 }
 
+pub const MIN_CURVE_OPTIMIZER: i32 = -100;
+pub const MAX_CURVE_OPTIMIZER: i32 = 100;
+
 pub fn set_curve_optimizer_all(value: i32) -> Result<(), String> {
+    let value = value.clamp(MIN_CURVE_OPTIMIZER, MAX_CURVE_OPTIMIZER);
     let arg = (value as u32) & 0xFFFFF;
     match family() {
         Family::Fp6 => send(0x55, arg, true, "Curve Optimizer 全核")
@@ -321,6 +375,7 @@ pub fn set_curve_optimizer_all(value: i32) -> Result<(), String> {
 }
 
 pub fn set_curve_optimizer_per_core(core: u32, value: i32) -> Result<(), String> {
+    let value = value.clamp(MIN_CURVE_OPTIMIZER, MAX_CURVE_OPTIMIZER);
     let arg = (core << 20) | ((value as u32) & 0xFFFFF);
     match family() {
         Family::Fp6 => send(0x54, arg, true, "Curve Optimizer 分核")

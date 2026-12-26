@@ -102,6 +102,40 @@ const ID_GET_ALL_CLOCK_FREQUENCIES: u32 = 0xDCB6_16C3;
 const ID_GET_ARCH_INFO: u32 = 0xD826_5D24;
 const ID_GET_VOLTAGE_BOOST: u32 = 0x9DF2_3CA1;
 const ID_SET_VOLTAGE_BOOST: u32 = 0xB930_6D9B;
+const ID_GET_THERMAL_SETTINGS: u32 = 0xE364_0A56;
+const THERMAL_SETTINGS_SIZE: usize = 68;
+const NVAPI_THERMAL_TARGET_ALL: u32 = 15;
+const NVAPI_THERMAL_TARGET_GPU: i32 = 1;
+
+pub fn read_gpu_temperature_c(gpu_index: u32) -> Option<f64> {
+    type GetThermalSettings = unsafe extern "C" fn(*mut c_void, u32, *mut c_void) -> i32;
+    with_nvapi(|api| {
+        let (gpu, _) = physical_gpu(api, gpu_index as usize)?;
+        let get_thermal: GetThermalSettings = api.function(ID_GET_THERMAL_SETTINGS)?;
+        let mut bytes = vec![0u8; THERMAL_SETTINGS_SIZE];
+        let version = (THERMAL_SETTINGS_SIZE as u32) | (2 << 16);
+        bytes[..4].copy_from_slice(&version.to_le_bytes());
+        let status = unsafe {
+            get_thermal(gpu, NVAPI_THERMAL_TARGET_ALL, bytes.as_mut_ptr().cast())
+        };
+        check_status(status, "NvAPI_GPU_GetThermalSettings")?;
+        let count = read_u32(&bytes, 4)?.min(3) as usize;
+        let mut fallback = None;
+        for i in 0..count {
+            let base = 8 + i * 20;
+            let temp = read_i32(&bytes, base + 12)?;
+            let target = read_i32(&bytes, base + 16)?;
+            if (0..=150).contains(&temp) {
+                if target == NVAPI_THERMAL_TARGET_GPU {
+                    return Ok(f64::from(temp));
+                }
+                fallback.get_or_insert(f64::from(temp));
+            }
+        }
+        fallback.ok_or_else(|| "未读到有效 GPU 温度".into())
+    })
+    .ok()
+}
 
 const DEFAULT_OFFSET_RANGE_KHZ: i32 = 1_000_000;
 const CLOCK_DOMAIN_GRAPHICS: u32 = 0;
@@ -775,5 +809,19 @@ mod tests {
         assert_eq!(uniform_core_offset(&[0, 25, 25, 25]), 25);
         assert_eq!(uniform_core_offset(&[0, 25, 20, 25]), 0);
         assert_eq!(uniform_core_offset(&[0]), 0);
+    }
+
+    #[test]
+    fn nvapi_thermal_settings_version_matches_v2_size() {
+        assert_eq!(THERMAL_SETTINGS_SIZE, 68);
+        assert_eq!((THERMAL_SETTINGS_SIZE as u32) | (2 << 16), 0x0002_0044);
+    }
+
+    #[test]
+    fn nvapi_reads_live_gpu_temperature_when_available() {
+        if let Some(temp) = read_gpu_temperature_c(0) {
+            eprintln!("NVAPI GPU temp: {temp} °C");
+            assert!((10.0..=120.0).contains(&temp));
+        }
     }
 }

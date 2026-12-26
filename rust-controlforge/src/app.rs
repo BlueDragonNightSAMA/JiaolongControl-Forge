@@ -220,7 +220,54 @@ impl Render for OsdOverlay {
         let base_opacity = (self.opacity.clamp(30, 100) as f32) / 100.0;
         let eased = self.progress.clamp(0.0, 1.0);
         let slide_dir = if self.slide_from_top { -1.0 } else { 1.0 };
-        let slide_y = (1.0 - eased) * slide_dir * 20.0 * scale;
+        let slide_y = (1.0 - eased) * slide_dir * 18.0 * scale;
+        let ribbon_w = 480.0 * scale;
+        let ribbon_h = 88.0 * scale;
+        let tip = 26.0 * scale;
+        let accent_color = rgb(self.accent);
+        let (bar_fill_ratio, bar_label) = match self.interaction {
+            OsdInteraction::Volume { percent, muted } => (
+                if muted { 0.0 } else { percent as f32 / 100.0 },
+                if muted {
+                    "MUTE".to_owned()
+                } else {
+                    format!("{percent}%")
+                },
+            ),
+            OsdInteraction::Keyboard { level } => (
+                level.min(3) as f32 / 3.0,
+                format!("LV {}/3", level.min(3)),
+            ),
+            OsdInteraction::Media { playing } => (
+                if playing { 1.0 } else { 0.25 },
+                if playing {
+                    "PLAYING".to_owned()
+                } else {
+                    "PAUSED".to_owned()
+                },
+            ),
+            OsdInteraction::None => (1.0, "FORGE".to_owned()),
+        };
+        let ribbon_path = move |bounds: gpui::Bounds<gpui::Pixels>, inset: f32, stroke: Option<f32>| {
+            let x0 = bounds.origin.x + px(inset);
+            let x1 = bounds.origin.x + bounds.size.width - px(inset);
+            let y0 = bounds.origin.y + px(inset);
+            let y1 = bounds.origin.y + bounds.size.height - px(inset);
+            let ym = (y0 + y1) * 0.5;
+            let t = px((tip - inset * 0.65).max(8.0 * scale));
+            let mut pb = match stroke {
+                Some(w) => PathBuilder::stroke(px(w)),
+                None => PathBuilder::fill(),
+            };
+            pb.move_to(point(x0 + t, y0));
+            pb.line_to(point(x1 - t, y0));
+            pb.line_to(point(x1, ym));
+            pb.line_to(point(x1 - t, y1));
+            pb.line_to(point(x0 + t, y1));
+            pb.line_to(point(x0, ym));
+            pb.close();
+            pb.build().ok()
+        };
         div()
             .size_full()
             .flex()
@@ -230,65 +277,148 @@ impl Render for OsdOverlay {
                 div()
                     .relative()
                     .top(px(slide_y))
-                    .w(px(440.0 * scale))
-                    .h(px(96.0 * scale))
-                    .px(px(16.0 * scale))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0 * scale))
-                    .bg(rgb(0x151722))
-                    .border_1()
-                    .border_color(rgb(self.accent))
-                    .rounded_full()
+                    .w(px(ribbon_w))
+                    .h(px(ribbon_h))
                     .opacity(base_opacity * eased)
                     .child(
+                        // Divinity: Original Sin 2 inspired beveled hexagonal ribbon with pointed triangular end caps.
+                        gpui::canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                // Outer dark drop frame
+                                if let Some(path) = ribbon_path(bounds, 1.0 * scale, None) {
+                                    window.paint_path(path, gpui::rgba(0x0B0C10E8));
+                                }
+                                // Recessed metallic bronze/steel outer rim
+                                if let Some(path) = ribbon_path(bounds, 2.0 * scale, Some(2.4 * scale)) {
+                                    window.paint_path(path, gpui::rgba(0x9A8F80FF));
+                                }
+                                // Dark inner bevel background
+                                if let Some(path) = ribbon_path(bounds, 6.0 * scale, None) {
+                                    window.paint_path(path, gpui::rgba(0x111218F2));
+                                }
+                                // Crisp accent inner rim echoing active state
+                                if let Some(path) = ribbon_path(bounds, 6.5 * scale, Some(1.3 * scale)) {
+                                    let mut rim = accent_color;
+                                    rim.a = 0.78;
+                                    window.paint_path(path, rim);
+                                }
+                                // Top split accent rail (inspired by DOS2 armor/magic bar strip)
+                                let rail_left = bounds.origin.x + px(tip + 10.0 * scale);
+                                let rail_right = bounds.origin.x + bounds.size.width - px(tip + 10.0 * scale);
+                                let rail_w = (rail_right - rail_left).as_f32().max(0.0);
+                                let rail_y = bounds.origin.y + px(13.0 * scale);
+                                let rail_h = px(4.0 * scale);
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(point(rail_left, rail_y), Size::new(px(rail_w), rail_h)),
+                                    gpui::rgba(0x262934FF),
+                                ));
+                                let fill_w = (rail_w * bar_fill_ratio.clamp(0.0, 1.0)).max(0.0);
+                                if fill_w > 0.5 {
+                                    let half = (rail_w * 0.5).min(fill_w);
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(point(rail_left, rail_y), Size::new(px(half), rail_h)),
+                                        gpui::rgba(0xD8D4CEEE),
+                                    ));
+                                    if fill_w > half {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(rail_left + px(half), rail_y),
+                                                Size::new(px(fill_w - half), rail_h),
+                                            ),
+                                            accent_color,
+                                        ));
+                                    }
+                                }
+                                // Subtle divider notches across the rail
+                                for frac in [0.25_f32, 0.5, 0.75] {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(rail_left + px(rail_w * frac), rail_y),
+                                            Size::new(px(1.2 * scale), rail_h),
+                                        ),
+                                        gpui::rgba(0x0B0C10FF),
+                                    ));
+                                }
+                                // Bottom metallic thin highlight line
+                                let bot_y = bounds.origin.y + bounds.size.height - px(14.0 * scale);
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(point(rail_left, bot_y), Size::new(px(rail_w), px(1.5 * scale))),
+                                    gpui::rgba(0x9A8F8055),
+                                ));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
                         div()
+                            .relative()
+                            .size_full()
+                            .pl(px(tip + 14.0 * scale))
+                            .pr(px(tip + 14.0 * scale))
+                            .pt(px(20.0 * scale))
+                            .pb(px(16.0 * scale))
                             .flex()
                             .items_center()
-                            .gap(px(12.0 * scale))
-                            .child(
-                                img(brand::logo_icon_path())
-                                    .w(px(44.0 * scale))
-                                    .h(px(44.0 * scale))
-                                    .flex_shrink_0()
-                                    .object_fit(ObjectFit::Contain),
-                            )
+                            .justify_between()
+                            .gap(px(10.0 * scale))
                             .child(
                                 div()
-                                    .w(px(if matches!(
-                                        self.interaction,
-                                        OsdInteraction::Media { .. }
-                                    ) {
-                                        180.0 * scale
-                                    } else {
-                                        140.0 * scale
-                                    }))
-                                    .min_w_0()
-                                    .overflow_hidden()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(3.0 * scale))
+                                    .items_center()
+                                    .gap(px(10.0 * scale))
+                                    .min_w_0()
+                                    .flex_1()
                                     .child(
-                                        div()
-                                            .text_color(rgb(0xF5F5F7))
-                                            .text_size(px(13.0 * scale))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .line_clamp(1)
-                                            .text_ellipsis()
-                                            .child(self.title.clone()),
+                                        img(brand::logo_icon_path())
+                                            .w(px(34.0 * scale))
+                                            .h(px(34.0 * scale))
+                                            .flex_shrink_0()
+                                            .object_fit(ObjectFit::Contain),
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgb(0xA6A8B5))
-                                            .text_size(px(11.0 * scale))
-                                            .line_clamp(1)
-                                            .text_ellipsis()
-                                            .child(self.subtitle.clone()),
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0 * scale))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0 * scale))
+                                                    .child(
+                                                        div()
+                                                            .text_color(rgb(0xF6F2E9))
+                                                            .text_size(px(13.0 * scale))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .line_clamp(1)
+                                                            .text_ellipsis()
+                                                            .child(self.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_color(rgb(0xB8AE9E))
+                                                            .text_size(px(9.0 * scale))
+                                                            .child(bar_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(0xADA69B))
+                                                    .text_size(px(10.5 * scale))
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
+                                                    .child(self.subtitle.clone()),
+                                            ),
                                     ),
-                            ),
-                    )
-                    .child(controls),
+                            )
+                            .child(controls),
+                    ),
             )
     }
 }
@@ -320,7 +450,7 @@ impl OsdOverlay {
 
     fn update_volume_from_pointer(&mut self, pointer_x: f32) {
         if let OsdInteraction::Volume { percent, .. } = &mut self.interaction {
-            let track_left = 275.0 * self.scale;
+            let track_left = 320.0 * self.scale;
             let track_width = 84.0 * self.scale;
             *percent = (((pointer_x - track_left) / track_width) * 100.0)
                 .round()
@@ -1001,105 +1131,101 @@ impl ControlForgeApp {
             return;
         }
         self.media_session_polling = true;
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(500))
-                .await;
-            let should_query = this
-                .update(cx, |this, _| {
+        cx.spawn(async move |this, cx| {
+            let mut watcher: Option<crate::modules::media_session::MediaSessionWatcher> = None;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let Ok((keep_alive, need_watcher)) = this.update(cx, |this, _| {
                     if this.extreme_performance {
                         this.media_session_polling = false;
                         this.media_session_loading = false;
-                        return false;
+                        return (false, false);
                     }
-                    if this.media_session_loading {
-                        false
-                    } else {
-                        this.media_session_loading = true;
-                        true
-                    }
-                })
-                .unwrap_or(false);
-            if !should_query {
+                    let needed =
+                        (this.config.osd.enabled && this.config.osd.show_media) || this.page == Page::Osd;
+                    (true, needed)
+                }) else {
+                    break;
+                };
+                if !keep_alive {
+                    break;
+                }
+                if !need_watcher {
+                    watcher = None;
+                    continue;
+                }
+                if watcher.is_none() {
+                    watcher = Some(crate::modules::media_session::MediaSessionWatcher::start());
+                }
+                let update = watcher.as_ref().and_then(|w| w.try_next());
+                let Some(update) = update else {
+                    continue;
+                };
                 let keep_running = this
-                    .update(cx, |this, _| !this.extreme_performance)
+                    .update(cx, |this, cx| {
+                        if this.extreme_performance {
+                            this.media_session_polling = false;
+                            return false;
+                        }
+                        match update {
+                            crate::modules::media_session::MediaUpdate::Session(Some(session)) => {
+                                let key = format!(
+                                    "{}|{}|{}",
+                                    session.title, session.artist, session.source_app_id
+                                );
+                                let changed = this.last_media_key.as_ref() != Some(&key);
+                                this.last_media_key = Some(key);
+                                this.media_session_message = format!(
+                                    "{} · {} · {}",
+                                    session.title,
+                                    if session.artist.is_empty() {
+                                        "未知艺术家"
+                                    } else {
+                                        session.artist.as_str()
+                                    },
+                                    if session.playing {
+                                        "正在播放"
+                                    } else {
+                                        "已暂停"
+                                    }
+                                );
+                                this.media_session = Some(session.clone());
+                                if changed
+                                    && session.playing
+                                    && this.config.osd.enabled
+                                    && this.config.osd.show_media
+                                {
+                                    let artist = if session.artist.is_empty() {
+                                        "正在播放".to_owned()
+                                    } else {
+                                        session.artist.clone()
+                                    };
+                                    this.show_osd_media(
+                                        session.title.clone(),
+                                        artist,
+                                        session.playing,
+                                        cx,
+                                    );
+                                }
+                            }
+                            crate::modules::media_session::MediaUpdate::Session(None) => {
+                                this.media_session = None;
+                                this.last_media_key = None;
+                                this.media_session_message = "当前没有可显示的媒体会话".into();
+                            }
+                            crate::modules::media_session::MediaUpdate::Error(error) => {
+                                this.media_session_message = error;
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
                     .unwrap_or(false);
                 if !keep_running {
                     break;
                 }
-                continue;
-            }
-            let (sender, receiver) = futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
-                let _ = sender.send(crate::modules::media_session::current_session());
-            });
-            let result = receiver
-                .await
-                .unwrap_or_else(|_| Err("Windows 媒体会话查询任务中断".into()));
-            let keep_running = this
-                .update(cx, |this, cx| {
-                    if this.extreme_performance {
-                        this.media_session_polling = false;
-                        this.media_session_loading = false;
-                        return false;
-                    }
-                    this.media_session_loading = false;
-                    match result {
-                        Ok(Some(session)) => {
-                            let key = format!(
-                                "{}|{}|{}",
-                                session.title, session.artist, session.source_app_id
-                            );
-                            let changed = this.last_media_key.as_ref() != Some(&key);
-                            this.last_media_key = Some(key);
-                            this.media_session_message = format!(
-                                "{} · {} · {}",
-                                session.title,
-                                if session.artist.is_empty() {
-                                    "未知艺术家"
-                                } else {
-                                    session.artist.as_str()
-                                },
-                                if session.playing {
-                                    "正在播放"
-                                } else {
-                                    "已暂停"
-                                }
-                            );
-                            this.media_session = Some(session.clone());
-                            if changed
-                                && session.playing
-                                && this.config.osd.enabled
-                                && this.config.osd.show_media
-                            {
-                                let artist = if session.artist.is_empty() {
-                                    "正在播放".to_owned()
-                                } else {
-                                    session.artist.clone()
-                                };
-                                this.show_osd_media(
-                                    session.title.clone(),
-                                    artist,
-                                    session.playing,
-                                    cx,
-                                );
-                            }
-                        }
-                        Ok(None) => {
-                            this.media_session = None;
-                            this.last_media_key = None;
-                            this.media_session_message = "当前没有可显示的媒体会话".into();
-                        }
-                        Err(error) => {
-                            this.media_session_message = error;
-                        }
-                    }
-                    cx.notify();
-                    true
-                })
-                .unwrap_or(false);
-            if !keep_running {
-                break;
             }
         })
         .detach();
@@ -1593,7 +1719,7 @@ impl ControlForgeApp {
         cx: &mut Context<Self>,
     ) {
         let scale = self.config.osd.scale.clamp(100, 200) as f32 / 100.0;
-        let window_size = Size::new(px(460.0 * scale), px(120.0 * scale));
+        let window_size = Size::new(px(492.0 * scale), px(108.0 * scale));
         let bounds = cx
             .primary_display()
             .map(|display| {
@@ -4622,22 +4748,22 @@ impl ControlForgeApp {
                 }
             }
             SmuInputTarget::CurveAll => {
-                let clamped = parsed.clamp(-30, 30);
+                let clamped = parsed.clamp(-100, 100);
                 self.config.smu.curve_optimizer_all = clamped;
                 let _ = self.config.save();
                 self.notice = Some(if clamped != parsed {
-                    format!("全核偏移已安全修正为 {clamped}（范围 −30 至 +30）")
+                    format!("全核偏移已安全修正为 {clamped}（范围 −100 至 +100）")
                 } else {
                     format!("全核偏移已更新为 {clamped}")
                 });
             }
             SmuInputTarget::CurveCore(core) => {
-                let clamped = parsed.clamp(-30, 30);
+                let clamped = parsed.clamp(-100, 100);
                 if let Some(slot) = self.config.smu.curve_optimizer_per_core.get_mut(core) {
                     *slot = clamped;
                     let _ = self.config.save();
                     self.notice = Some(if clamped != parsed {
-                        format!("核心 {core} 偏移已安全修正为 {clamped}（范围 −30 至 +30）")
+                        format!("核心 {core} 偏移已安全修正为 {clamped}（范围 −100 至 +100）")
                     } else {
                         format!("核心 {core} 偏移已更新为 {clamped}")
                     });
@@ -4760,7 +4886,7 @@ impl ControlForgeApp {
 
     fn adjust_smu_all(&mut self, delta: i32, cx: &mut Context<Self>) {
         self.config.smu.curve_optimizer_all =
-            (self.config.smu.curve_optimizer_all + delta).clamp(-30, 30);
+            (self.config.smu.curve_optimizer_all + delta).clamp(-100, 100);
         let _ = self.config.save();
         cx.notify();
     }
@@ -4779,7 +4905,7 @@ impl ControlForgeApp {
 
     fn adjust_smu_core(&mut self, core: usize, delta: i32, cx: &mut Context<Self>) {
         if let Some(value) = self.config.smu.curve_optimizer_per_core.get_mut(core) {
-            *value = (*value + delta).clamp(-30, 30);
+            *value = (*value + delta).clamp(-100, 100);
             let _ = self.config.save();
         }
         cx.notify();

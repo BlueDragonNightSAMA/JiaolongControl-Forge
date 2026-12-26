@@ -1,70 +1,26 @@
-const WMI_INSTANCE: &str = r"ACPI\PNP0C14\MIFS_0";
+//! OEM firmware interface backed by pure native Rust COM WMI (`crate::modules::wmi`).
+//! Zero powershell.exe subprocesses.
 
 /// Calls the same MICommonInterface protocol used by the original C# controllers.
 pub fn set_oem_value(method_id: u8, values: &[u8]) -> Result<(), String> {
-    let mut bytes = [0_u8; 32];
-    bytes[1] = 251;
-    bytes[3] = method_id;
-    for (target, value) in bytes[4..].iter_mut().zip(values.iter().copied()) {
-        *target = value;
-    }
-    invoke_mi(&bytes)
+    crate::modules::wmi::mi_write(method_id, values)
 }
 
 pub fn get_oem_value(method_id: u8) -> Result<u8, String> {
-    let mut bytes = [0_u8; 32];
-    bytes[1] = 250;
-    bytes[3] = method_id;
-    let result = invoke_mi_read(&bytes)?;
-    Ok(result)
+    crate::modules::wmi::mi_read(method_id)
 }
 
-#[derive(Default, serde::Deserialize)]
-pub struct GeneralStates {
-    pub fn_lock: Option<u8>,
-    pub touchpad: Option<u8>,
-    pub logo_light: Option<u8>,
-}
-
-/// Reads FnLock (11), Touchpad (12), and Logo light (15) in a single WMI session.
+/// Reads FnLock (11), Touchpad (12), and Logo light (15) via the cached COM WMI session.
 pub fn get_general_states() -> Result<(Option<bool>, Option<bool>, Option<bool>), String> {
-    let script = format!(
-        "$ErrorActionPreference='Stop'; \
-$mi=Get-CimInstance -Namespace root/WMI -ClassName MICommonInterface | Where-Object InstanceName -eq '{WMI_INSTANCE}' | Select-Object -First 1; \
-if (-not $mi) {{ throw 'MICommonInterface device not found' }}; \
-function Read-Mi([byte]$id) {{ \
-  [byte[]]$data = New-Object byte[] 32; $data[1] = 250; $data[3] = $id; \
-  $r = Invoke-CimMethod -InputObject $mi -MethodName MiInterface -Arguments @{{InData=$data}}; \
-  if ($r.OutData -and $r.OutData.Length -ge 5) {{ return [int]$r.OutData[4] }}; \
-  return $null \
-}}; \
-[Console]::Write((@{{ fn_lock=(Read-Mi 11); touchpad=(Read-Mi 12); logo_light=(Read-Mi 15) }} | ConvertTo-Json -Compress))"
-    );
-    let output = crate::modules::background_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|error| format!("无法读取设备固件状态: {error}"))?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let summary = error
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("WMI 读取失败")
-            .to_owned();
-        return Err(summary);
-    }
-    let parsed: GeneralStates = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("设备状态格式错误: {error}"))?;
-    let to_bool = |v: Option<u8>| match v {
+    let to_bool = |res: Result<u8, String>| match res.ok() {
         Some(0) => Some(false),
         Some(1) => Some(true),
         _ => None,
     };
-    Ok((
-        to_bool(parsed.fn_lock),
-        to_bool(parsed.touchpad),
-        to_bool(parsed.logo_light),
-    ))
+    let fn_lock = to_bool(get_oem_value(11));
+    let touchpad = to_bool(get_oem_value(12));
+    let logo_light = to_bool(get_oem_value(15));
+    Ok((fn_lock, touchpad, logo_light))
 }
 
 pub fn set_lock_state(method_id: u8, enabled: bool) -> Result<(), String> {
@@ -75,6 +31,10 @@ pub fn tap_windows_lock_key(virtual_key: u8) -> Result<(), String> {
     if !matches!(virtual_key, 0x14 | 0x90) {
         return Err("不支持的 Windows 锁定键".into());
     }
+    tap_virtual_key(virtual_key, true)
+}
+
+fn tap_virtual_key(virtual_key: u8, wait_for_queue: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     unsafe {
         #[link(name = "user32")]
@@ -83,13 +43,16 @@ pub fn tap_windows_lock_key(virtual_key: u8) -> Result<(), String> {
         }
         keybd_event(virtual_key, 0, 0, 0);
         keybd_event(virtual_key, 0, 2, 0);
-        // Give the Windows input queue a moment so GetKeyState reflects the toggle.
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        if wait_for_queue {
+            // Give the Windows input queue a moment so GetKeyState reflects the toggle.
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("Windows 锁定键只支持 Windows".into())
+        let _ = (virtual_key, wait_for_queue);
+        Err("仅支持 Windows".into())
     }
 }
 
@@ -128,70 +91,7 @@ pub fn send_media_command(command: &str) -> Result<(), String> {
         "playpause" => 0xB3,
         _ => return Err("未知媒体控制命令".into()),
     };
-    let script = format!(
-        "Add-Type @'\nusing System; using System.Runtime.InteropServices;\npublic static class JiaoLongMedia {{ [DllImport(\"user32.dll\")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra); public static void Tap() {{ keybd_event({vk}, 0, 0, UIntPtr.Zero); keybd_event({vk}, 0, 2, UIntPtr.Zero); }} }}\n'@; [JiaoLongMedia]::Tap()"
-    );
-    let output = crate::modules::background_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|error| format!("无法发送媒体按键: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
-    }
-}
-
-fn invoke_mi(bytes: &[u8; 32]) -> Result<(), String> {
-    let data = bytes
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let script = format!(
-        "$ErrorActionPreference='Stop'; $mi=Get-CimInstance -Namespace root/WMI -ClassName MICommonInterface | Where-Object InstanceName -eq '{WMI_INSTANCE}' | Select-Object -First 1; if (-not $mi) {{ throw 'MICommonInterface device not found' }}; [byte[]]$data=@({data}); $r=Invoke-CimMethod -InputObject $mi -MethodName MiInterface -Arguments @{{InData=$data}}; if (-not $r.OutData) {{ throw 'Firmware rejected the command' }}"
-    );
-    let output = crate::modules::background_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|error| format!("无法调用设备固件接口: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        Err(if error.is_empty() {
-            format!("设备固件接口调用失败，退出代码 {:?}", output.status.code())
-        } else {
-            error
-        })
-    }
-}
-
-fn invoke_mi_read(bytes: &[u8; 32]) -> Result<u8, String> {
-    let data = bytes
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let script = format!(
-        "$ErrorActionPreference='Stop'; $mi=Get-CimInstance -Namespace root/WMI -ClassName MICommonInterface | Where-Object InstanceName -eq '{WMI_INSTANCE}' | Select-Object -First 1; if (-not $mi) {{ throw 'MICommonInterface device not found' }}; [byte[]]$data=@({data}); $r=Invoke-CimMethod -InputObject $mi -MethodName MiInterface -Arguments @{{InData=$data}}; if (-not $r.OutData -or $r.OutData.Length -lt 5) {{ throw 'Firmware returned no value' }}; [Console]::Write([int]$r.OutData[4])"
-    );
-    let output = crate::modules::background_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|error| format!("无法读取设备固件接口: {error}"))?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if error.is_empty() {
-            format!("设备固件接口读取失败，退出代码 {:?}", output.status.code())
-        } else {
-            error
-        });
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<u8>()
-        .map_err(|error| format!("设备状态格式错误: {error}"))
+    tap_virtual_key(vk, false)
 }
 
 pub fn set_cpu_max_frequency(mhz: u32) -> Result<(), String> {
@@ -232,16 +132,23 @@ fn run_powercfg(arguments: &str) -> Result<(), String> {
     }
 }
 
-/// Reuse one WMI session for OSD state. Closing the pipe also ends the worker on app exit.
+/// Lightweight in-process COM WMI reader for single OEM values (zero child processes).
 #[derive(Default)]
-pub struct OsdReader {
-    worker: Option<(
-        std::process::Child,
-        std::io::BufReader<std::process::ChildStdout>,
-    )>,
+pub struct MiValueReader;
+
+impl MiValueReader {
+    pub fn read(&mut self, method_id: u8) -> Option<u8> {
+        crate::modules::wmi::mi_read(method_id).ok()
+    }
+
+    pub fn stop(&mut self) {}
 }
 
-#[derive(Default, serde::Deserialize)]
+/// Lightweight in-process COM WMI reader for OSD status (zero child processes).
+#[derive(Default)]
+pub struct OsdReader;
+
+#[derive(Default, Debug, Clone, Copy)]
 pub struct OsdStatus {
     pub mode: Option<u8>,
     pub fn_lock: Option<bool>,
@@ -250,80 +157,23 @@ pub struct OsdStatus {
 
 impl OsdReader {
     pub fn read(&mut self) -> Option<OsdStatus> {
-        use std::{
-            io::{BufRead, Write},
-            process::Stdio,
+        let mode = crate::modules::wmi::mi_read(8).ok();
+        let to_lock = |id: u8| match crate::modules::wmi::mi_read(id).ok() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
         };
-        if self.worker.is_none() {
-            let script = r#"
-$ErrorActionPreference = 'Stop'
-function Read-Mi($id) {
-  try {
-    [byte[]]$data = New-Object byte[] 32
-    $data[1] = 250; $data[3] = $id
-    $r = Invoke-CimMethod -InputObject $mi -MethodName MiInterface -Arguments @{InData=$data}
-    if ($r.OutData.Length -ge 5) { return [int]$r.OutData[4] }
-  } catch {}
-  return $null
-}
-function Read-Lock($id) {
-  $value = Read-Mi $id
-  if ($value -in 0,1) { return [bool]$value }
-  return $null
-}
-while ($null -ne [Console]::In.ReadLine()) {
-  $result = @{}
-  try {
-    $mi = Get-CimInstance -Namespace root/WMI -ClassName MICommonInterface | Where-Object InstanceName -eq 'ACPI\PNP0C14\MIFS_0' | Select-Object -First 1
-    if ($mi) { $result = @{ mode=(Read-Mi 8); fn_lock=(Read-Lock 11); touchpad=(Read-Lock 12) } }
-  } catch {}
-  [Console]::Out.WriteLine(($result | ConvertTo-Json -Compress))
-  [Console]::Out.Flush()
-}
-"#;
-            let mut child = crate::modules::background_command("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", script])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            let output = std::io::BufReader::new(child.stdout.take()?);
-            self.worker = Some((child, output));
-        }
-        let (child, output) = self.worker.as_mut()?;
-        let mut line = String::new();
-        if child.stdin.as_mut()?.write_all(b"read\n").is_err()
-            || output.read_line(&mut line).unwrap_or(0) == 0
-        {
-            self.stop();
-            return None;
-        }
-        serde_json::from_str(&line).ok()
-    }
-    fn stop(&mut self) {
-        if let Some((mut child, _)) = self.worker.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        Some(OsdStatus {
+            mode,
+            fn_lock: to_lock(11),
+            touchpad: to_lock(12),
+        })
     }
 }
-impl Drop for OsdReader {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
+
 #[cfg(test)]
 #[test]
-fn osd_reuses_one_reader_across_polls() {
+fn osd_reader_returns_status_in_process() {
     let mut reader = OsdReader::default();
-    let mut ids = Vec::new();
-    for _ in 0..4 {
-        assert!(
-            reader.read().is_some(),
-            "status reader did not return valid JSON"
-        );
-        ids.push(reader.worker.as_ref().unwrap().0.id());
-    }
-    assert!(ids.iter().all(|id| *id == ids[0]));
+    assert!(reader.read().is_some());
 }

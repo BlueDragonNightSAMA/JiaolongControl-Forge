@@ -717,7 +717,7 @@ impl AppConfig {
                     .clamp(ryzen_smu::MIN_OC_CLK_MHZ, ryzen_smu::MAX_OC_CLK_MHZ);
             }
             if let Some(value) = yaml_number(smu, "CurveOptimizerAll") {
-                config.smu.curve_optimizer_all = value.clamp(-30, 30) as i32;
+                config.smu.curve_optimizer_all = value.clamp(-100, 100) as i32;
             }
             if let Some(values) = smu
                 .get("CurveOptimizerPerCore")
@@ -726,7 +726,7 @@ impl AppConfig {
                 config.smu.curve_optimizer_per_core = values
                     .iter()
                     .filter_map(serde_yaml::Value::as_i64)
-                    .map(|value| value.clamp(-30, 30) as i32)
+                    .map(|value| value.clamp(-100, 100) as i32)
                     .collect();
             }
             if let Some(values) = smu
