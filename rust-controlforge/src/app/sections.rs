@@ -1097,13 +1097,7 @@ impl ControlForgeApp {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        img(brand::logo_icon_path())
-                            .w(px(46.))
-                            .h(px(46.))
-                            .flex_shrink_0()
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    .child(logo_vector::dragon_logo(46.))
                     .child(
                         div()
                             .flex()

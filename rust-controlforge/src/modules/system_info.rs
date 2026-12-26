@@ -434,6 +434,8 @@ fn sampler_worker(
     let mut cpu = native_cpu::CpuSampler::new();
     #[cfg(target_os = "windows")]
     let mut nvml: Option<native_nvml::NvmlClient> = None;
+    #[cfg(target_os = "windows")]
+    let mut msr = crate::modules::ryzen_smu::CpuMsrTelemetry::default();
 
     let mut active_gpu: Option<u32> = None;
     let mut theme_checked_at: Option<Instant> = None;
@@ -475,13 +477,21 @@ fn sampler_worker(
         }
 
         #[cfg(target_os = "windows")]
-        let (cpu_usage_percent, cpu_frequency_mhz) = (
+        let base_clock_mhz = cpu
+            .frequency_mhz()
+            .or_else(crate::modules::wmi::query_cpu_clock_mhz);
+        #[cfg(target_os = "windows")]
+        let msr_sample = msr.sample(base_clock_mhz);
+        #[cfg(target_os = "windows")]
+        let (cpu_usage_percent, cpu_frequency_mhz, cpu_voltage_v, cpu_package_power_watts) = (
             cpu.usage_percent(),
-            cpu.frequency_mhz()
-                .or_else(crate::modules::wmi::query_cpu_clock_mhz),
+            msr_sample.core_clock_mhz.or(base_clock_mhz),
+            msr_sample.core_voltage_v,
+            msr_sample.package_power_watts,
         );
         #[cfg(not(target_os = "windows"))]
-        let (cpu_usage_percent, cpu_frequency_mhz) = (None, None);
+        let (cpu_usage_percent, cpu_frequency_mhz, cpu_voltage_v, cpu_package_power_watts) =
+            (None, None, None, None);
 
         let cpu_temperature_c = crate::modules::wmi::mi_read(22)
             .ok()
@@ -522,8 +532,8 @@ fn sampler_worker(
             cpu_usage_percent,
             cpu_frequency_mhz,
             cpu_temperature_c,
-            cpu_voltage_v: None,
-            cpu_package_power_watts: None,
+            cpu_voltage_v,
+            cpu_package_power_watts,
             cpu_fan_rpm,
             gpu_fan_rpm,
             performance_mode,

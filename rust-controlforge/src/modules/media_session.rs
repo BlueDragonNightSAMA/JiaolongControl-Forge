@@ -7,13 +7,29 @@ use std::sync::{
     Mutex,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct MediaSessionSnapshot {
     pub title: String,
     pub artist: String,
     pub source_app_id: String,
     pub playing: bool,
+    pub position_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub sampled_at: std::time::Instant,
 }
+
+impl PartialEq for MediaSessionSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.artist == other.artist
+            && self.source_app_id == other.source_app_id
+            && self.playing == other.playing
+            && self.position_ms.map(|v| v / 1000) == other.position_ms.map(|v| v / 1000)
+            && self.duration_ms == other.duration_ms
+    }
+}
+
+impl Eq for MediaSessionSnapshot {}
 
 #[derive(Clone, Debug)]
 pub enum MediaUpdate {
@@ -80,6 +96,31 @@ where
             }
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn read_timeline(
+    session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+) -> (Option<u64>, Option<u64>) {
+    let Ok(timeline) = session.GetTimelineProperties() else {
+        return (None, None);
+    };
+    let (Ok(start), Ok(end), Ok(pos)) = (
+        timeline.StartTime(),
+        timeline.EndTime(),
+        timeline.Position(),
+    ) else {
+        return (None, None);
+    };
+    let dur_ticks = end.Duration.saturating_sub(start.Duration);
+    if dur_ticks <= 0 {
+        return (None, None);
+    }
+    let pos_ticks = pos.Duration.saturating_sub(start.Duration).clamp(0, dur_ticks);
+    (
+        Some((pos_ticks / 10_000) as u64),
+        Some((dur_ticks / 10_000) as u64),
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -164,6 +205,7 @@ fn watcher_loop(tx: Sender<MediaUpdate>, rx_stop: Receiver<()>) {
 
         let source_changed = source != cached_source;
         let state_changed = cached_playing != Some(playing);
+        let (position_ms, duration_ms) = read_timeline(&session);
         let prop_cooldown_ok =
             last_prop_fetch.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500));
 
@@ -200,6 +242,9 @@ fn watcher_loop(tx: Sender<MediaUpdate>, rx_stop: Receiver<()>) {
                         artist,
                         source_app_id: source.clone(),
                         playing,
+                        position_ms,
+                        duration_ms,
+                        sampled_at: Instant::now(),
                     })
                 };
                 if next != cached_snapshot {
@@ -212,10 +257,18 @@ fn watcher_loop(tx: Sender<MediaUpdate>, rx_stop: Receiver<()>) {
             }
             cached_source = source;
             cached_playing = Some(playing);
-        } else if state_changed {
+        } else if state_changed
+            || cached_snapshot.as_ref().is_some_and(|s| {
+                s.position_ms.map(|v| v / 1000) != position_ms.map(|v| v / 1000)
+                    || s.duration_ms != duration_ms
+            })
+        {
             cached_playing = Some(playing);
             if let Some(mut snap) = cached_snapshot.clone() {
                 snap.playing = playing;
+                snap.position_ms = position_ms;
+                snap.duration_ms = duration_ms;
+                snap.sampled_at = Instant::now();
                 cached_snapshot = Some(snap.clone());
                 let _ = tx.send(MediaUpdate::Session(Some(snap)));
             }

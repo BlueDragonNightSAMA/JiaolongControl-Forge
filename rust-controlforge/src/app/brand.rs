@@ -104,7 +104,8 @@ pub(crate) fn ensure_brand_assets() {
     }
 }
 
-/// Locked official dragon-head emblem (crisp at titlebar, dashboard, OSD, and icon sizes).
+/// Locked official dragon-head emblem (kept for asset compatibility; in-app UI uses `logo_vector`).
+#[allow(dead_code)]
 pub(super) fn logo_icon_path() -> PathBuf {
     assets_dir().join("logo_icon.png")
 }

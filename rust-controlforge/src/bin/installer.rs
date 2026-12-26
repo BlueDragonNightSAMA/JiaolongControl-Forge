@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[path = "../app/logo_vector.rs"]
+mod logo_vector;
+
 use gpui::{
     div, img, prelude::*, px, rgb, rgba, App, AppContext, Bounds, Context, Div, FontWeight,
     InteractiveElement, IntoElement, ObjectFit, Render, Size, Window, WindowBounds,
@@ -17,7 +20,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const INSTALLER_BG: &[u8] = include_bytes!("../../assets/installer_bg.jpg");
-const LOGO_ICON: &[u8] = include_bytes!("../../assets/logo_icon.png");
 const LOGO_ICO: &[u8] = include_bytes!("../../assets/logo.ico");
 const PAYLOAD_ZIP: &[u8] = include_bytes!("../../target/payload.zip");
 
@@ -40,17 +42,12 @@ fn asset_dir() -> PathBuf {
     std::env::temp_dir().join("JiaoLongControl-Forge-Installer")
 }
 
-fn ensure_installer_assets() -> (PathBuf, PathBuf, PathBuf) {
+fn ensure_installer_assets() -> (PathBuf, PathBuf) {
     let dir = asset_dir();
     let _ = fs::create_dir_all(&dir);
     let bg = dir.join("installer_bg.jpg");
-    let logo = dir.join("logo_icon.png");
     let ico = dir.join("logo.ico");
-    for (path, bytes) in [
-        (&bg, INSTALLER_BG),
-        (&logo, LOGO_ICON),
-        (&ico, LOGO_ICO),
-    ] {
+    for (path, bytes) in [(&bg, INSTALLER_BG), (&ico, LOGO_ICO)] {
         let needs_write = fs::metadata(path)
             .map(|m| m.len() != bytes.len() as u64)
             .unwrap_or(true);
@@ -58,26 +55,236 @@ fn ensure_installer_assets() -> (PathBuf, PathBuf, PathBuf) {
             let _ = fs::write(path, bytes);
         }
     }
-    (bg, logo, ico)
+    (bg, ico)
+}
+
+const INSTALL_REG_SUBKEY: &str = r"Software\JiaoLongControl-Forge";
+const INSTALL_REG_VALUE: &str = "InstallDir";
+const AUTOSTART_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_NAMES: &[&str] = &[
+    "JiaoLongControl-Forge",
+    "JiaoLong Control-Forge",
+    "JiaoLongControl-Rust-GPUI",
+    "JiaoLongControl",
+];
+
+#[cfg(target_os = "windows")]
+fn reg_read_hkcu_string(sub_key: &str, value_name: &str) -> Option<String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut std::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    let sub: Vec<u16> = sub_key.encode_utf16().chain(Some(0)).collect();
+    let val: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 520];
+    let mut byte_len = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut byte_len,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let units = (byte_len as usize / 2).min(buf.len());
+    let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+    Some(String::from_utf16_lossy(&buf[..end]).trim().to_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn reg_write_hkcu_string(sub_key: &str, value_name: &str, data: &str) {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegSetKeyValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            dw_type: u32,
+            pv_data: *const std::ffi::c_void,
+            cb_data: u32,
+        ) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as isize;
+    const REG_SZ: u32 = 1;
+    let sub: Vec<u16> = sub_key.encode_utf16().chain(Some(0)).collect();
+    let val: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+    let wide: Vec<u16> = data.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            val.as_ptr(),
+            REG_SZ,
+            wide.as_ptr().cast(),
+            (wide.len() * 2) as u32,
+        );
+    }
+}
+
+fn extract_exe_parent_from_command(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe_str = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"')?.0
+    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+        &trimmed[..idx + 4]
+    } else {
+        trimmed
+    };
+    let path = Path::new(exe_str.trim());
+    path.parent().map(Path::to_path_buf)
+}
+
+#[cfg(target_os = "windows")]
+fn detect_running_install_dir() -> Option<PathBuf> {
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn QueryFullProcessImageNameW(
+            process: isize,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap == 0 {
+            return None;
+        }
+        let mut entry = std::mem::zeroed::<ProcessEntry32W>();
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut entry);
+        while ok != 0 {
+            let end = entry
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.sz_exe_file.len());
+            let name = String::from_utf16_lossy(&entry.sz_exe_file[..end]).to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "jiaolongcontrol-forge.exe"
+                    | "jiaolongcontrol-rust-gpui.exe"
+                    | "jiaolong-control-forge.exe"
+            ) {
+                let proc_handle =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32_process_id);
+                if proc_handle != 0 {
+                    let mut buf = vec![0u16; 1024];
+                    let mut len = buf.len() as u32;
+                    let got = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
+                    CloseHandle(proc_handle);
+                    if got != 0 && len > 0 {
+                        let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+                        if let Some(dir) = Path::new(&exe_path).parent() {
+                            if has_existing_install(dir) {
+                                CloseHandle(snap);
+                                return Some(dir.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+            ok = Process32NextW(snap, &mut entry);
+        }
+        CloseHandle(snap);
+    }
+    None
 }
 
 fn detect_default_install_dir() -> PathBuf {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-        .join("Programs")
-        .join("JiaoLongControl-Forge");
-    let pf = std::env::var_os("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-        .join("JiaoLongControl-Forge");
-    if has_existing_install(&local) {
-        local
-    } else if has_existing_install(&pf) {
-        pf
-    } else {
-        local
+    // 1) Remembered installer path from previous installs
+    #[cfg(target_os = "windows")]
+    if let Some(saved) = reg_read_hkcu_string(INSTALL_REG_SUBKEY, INSTALL_REG_VALUE) {
+        let dir = PathBuf::from(saved);
+        if has_existing_install(&dir) {
+            return dir;
+        }
     }
+
+    // 2) Live running instance path (works regardless of where the user installed it)
+    #[cfg(target_os = "windows")]
+    if let Some(running_dir) = detect_running_install_dir() {
+        return running_dir;
+    }
+
+    // 3) Autostart registry command path (parses quoted paths with spaces cleanly)
+    #[cfg(target_os = "windows")]
+    for name in AUTOSTART_NAMES {
+        if let Some(cmd) = reg_read_hkcu_string(AUTOSTART_REG_SUBKEY, name) {
+            if let Some(dir) = extract_exe_parent_from_command(&cmd) {
+                if has_existing_install(&dir) {
+                    return dir;
+                }
+            }
+        }
+    }
+
+    // 4) Well-known installation locations (both spaced and non-spaced names)
+    let pf_root = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let local_root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pf_root.clone())
+        .join("Programs");
+    let candidates = [
+        pf_root.join("JiaoLong Control-Forge"),
+        pf_root.join("JiaoLongControl-Forge"),
+        local_root.join("JiaoLong Control-Forge"),
+        local_root.join("JiaoLongControl-Forge"),
+        pf_root.join("JiaoLongControl"),
+    ];
+    for candidate in &candidates {
+        if has_existing_install(candidate) {
+            return candidate.clone();
+        }
+    }
+
+    // Default fresh install directory
+    pf_root.join("JiaoLong Control-Forge")
 }
 
 fn has_existing_install(dir: &Path) -> bool {
@@ -205,7 +412,6 @@ enum InstallState {
 
 struct InstallerApp {
     bg_path: PathBuf,
-    logo_path: PathBuf,
     install_dir: PathBuf,
     running_procs: Vec<String>,
     running_services: Vec<String>,
@@ -221,14 +427,13 @@ struct InstallerApp {
 
 impl InstallerApp {
     fn new() -> Self {
-        let (bg_path, logo_path, _) = ensure_installer_assets();
+        let (bg_path, _) = ensure_installer_assets();
         let install_dir = detect_default_install_dir();
         let (running_procs, running_services) = detect_running_targets();
         let has_conflict = !running_procs.is_empty() || !running_services.is_empty();
         let existing = has_existing_install(&install_dir);
         Self {
             bg_path,
-            logo_path,
             install_dir,
             running_procs,
             running_services,
@@ -244,6 +449,9 @@ impl InstallerApp {
     }
 
     fn rescan(&mut self, cx: &mut Context<Self>) {
+        if !has_existing_install(&self.install_dir) {
+            self.install_dir = detect_default_install_dir();
+        }
         let (procs, services) = detect_running_targets();
         let has_conflict = !procs.is_empty() || !services.is_empty();
         self.running_procs = procs;
@@ -364,11 +572,19 @@ if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]:
                 if !exe_path.is_file() {
                     return Err("安装完成但未找到主程序文件。".into());
                 }
-                // Remove legacy executable name when upgrading older preview installs.
-                let legacy_exe = target_dir.join("JiaoLongControl-Rust-GPUI.exe");
-                if legacy_exe.is_file() {
-                    let _ = fs::remove_file(&legacy_exe);
+                // Remove legacy executable names when upgrading older preview / C#-bridge installs.
+                for legacy in ["JiaoLongControl-Rust-GPUI.exe", "JiaoLongSensorBridge.exe"] {
+                    let legacy_exe = target_dir.join(legacy);
+                    if legacy_exe.is_file() {
+                        let _ = fs::remove_file(&legacy_exe);
+                    }
                 }
+                #[cfg(target_os = "windows")]
+                reg_write_hkcu_string(
+                    INSTALL_REG_SUBKEY,
+                    INSTALL_REG_VALUE,
+                    &target_dir.display().to_string(),
+                );
                 if make_shortcuts {
                     create_shortcut(&exe_path, &target_dir);
                 }
@@ -493,12 +709,7 @@ impl Render for InstallerApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(
-                                        img(self.logo_path.clone())
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .object_fit(ObjectFit::Contain),
-                                    )
+                                    .child(logo_vector::dragon_logo(28.))
                                     .child(
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -838,8 +1049,38 @@ impl Render for InstallerApp {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_install_dir_from_quoted_and_unquoted_autostart_commands() {
+        let quoted = r#""C:\Program Files\JiaoLong Control-Forge\JiaoLongControl-Forge.exe" --boot"#;
+        assert_eq!(
+            extract_exe_parent_from_command(quoted),
+            Some(PathBuf::from(r"C:\Program Files\JiaoLong Control-Forge"))
+        );
+        let unquoted = r#"C:\Tools\JiaoLongControl-Forge.exe --extreme-performance"#;
+        assert_eq!(
+            extract_exe_parent_from_command(unquoted),
+            Some(PathBuf::from(r"C:\Tools"))
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn detects_existing_program_files_install_dir() {
+        let detected = detect_default_install_dir();
+        eprintln!("Detected install dir: {}", detected.display());
+        let expected = PathBuf::from(r"C:\Program Files\JiaoLong Control-Forge");
+        if has_existing_install(&expected) {
+            assert_eq!(detected, expected);
+        }
+    }
+}
+
 fn main() {
-    let (_, _, ico_path) = ensure_installer_assets();
+    let (_, ico_path) = ensure_installer_assets();
     application().run(move |cx: &mut App| {
         cx.set_app_identity(
             "JiaoLong.ControlForge.Installer",

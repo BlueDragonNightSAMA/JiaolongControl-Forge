@@ -1,5 +1,6 @@
 mod brand;
 mod limits;
+mod logo_vector;
 mod sections;
 mod ui;
 pub(crate) use brand::ensure_brand_assets;
@@ -98,9 +99,105 @@ enum CpuField {
 #[derive(Clone, Copy)]
 enum OsdInteraction {
     None,
-    Volume { percent: u8, muted: bool },
-    Keyboard { level: u8 },
-    Media { playing: bool },
+    Volume {
+        percent: u8,
+        muted: bool,
+    },
+    Keyboard {
+        level: u8,
+    },
+    Media {
+        playing: bool,
+        position_ms: Option<u64>,
+        duration_ms: Option<u64>,
+        sampled_at: Option<std::time::Instant>,
+    },
+}
+
+fn format_media_time(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+fn live_media_position(
+    position_ms: Option<u64>,
+    duration_ms: Option<u64>,
+    playing: bool,
+    sampled_at: Option<std::time::Instant>,
+) -> Option<(u64, u64, f32)> {
+    let pos = position_ms?;
+    let dur = duration_ms.filter(|&d| d > 0)?;
+    let extra = if playing {
+        sampled_at.map_or(0, |t| t.elapsed().as_millis() as u64)
+    } else {
+        0
+    };
+    let live = pos.saturating_add(extra).min(dur);
+    let ratio = (live as f64 / dur as f64).clamp(0.0, 1.0) as f32;
+    Some((live, dur, ratio))
+}
+
+struct OsdAnimState {
+    expand_t: f32,
+    content_alpha: f32,
+    hold_remaining: f32,
+    finished: bool,
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn osd_anim_state(elapsed_s: f32, anim_s: f32, hold_s: f32) -> OsdAnimState {
+    let anim_s = anim_s.max(0.05);
+    let hold_s = hold_s.max(0.1);
+    if elapsed_s < anim_s {
+        let p = (elapsed_s / anim_s).clamp(0.0, 1.0);
+        let expand_raw = (p / 0.68).clamp(0.0, 1.0);
+        let expand_t = 1.0 - (1.0 - expand_raw).powi(3);
+        let content_alpha = smoothstep(0.38, 1.0, p);
+        OsdAnimState {
+            expand_t,
+            content_alpha,
+            hold_remaining: 1.0,
+            finished: false,
+        }
+    } else if elapsed_s < anim_s + hold_s {
+        let hold_elapsed = (elapsed_s - anim_s) / hold_s;
+        OsdAnimState {
+            expand_t: 1.0,
+            content_alpha: 1.0,
+            hold_remaining: (1.0 - hold_elapsed).clamp(0.0, 1.0),
+            finished: false,
+        }
+    } else if elapsed_s < anim_s * 2.0 + hold_s {
+        // Exact mirror reverse of enter: fade text out first, then collapse ribbon back to center.
+        let q = (1.0 - (elapsed_s - anim_s - hold_s) / anim_s).clamp(0.0, 1.0);
+        let expand_raw = (q / 0.68).clamp(0.0, 1.0);
+        let expand_t = 1.0 - (1.0 - expand_raw).powi(3);
+        let content_alpha = smoothstep(0.38, 1.0, q);
+        OsdAnimState {
+            expand_t,
+            content_alpha,
+            hold_remaining: 0.0,
+            finished: false,
+        }
+    } else {
+        OsdAnimState {
+            expand_t: 0.0,
+            content_alpha: 0.0,
+            hold_remaining: 0.0,
+            finished: true,
+        }
+    }
 }
 
 struct OsdOverlay {
@@ -110,14 +207,27 @@ struct OsdOverlay {
     accent: u32,
     opacity: u8,
     scale: f32,
-    progress: f32,
-    slide_from_top: bool,
+    started_at: std::time::Instant,
+    anim_duration: std::time::Duration,
+    hold_duration: std::time::Duration,
+    closing: bool,
     dragging_volume: bool,
 }
 
 impl Render for OsdOverlay {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scale = self.scale;
+        let state = osd_anim_state(
+            self.started_at.elapsed().as_secs_f32(),
+            self.anim_duration.as_secs_f32(),
+            self.hold_duration.as_secs_f32(),
+        );
+        if state.finished && !self.closing {
+            self.closing = true;
+            window.defer(cx, |window, _| window.remove_window());
+        } else if !state.finished {
+            window.request_animation_frame();
+        }
         let mut controls = div().flex().items_center().gap(px(8.0 * scale));
 
         match self.interaction {
@@ -196,7 +306,7 @@ impl Render for OsdOverlay {
                     );
                 }
             }
-            OsdInteraction::Media { playing } => {
+            OsdInteraction::Media { playing, .. } => {
                 controls = controls
                     .child(self.control_button(
                         "上一曲",
@@ -218,12 +328,13 @@ impl Render for OsdOverlay {
         }
 
         let base_opacity = (self.opacity.clamp(30, 100) as f32) / 100.0;
-        let eased = self.progress.clamp(0.0, 1.0);
-        let slide_dir = if self.slide_from_top { -1.0 } else { 1.0 };
-        let slide_y = (1.0 - eased) * slide_dir * 18.0 * scale;
         let ribbon_w = 480.0 * scale;
-        let ribbon_h = 88.0 * scale;
+        let ribbon_h = 90.0 * scale;
         let tip = 26.0 * scale;
+        let min_w = tip * 2.15;
+        let current_w = min_w + (ribbon_w - min_w) * state.expand_t;
+        let ribbon_alpha = base_opacity * (0.15 + 0.85 * (state.expand_t * 2.5).clamp(0.0, 1.0));
+        let content_alpha = state.content_alpha;
         let accent_color = rgb(self.accent);
         let (bar_fill_ratio, bar_label) = match self.interaction {
             OsdInteraction::Volume { percent, muted } => (
@@ -238,15 +349,31 @@ impl Render for OsdOverlay {
                 level.min(3) as f32 / 3.0,
                 format!("LV {}/3", level.min(3)),
             ),
-            OsdInteraction::Media { playing } => (
-                if playing { 1.0 } else { 0.25 },
-                if playing {
-                    "PLAYING".to_owned()
+            OsdInteraction::Media {
+                playing,
+                position_ms,
+                duration_ms,
+                sampled_at,
+            } => {
+                if let Some((live, dur, ratio)) =
+                    live_media_position(position_ms, duration_ms, playing, sampled_at)
+                {
+                    (
+                        ratio,
+                        format!("{} / {}", format_media_time(live), format_media_time(dur)),
+                    )
                 } else {
-                    "PAUSED".to_owned()
-                },
-            ),
-            OsdInteraction::None => (1.0, "FORGE".to_owned()),
+                    (
+                        if playing { state.hold_remaining } else { 0.0 },
+                        if playing {
+                            "PLAYING".to_owned()
+                        } else {
+                            "PAUSED".to_owned()
+                        },
+                    )
+                }
+            }
+            OsdInteraction::None => (state.hold_remaining, "FORGE".to_owned()),
         };
         let ribbon_path = move |bounds: gpui::Bounds<gpui::Pixels>, inset: f32, stroke: Option<f32>| {
             let x0 = bounds.origin.x + px(inset);
@@ -254,7 +381,8 @@ impl Render for OsdOverlay {
             let y0 = bounds.origin.y + px(inset);
             let y1 = bounds.origin.y + bounds.size.height - px(inset);
             let ym = (y0 + y1) * 0.5;
-            let t = px((tip - inset * 0.65).max(8.0 * scale));
+            let max_t = ((bounds.size.width.as_f32() * 0.5) - inset).max(4.0 * scale);
+            let t = px((tip - inset * 0.65).clamp(4.0 * scale, max_t));
             let mut pb = match stroke {
                 Some(w) => PathBuilder::stroke(px(w)),
                 None => PathBuilder::fill(),
@@ -276,10 +404,10 @@ impl Render for OsdOverlay {
             .child(
                 div()
                     .relative()
-                    .top(px(slide_y))
-                    .w(px(ribbon_w))
+                    .w(px(current_w))
                     .h(px(ribbon_h))
-                    .opacity(base_opacity * eased)
+                    .overflow_hidden()
+                    .opacity(ribbon_alpha)
                     .child(
                         // Divinity: Original Sin 2 inspired beveled hexagonal ribbon with pointed triangular end caps.
                         gpui::canvas(
@@ -287,7 +415,7 @@ impl Render for OsdOverlay {
                             move |bounds, _, window, _| {
                                 // Outer dark drop frame
                                 if let Some(path) = ribbon_path(bounds, 1.0 * scale, None) {
-                                    window.paint_path(path, gpui::rgba(0x0B0C10E8));
+                                    window.paint_path(path, gpui::rgba(0x0B0C10EB));
                                 }
                                 // Recessed metallic bronze/steel outer rim
                                 if let Some(path) = ribbon_path(bounds, 2.0 * scale, Some(2.4 * scale)) {
@@ -295,57 +423,66 @@ impl Render for OsdOverlay {
                                 }
                                 // Dark inner bevel background
                                 if let Some(path) = ribbon_path(bounds, 6.0 * scale, None) {
-                                    window.paint_path(path, gpui::rgba(0x111218F2));
+                                    window.paint_path(path, gpui::rgba(0x111218F5));
                                 }
                                 // Crisp accent inner rim echoing active state
                                 if let Some(path) = ribbon_path(bounds, 6.5 * scale, Some(1.3 * scale)) {
                                     let mut rim = accent_color;
-                                    rim.a = 0.78;
+                                    rim.a = 0.80;
                                     window.paint_path(path, rim);
                                 }
-                                // Top split accent rail (inspired by DOS2 armor/magic bar strip)
-                                let rail_left = bounds.origin.x + px(tip + 10.0 * scale);
-                                let rail_right = bounds.origin.x + bounds.size.width - px(tip + 10.0 * scale);
+                                // Top continuous recessed progress bar (replaces thin split line)
+                                let rail_left = bounds.origin.x + px(tip + 12.0 * scale);
+                                let rail_right = bounds.origin.x + bounds.size.width - px(tip + 12.0 * scale);
                                 let rail_w = (rail_right - rail_left).as_f32().max(0.0);
-                                let rail_y = bounds.origin.y + px(13.0 * scale);
-                                let rail_h = px(4.0 * scale);
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(point(rail_left, rail_y), Size::new(px(rail_w), rail_h)),
-                                    gpui::rgba(0x262934FF),
-                                ));
-                                let fill_w = (rail_w * bar_fill_ratio.clamp(0.0, 1.0)).max(0.0);
-                                if fill_w > 0.5 {
-                                    let half = (rail_w * 0.5).min(fill_w);
-                                    window.paint_quad(gpui::fill(
-                                        Bounds::new(point(rail_left, rail_y), Size::new(px(half), rail_h)),
-                                        gpui::rgba(0xD8D4CEEE),
-                                    ));
-                                    if fill_w > half {
-                                        window.paint_quad(gpui::fill(
-                                            Bounds::new(
-                                                point(rail_left + px(half), rail_y),
-                                                Size::new(px(fill_w - half), rail_h),
-                                            ),
-                                            accent_color,
-                                        ));
-                                    }
-                                }
-                                // Subtle divider notches across the rail
-                                for frac in [0.25_f32, 0.5, 0.75] {
+                                if rail_w > 6.0 * scale {
+                                    let rail_y = bounds.origin.y + px(12.0 * scale);
+                                    let rail_h = px(7.0 * scale);
+                                    // Metallic bar outline
                                     window.paint_quad(gpui::fill(
                                         Bounds::new(
-                                            point(rail_left + px(rail_w * frac), rail_y),
-                                            Size::new(px(1.2 * scale), rail_h),
+                                            point(rail_left - px(1.0 * scale), rail_y - px(1.0 * scale)),
+                                            Size::new(px(rail_w + 2.0 * scale), rail_h + px(2.0 * scale)),
                                         ),
-                                        gpui::rgba(0x0B0C10FF),
+                                        gpui::rgba(0x786F63BB),
+                                    ));
+                                    // Dark recessed progress track
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(point(rail_left, rail_y), Size::new(px(rail_w), rail_h)),
+                                        gpui::rgba(0x1C1F29FF),
+                                    ));
+                                    // Active continuous progress fill with top specular highlight
+                                    let fill_w = (rail_w * bar_fill_ratio.clamp(0.0, 1.0)).max(0.0);
+                                    if fill_w > 0.5 {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(point(rail_left, rail_y), Size::new(px(fill_w), rail_h)),
+                                            accent_color,
+                                        ));
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(rail_left, rail_y),
+                                                Size::new(px(fill_w), px(2.0 * scale)),
+                                            ),
+                                            gpui::rgba(0xFFFFFF45),
+                                        ));
+                                    }
+                                    // Subtle DOS2-style notch dividers
+                                    for frac in [0.25_f32, 0.5, 0.75] {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(rail_left + px(rail_w * frac), rail_y),
+                                                Size::new(px(1.2 * scale), rail_h),
+                                            ),
+                                            gpui::rgba(0x0B0C10C0),
+                                        ));
+                                    }
+                                    // Bottom metallic thin highlight line
+                                    let bot_y = bounds.origin.y + bounds.size.height - px(13.0 * scale);
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(point(rail_left, bot_y), Size::new(px(rail_w), px(1.5 * scale))),
+                                        gpui::rgba(0x9A8F8066),
                                     ));
                                 }
-                                // Bottom metallic thin highlight line
-                                let bot_y = bounds.origin.y + bounds.size.height - px(14.0 * scale);
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(point(rail_left, bot_y), Size::new(px(rail_w), px(1.5 * scale))),
-                                    gpui::rgba(0x9A8F8055),
-                                ));
                             },
                         )
                         .absolute()
@@ -357,8 +494,9 @@ impl Render for OsdOverlay {
                             .size_full()
                             .pl(px(tip + 14.0 * scale))
                             .pr(px(tip + 14.0 * scale))
-                            .pt(px(20.0 * scale))
-                            .pb(px(16.0 * scale))
+                            .pt(px(23.0 * scale))
+                            .pb(px(15.0 * scale))
+                            .opacity(content_alpha)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -370,13 +508,7 @@ impl Render for OsdOverlay {
                                     .gap(px(10.0 * scale))
                                     .min_w_0()
                                     .flex_1()
-                                    .child(
-                                        img(brand::logo_icon_path())
-                                            .w(px(34.0 * scale))
-                                            .h(px(34.0 * scale))
-                                            .flex_shrink_0()
-                                            .object_fit(ObjectFit::Contain),
-                                    )
+                                    .child(logo_vector::dragon_logo(34.0 * scale))
                                     .child(
                                         div()
                                             .min_w_0()
@@ -500,7 +632,19 @@ impl OsdOverlay {
 
     fn toggle_playback(&mut self, cx: &mut Context<Self>) {
         self.send_media_command("playpause");
-        if let OsdInteraction::Media { playing } = &mut self.interaction {
+        if let OsdInteraction::Media {
+            playing,
+            position_ms,
+            duration_ms,
+            sampled_at,
+        } = &mut self.interaction
+        {
+            if let Some((live, _, _)) =
+                live_media_position(*position_ms, *duration_ms, *playing, *sampled_at)
+            {
+                *position_ms = Some(live);
+            }
+            *sampled_at = Some(std::time::Instant::now());
             *playing = !*playing;
         }
         cx.notify();
@@ -1206,6 +1350,9 @@ impl ControlForgeApp {
                                         session.title.clone(),
                                         artist,
                                         session.playing,
+                                        session.position_ms,
+                                        session.duration_ms,
+                                        Some(session.sampled_at),
                                         cx,
                                     );
                                 }
@@ -1621,6 +1768,9 @@ impl ControlForgeApp {
                     session.title.clone(),
                     session.artist.clone(),
                     session.playing,
+                    session.position_ms,
+                    session.duration_ms,
+                    Some(session.sampled_at),
                     cx,
                 );
                 return;
@@ -1684,7 +1834,16 @@ impl ControlForgeApp {
         );
     }
 
-    fn show_osd_media(&self, title: String, artist: String, playing: bool, cx: &mut Context<Self>) {
+    fn show_osd_media(
+        &self,
+        title: String,
+        artist: String,
+        playing: bool,
+        position_ms: Option<u64>,
+        duration_ms: Option<u64>,
+        sampled_at: Option<std::time::Instant>,
+        cx: &mut Context<Self>,
+    ) {
         self.show_osd_content(
             title,
             if artist.is_empty() {
@@ -1692,7 +1851,12 @@ impl ControlForgeApp {
             } else {
                 artist
             },
-            OsdInteraction::Media { playing },
+            OsdInteraction::Media {
+                playing,
+                position_ms,
+                duration_ms,
+                sampled_at,
+            },
             self.config.osd.duration_ms,
             cx,
         );
@@ -1754,8 +1918,8 @@ impl ControlForgeApp {
         };
         let opacity = self.config.osd.opacity;
         let animation_ms = self.config.osd.animation_ms.clamp(120, 3000);
-        let slide_from_top = self.config.osd.position != "BottomCenter";
-        let open = cx.open_window(
+        let hold_ms = duration_ms.clamp(500, 10_000);
+        cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
@@ -1766,6 +1930,8 @@ impl ControlForgeApp {
                 is_resizable: false,
                 is_minimizable: false,
                 window_background: WindowBackgroundAppearance::Transparent,
+                // Lock unfocused popup OSD to ~60 FPS so center-expand and fade stay smooth.
+                inactive_frame_interval: Some(std::time::Duration::from_millis(16)),
                 ..Default::default()
             },
             move |window, cx| {
@@ -1777,67 +1943,14 @@ impl ControlForgeApp {
                     accent,
                     opacity,
                     scale,
-                    progress: 0.0,
-                    slide_from_top,
+                    started_at: std::time::Instant::now(),
+                    anim_duration: std::time::Duration::from_millis(u64::from(animation_ms)),
+                    hold_duration: std::time::Duration::from_millis(u64::from(hold_ms)),
+                    closing: false,
                     dragging_volume: false,
                 })
             },
-        );
-        cx.spawn(async move |_, cx| {
-            let Ok(handle) = open.await else {
-                return;
-            };
-            let frame_ms = 16_u64;
-            let steps = (animation_ms as u64 / frame_ms).max(6);
-            // Smooth enter animation (ease-out cubic)
-            for step in 1..=steps {
-                let t = step as f32 / steps as f32;
-                let eased = 1.0 - (1.0 - t).powi(3);
-                if cx
-                    .update_window(handle.into(), |view, _, cx| {
-                        if let Ok(osd) = view.downcast::<OsdOverlay>() {
-                            osd.update(cx, |this, cx| {
-                                this.progress = eased;
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(frame_ms))
-                    .await;
-            }
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(
-                    duration_ms.clamp(500, 10_000) as u64,
-                ))
-                .await;
-            // Smooth exit animation (ease-in cubic)
-            for step in 1..=steps {
-                let t = step as f32 / steps as f32;
-                let eased = (1.0 - t).powi(3);
-                if cx
-                    .update_window(handle.into(), |view, _, cx| {
-                        if let Ok(osd) = view.downcast::<OsdOverlay>() {
-                            osd.update(cx, |this, cx| {
-                                this.progress = eased;
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(frame_ms))
-                    .await;
-            }
-            let _ = cx.update_window(handle.into(), |_, window, _| window.remove_window());
-        })
+        )
         .detach();
     }
 
@@ -6619,6 +6732,55 @@ fn format_performance_mode(value: Option<u8>) -> String {
         Some(2) => "静音".into(),
         Some(_) => "未知".into(),
         None => "—".into(),
+    }
+}
+
+#[cfg(test)]
+mod osd_tests {
+    use super::osd_anim_state;
+
+    #[test]
+    fn osd_expands_from_center_fades_text_and_reverses_on_exit() {
+        let anim = 0.5;
+        let hold = 2.0;
+
+        // Start: narrow closed ribbon, invisible text
+        let s0 = osd_anim_state(0.0, anim, hold);
+        assert_eq!(s0.expand_t, 0.0);
+        assert_eq!(s0.content_alpha, 0.0);
+        assert_eq!(s0.hold_remaining, 1.0);
+        assert!(!s0.finished);
+
+        // Early enter: ribbon expands before text starts fading in
+        let s_early = osd_anim_state(0.15, anim, hold);
+        assert!(s_early.expand_t > 0.5);
+        assert_eq!(s_early.content_alpha, 0.0);
+
+        // Hold midpoint: fully expanded, 50% progress bar remaining
+        let s_hold = osd_anim_state(anim + hold * 0.5, anim, hold);
+        assert_eq!(s_hold.expand_t, 1.0);
+        assert_eq!(s_hold.content_alpha, 1.0);
+        assert!((s_hold.hold_remaining - 0.5).abs() < 1e-4);
+
+        // Late exit mirrors early enter: text fades out before ribbon fully collapses
+        let s_exit = osd_anim_state(anim + hold + (anim - 0.15), anim, hold);
+        assert!((s_exit.expand_t - s_early.expand_t).abs() < 1e-4);
+        assert!((s_exit.content_alpha - s_early.content_alpha).abs() < 1e-4);
+        assert!(!s_exit.finished);
+
+        // After total duration: finished triggers window close
+        let s_done = osd_anim_state(anim * 2.0 + hold + 0.05, anim, hold);
+        assert!(s_done.finished);
+    }
+
+    #[test]
+    fn formats_media_time_and_clamps_progress() {
+        assert_eq!(super::format_media_time(102_000), "01:42");
+        assert_eq!(super::format_media_time(3_725_000), "1:02:05");
+        let (_, dur, ratio) =
+            super::live_media_position(Some(60_000), Some(120_000), false, None).unwrap();
+        assert_eq!(dur, 120_000);
+        assert!((ratio - 0.5).abs() < 1e-4);
     }
 }
 

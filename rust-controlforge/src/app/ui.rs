@@ -208,13 +208,7 @@ impl ControlForgeApp {
                     .gap_2()
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(
-                        img(brand::logo_icon_path())
-                            .w(px(26.))
-                            .h(px(26.))
-                            .flex_shrink_0()
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    .child(logo_vector::dragon_logo(26.))
                     .child("JiaoLong Control-Forge"),
             )
             .children(
@@ -586,13 +580,7 @@ impl ControlForgeApp {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        img(brand::logo_icon_path())
-                            .w(px(64.))
-                            .h(px(64.))
-                            .flex_shrink_0()
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    .child(logo_vector::dragon_logo(64.))
                     .child(
                         div()
                             .flex()

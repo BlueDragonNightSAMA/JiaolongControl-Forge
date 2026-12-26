@@ -12,6 +12,7 @@ use std::{
 use std::os::windows::ffi::OsStrExt;
 
 const SCRIPT: &[u8] = include_bytes!("../../../JiaoLongControl/Drivers/PawnIO/RyzenSMU.bin");
+const AMD17_SCRIPT: &[u8] = include_bytes!("../../../JiaoLongControl/Drivers/PawnIO/AMDFamily17.bin");
 
 type OpenFn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
 type LoadFn = unsafe extern "system" fn(*mut c_void, *const u8, usize) -> i32;
@@ -150,6 +151,10 @@ fn pawnio_candidates() -> Vec<PathBuf> {
 
 impl PawnIo {
     fn load() -> Result<Self, String> {
+        Self::load_script(SCRIPT, "RyzenSMU.bin")
+    }
+
+    fn load_script(script: &[u8], script_name: &str) -> Result<Self, String> {
         if !cfg!(target_os = "windows") {
             return Err("Ryzen SMU 仅支持 Windows".into());
         }
@@ -180,13 +185,13 @@ impl PawnIo {
             unsafe { FreeLibrary(module) };
             return Err("PawnIO 驱动服务未连接，请先安装并启动 PawnIO".into());
         }
-        let result = unsafe { load(handle, SCRIPT.as_ptr(), SCRIPT.len()) };
+        let result = unsafe { load(handle, script.as_ptr(), script.len()) };
         if result != 0 {
             unsafe {
                 close(handle);
                 FreeLibrary(module);
             }
-            return Err(format!("加载 RyzenSMU.bin 失败，错误码 0x{result:X}"));
+            return Err(format!("加载 {script_name} 失败，错误码 0x{result:X}"));
         }
         Ok(Self {
             module,
@@ -237,6 +242,7 @@ unsafe fn get_export<T>(module: *mut c_void, name: &str) -> Result<T, String> {
 }
 
 static PAWNIO: OnceLock<Mutex<Option<PawnIo>>> = OnceLock::new();
+static PAWNIO_MSR: OnceLock<Mutex<Option<PawnIo>>> = OnceLock::new();
 
 fn with_pawnio<T>(action: impl FnOnce(&PawnIo) -> Result<T, String>) -> Result<T, String> {
     let lock = PAWNIO.get_or_init(|| Mutex::new(None));
@@ -245,6 +251,164 @@ fn with_pawnio<T>(action: impl FnOnce(&PawnIo) -> Result<T, String>) -> Result<T
         *guard = Some(PawnIo::load()?);
     }
     action(guard.as_ref().expect("PawnIO initialized"))
+}
+
+fn with_msr<T>(action: impl FnOnce(&PawnIo) -> Result<T, String>) -> Result<T, String> {
+    let lock = PAWNIO_MSR.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().map_err(|_| "PawnIO MSR 锁异常".to_owned())?;
+    if guard.is_none() {
+        *guard = Some(PawnIo::load_script(AMD17_SCRIPT, "AMDFamily17.bin")?);
+    }
+    action(guard.as_ref().expect("PawnIO MSR initialized"))
+}
+
+pub fn read_msr(index: u32) -> Result<u64, String> {
+    with_msr(|pawnio| {
+        let out = pawnio.execute("ioctl_read_msr", &[u64::from(index)], 1)?;
+        Ok(out[0])
+    })
+}
+
+/// Pure-Rust AMD Family 17h/19h MSR sensor reader (Package Power, Core VID Voltage, Dynamic Clock).
+/// Zero C#, zero PowerShell, zero external binaries.
+#[derive(Default)]
+pub struct CpuMsrTelemetry {
+    energy_unit: Option<f64>,
+    prev_energy: Option<(u32, std::time::Instant)>,
+    prev_perf: Option<(u64, u64)>,
+    base_mhz: Option<f64>,
+    failed_once: bool,
+    last_retry: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CpuMsrReading {
+    pub package_power_watts: Option<f64>,
+    pub core_voltage_v: Option<f64>,
+    pub core_clock_mhz: Option<f64>,
+}
+
+impl CpuMsrTelemetry {
+    pub fn sample(&mut self, fallback_base_mhz: Option<f64>) -> CpuMsrReading {
+        const MSR_MPERF: u32 = 0x0000_00E7;
+        const MSR_APERF: u32 = 0x0000_00E8;
+        const MSR_PSTATE_0: u32 = 0xC001_0064;
+        const MSR_COFVID_STATUS: u32 = 0xC001_0293;
+        const MSR_RAPL_PWR_UNIT: u32 = 0xC001_0299;
+        const MSR_PKG_ENERGY_STAT: u32 = 0xC001_029B;
+
+        if self.failed_once
+            && self
+                .last_retry
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10))
+        {
+            return CpuMsrReading::default();
+        }
+
+        let mut reading = CpuMsrReading::default();
+
+        // 1) Package Power via AMD RAPL energy counter delta.
+        if self.energy_unit.is_none() {
+            match read_msr(MSR_RAPL_PWR_UNIT) {
+                Ok(unit_msr) => {
+                    let esu = ((unit_msr >> 8) & 0x1F) as i32;
+                    self.energy_unit = Some(0.5_f64.powi(esu));
+                    self.failed_once = false;
+                }
+                Err(_) => {
+                    self.failed_once = true;
+                    self.last_retry = Some(std::time::Instant::now());
+                    return CpuMsrReading::default();
+                }
+            }
+        }
+        if let Some(unit) = self.energy_unit {
+            if let Ok(energy_raw) = read_msr(MSR_PKG_ENERGY_STAT) {
+                let counter = (energy_raw & 0xFFFF_FFFF) as u32;
+                let now = std::time::Instant::now();
+                if let Some((prev, prev_at)) = self.prev_energy {
+                    let elapsed = now.duration_since(prev_at).as_secs_f64();
+                    if elapsed >= 0.1 {
+                        let delta = counter.wrapping_sub(prev);
+                        let watts = (f64::from(delta) * unit) / elapsed;
+                        if (0.0..=400.0).contains(&watts) {
+                            reading.package_power_watts = Some(watts);
+                        }
+                        self.prev_energy = Some((counter, now));
+                    }
+                } else {
+                    self.prev_energy = Some((counter, now));
+                }
+            }
+        }
+
+        // 2) Core Voltage + Clock via MSR_COFVID_STATUS (0xC001_0293).
+        if let Ok(cofvid) = read_msr(MSR_COFVID_STATUS) {
+            let eax = (cofvid & 0xFFFF_FFFF) as u32;
+            let fid = eax & 0xFF;
+            let dfs_id = (eax >> 8) & 0x3F;
+            let vid = (eax >> 14) & 0xFF;
+
+            // Zen 4 / Dragon Range (Family 19h Model 0x61 = AM5/FL1) uses SVI3; older uses SVI2.
+            let voltage = if matches!(family(), Family::Am5) {
+                // SVI3: 0.245 + 0.005 * vid (or 1.55 - 0.00625 * vid if out of SVI3 range)
+                let svi3 = 0.245 + 0.005 * f64::from(vid);
+                let svi2 = 1.550 - 0.00625 * f64::from(vid);
+                if (0.35..=1.65).contains(&svi3) {
+                    Some(svi3)
+                } else if (0.35..=1.65).contains(&svi2) {
+                    Some(svi2)
+                } else {
+                    None
+                }
+            } else {
+                let svi2 = 1.550 - 0.00625 * f64::from(vid);
+                (0.35..=1.65).contains(&svi2).then_some(svi2)
+            };
+            reading.core_voltage_v = voltage;
+
+            if fid > 0 && dfs_id > 0 {
+                let mhz = 200.0 * f64::from(fid) / f64::from(dfs_id);
+                if (200.0..=7500.0).contains(&mhz) {
+                    reading.core_clock_mhz = Some(mhz);
+                }
+            }
+        }
+
+        // 3) Effective dynamic clock via APERF/MPERF delta (more responsive than COFVID under boost).
+        if self.base_mhz.is_none() {
+            if let Ok(p0) = read_msr(MSR_PSTATE_0) {
+                let fid = (p0 & 0xFF) as u32;
+                let dfs_id = ((p0 >> 8) & 0x3F) as u32;
+                if fid > 0 && dfs_id > 0 {
+                    let base = 200.0 * f64::from(fid) / f64::from(dfs_id);
+                    if (500.0..=6000.0).contains(&base) {
+                        self.base_mhz = Some(base);
+                    }
+                }
+            }
+            if self.base_mhz.is_none() {
+                self.base_mhz = fallback_base_mhz;
+            }
+        }
+        if let (Some(base), Ok(aperf), Ok(mperf)) =
+            (self.base_mhz, read_msr(MSR_APERF), read_msr(MSR_MPERF))
+        {
+            if let Some((prev_a, prev_m)) = self.prev_perf {
+                let da = aperf.wrapping_sub(prev_a);
+                let dm = mperf.wrapping_sub(prev_m);
+                if dm > 0 {
+                    let eff = base * (da as f64 / dm as f64);
+                    if (200.0..=7500.0).contains(&eff) {
+                        reading.core_clock_mhz = Some(eff);
+                    }
+                }
+            }
+            self.prev_perf = Some((aperf, mperf));
+        }
+
+        reading
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -686,4 +850,39 @@ pub fn detect_core_count() -> usize {
     std::thread::available_parallelism()
         .map(|value| (value.get() / 2).max(1))
         .unwrap_or(8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pawnio_msr_telemetry_reads_live_ryzen_metrics() {
+        eprintln!("PawnIO installed: {}", is_pawnio_installed());
+        eprintln!("Family: {:?}", family());
+        let cofvid = read_msr(0xC001_0293);
+        let p0 = read_msr(0xC001_0064);
+        let rapl_unit = read_msr(0xC001_0299);
+        let pkg_energy = read_msr(0xC001_029B);
+        eprintln!(
+            "Raw MSRs: COFVID={cofvid:X?} P0={p0:X?} RAPL_UNIT={rapl_unit:X?} PKG_ENERGY={pkg_energy:X?}"
+        );
+        let mut sampler = CpuMsrTelemetry::default();
+        let _ = sampler.sample(Some(3000.0));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let sample = sampler.sample(Some(3000.0));
+        eprintln!("Sampled CPU MSR telemetry: {sample:?}");
+        if is_pawnio_installed() {
+            if let Some(w) = sample.package_power_watts {
+                assert!((0.0..=400.0).contains(&w));
+            }
+            if let Some(v) = sample.core_voltage_v {
+                assert!((0.35..=1.65).contains(&v));
+            }
+            if let Some(c) = sample.core_clock_mhz {
+                assert!((200.0..=7500.0).contains(&c));
+            }
+        }
+    }
 }
