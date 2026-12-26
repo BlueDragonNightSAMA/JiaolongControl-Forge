@@ -1,4 +1,5 @@
 ﻿param(
+    [string]$Version = "0.1.0",
     [string]$Output = (Join-Path $PSScriptRoot "JiaoLongControl-Rust-GPUI-Release")
 )
 
@@ -28,7 +29,7 @@ $icoFile = Join-Path $rustProject "assets\logo.ico"
 if ((Test-Path -LiteralPath $embedIcon) -and (Test-Path -LiteralPath $icoFile)) {
     & $embedIcon -ExePath $exe -IcoPath $icoFile
 }
-Copy-Item -LiteralPath $exe -Destination (Join-Path $Output "JiaoLongControl-Rust-GPUI.exe")
+Copy-Item -LiteralPath $exe -Destination (Join-Path $Output "JiaoLongControl-Forge.exe")
 
 $assetsOut = Join-Path $Output "assets"
 New-Item -ItemType Directory -Path $assetsOut | Out-Null
@@ -57,11 +58,11 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot "JiaoLongControl\Drivers\Blding\
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "JiaoLongControl\Drivers\PawnIO\PawnIO.LICENSE.txt") -Destination (Join-Path $Output "Drivers\PawnIO")
 
 $usage = @(
-    "JiaoLongControl-Forge (Rust + GPUI) v0.1.0",
+    "JiaoLongControl-Forge v$Version",
     "",
-    "Start: double click JiaoLongControl-Rust-GPUI.exe",
-    "Extreme startup: JiaoLongControl-Rust-GPUI.exe --extreme-performance",
-    "Boot startup: JiaoLongControl-Rust-GPUI.exe --boot",
+    "Start: double click JiaoLongControl-Forge.exe",
+    "Extreme startup: JiaoLongControl-Forge.exe --extreme-performance",
+    "Boot startup: JiaoLongControl-Forge.exe --boot",
     "",
     "Config: config\rust-controlforge.json (generated automatically on first run).",
     "CPU sensor bridge JiaoLongSensorBridge.exe supplies voltage, temperature and package power telemetry.",
@@ -72,4 +73,23 @@ $usage = @(
 )
 $usage | Set-Content -LiteralPath (Join-Path $Output "README.txt") -Encoding ASCII
 
+$zipOut = Join-Path $PSScriptRoot "JiaoLongControl-Forge-v$Version.zip"
+$setupOut = Join-Path $PSScriptRoot "JiaoLongControl-Forge-Setup-v$Version.exe"
+if (Test-Path -LiteralPath $zipOut) { Remove-Item -LiteralPath $zipOut -Force }
+Compress-Archive -Path (Join-Path $Output "*") -DestinationPath $zipOut -CompressionLevel Optimal
+
+$payloadPath = Join-Path $rustProject "target\payload.zip"
+Copy-Item -LiteralPath $zipOut -Destination $payloadPath -Force
+& $cargo build --release --manifest-path (Join-Path $rustProject "Cargo.toml") --features installer --bin jiaolong-installer
+if ($LASTEXITCODE -ne 0) {
+    throw "安装器构建失败"
+}
+$installerExe = Join-Path $rustProject "target\release\jiaolong-installer.exe"
+if ((Test-Path -LiteralPath $embedIcon) -and (Test-Path -LiteralPath $icoFile)) {
+    & $embedIcon -ExePath $installerExe -IcoPath $icoFile
+}
+Copy-Item -LiteralPath $installerExe -Destination $setupOut -Force
+
 Write-Host "Release directory created: $Output"
+Write-Host "Portable ZIP: $zipOut"
+Write-Host "Setup Installer: $setupOut"

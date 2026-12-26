@@ -19,6 +19,13 @@ static MONITORING: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_VOLUME: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
+pub(super) mod win_ffi {
+    pub(crate) use super::windows_impl::{
+        DispatchMessageW, GetMessageW, GetModuleHandleW, Message, Point, TranslateMessage,
+    };
+}
+
+#[cfg(target_os = "windows")]
 mod windows_impl {
     use super::{KeyboardEvent, EVENTS, MONITORING, SUPPRESS_VOLUME};
     use std::{
@@ -53,20 +60,20 @@ mod windows_impl {
     }
 
     #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
+    pub(crate) struct Point {
+        pub(crate) x: i32,
+        pub(crate) y: i32,
     }
 
     #[repr(C)]
-    struct Message {
-        window: *mut c_void,
-        message: u32,
-        w_param: usize,
-        l_param: isize,
-        time: u32,
-        point: Point,
-        private: u32,
+    pub(crate) struct Message {
+        pub(crate) window: *mut c_void,
+        pub(crate) message: u32,
+        pub(crate) w_param: usize,
+        pub(crate) l_param: isize,
+        pub(crate) time: u32,
+        pub(crate) point: Point,
+        pub(crate) private: u32,
     }
 
     type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
@@ -81,7 +88,7 @@ mod windows_impl {
         ) -> *mut c_void;
         fn UnhookWindowsHookEx(hook: *mut c_void) -> i32;
         fn CallNextHookEx(hook: *mut c_void, code: i32, w_param: usize, l_param: isize) -> isize;
-        fn GetMessageW(
+        pub(crate) fn GetMessageW(
             message: *mut Message,
             window: *mut c_void,
             minimum: u32,
@@ -94,15 +101,15 @@ mod windows_impl {
             maximum: u32,
             remove: u32,
         ) -> i32;
-        fn TranslateMessage(message: *const Message) -> i32;
-        fn DispatchMessageW(message: *const Message) -> isize;
+        pub(crate) fn TranslateMessage(message: *const Message) -> i32;
+        pub(crate) fn DispatchMessageW(message: *const Message) -> isize;
         fn PostThreadMessageW(thread_id: u32, message: u32, w_param: usize, l_param: isize) -> i32;
         fn GetKeyState(key: i32) -> i16;
     }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+        pub(crate) fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
         fn GetCurrentThreadId() -> u32;
     }
 

@@ -177,32 +177,81 @@ impl ControlForgeApp {
         let name = core
             .map(|c| format!("核心 {c}"))
             .unwrap_or_else(|| "全核".to_owned());
+        let target = core
+            .map(SmuInputTarget::CurveCore)
+            .unwrap_or(SmuInputTarget::CurveAll);
+        let editing = self.is_smu_input_active(target);
+        let edit_display = self.smu_input_display(target);
+        let edit_focus = self
+            .smu_input
+            .as_ref()
+            .filter(|ed| ed.target == target)
+            .map(|ed| ed.focus.clone());
         let step = |delta: i32, cx: &mut Context<Self>| {
             self.step_button(
                 &format!("co-{core:?}-{delta}"),
                 if delta < 0 { "−" } else { "+" },
-                move |this, cx| match core {
-                    Some(c) => this.adjust_smu_core(c, delta, cx),
-                    None => this.adjust_smu_all(delta, cx),
+                move |this, cx| {
+                    if this.is_smu_input_active(target) {
+                        this.commit_smu_input(cx);
+                    }
+                    match core {
+                        Some(c) => this.adjust_smu_core(c, delta, cx),
+                        None => this.adjust_smu_all(delta, cx),
+                    }
                 },
                 cx,
             )
         };
+        let mut input_box = div()
+            .id(format!("co-input-{core:?}"))
+            .min_w(px(64.))
+            .px_2()
+            .py_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if editing {
+                self.accent_color()
+            } else {
+                self.border_color()
+            })
+            .bg(if editing {
+                self.tinted()
+            } else {
+                self.sidebar_color()
+            })
+            .hover(|d| d.border_color(self.accent_color()))
+            .cursor_pointer()
+            .text_center()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_lg()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_smu_input(target, value, window, cx);
+            }))
+            .child(edit_display.unwrap_or_else(|| value.to_string()));
+        if let Some(focus) = edit_focus {
+            input_box = input_box
+                .track_focus(&focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    this.handle_smu_input_key(event, cx);
+                }));
+        }
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
             .child(step(-1, cx))
-            .child(
-                div()
-                    .w_12()
-                    .text_center()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_lg()
-                    .child(value.to_string()),
-            )
+            .child(input_box)
             .child(step(1, cx))
+            .when(editing, |d| {
+                d.child(self.step_button(
+                    &format!("co-confirm-{core:?}"),
+                    "确定",
+                    move |this, cx| this.commit_smu_input(cx),
+                    cx,
+                ))
+            })
             .child(self.primary_button(
                 &format!("co-apply-{core:?}"),
                 &format!("应用到{name}"),
@@ -262,9 +311,25 @@ impl ControlForgeApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(value.to_string()),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_core = core;
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this
+                                .smu_input
+                                .as_ref()
+                                .is_some_and(|ed| ed.target != SmuInputTarget::CurveCore(core))
+                            {
+                                this.commit_smu_input(cx);
+                            }
+                            if this.selected_core == core {
+                                this.open_smu_input(
+                                    SmuInputTarget::CurveCore(core),
+                                    value,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.selected_core = core;
+                                cx.notify();
+                            }
                         }))
                 }),
         );
@@ -402,7 +467,7 @@ impl ControlForgeApp {
             )
             .child(
                 self.caption(
-                    "偏移范围 −30 至 +30，负值表示降压。数值自动保存，点击应用后写入设备。",
+                    "偏移范围 −30 至 +30，负值表示降压。点击数值可直接键盘输入（Enter 确认，Esc 取消），点击应用后写入设备。",
                 ),
             )
     }

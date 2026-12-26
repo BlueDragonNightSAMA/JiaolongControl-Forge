@@ -1,4 +1,5 @@
 bin/
+!rust-controlforge/src/bin/
 obj/
 /packages/
 riderModule.iml
@@ -30,6 +31,10 @@ coverage
 
 *.tsbuildinfo
 JiaoLongControl.sln.DotSettings.user
+
+# Rust build artifacts
+rust-controlforge/target/
+rust-controlforge/config/
 
 # 本地工具运行时状态 (ZCode 缓存), 不进入仓库
 .zcode/

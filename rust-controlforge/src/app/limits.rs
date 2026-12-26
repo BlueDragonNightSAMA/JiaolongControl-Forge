@@ -37,6 +37,69 @@ impl Limit {
             *value = value.saturating_add(delta).clamp(self.min, self.max);
         }
     }
+
+    fn set_safe_value(&self, config: &mut SmuConfig, raw: i32) -> (i32, Option<String>) {
+        let slot = (self.edit)(config);
+        if raw == 0 {
+            *slot = 0;
+            return (0, Some(format!("{}：已设为保持默认", self.label)));
+        }
+        if self.min > 0 && raw < self.min {
+            *slot = self.min;
+            return (
+                self.min,
+                Some(format!(
+                    "{}：已安全修正为最低值 {} {}（输入 0 可恢复默认）",
+                    self.label, self.min, self.unit
+                )),
+            );
+        }
+        if raw < self.min {
+            *slot = self.min;
+            return (
+                self.min,
+                Some(format!(
+                    "{}：已限制为 {} {}（范围 {}–{} {}）",
+                    self.label, self.min, self.unit, self.min, self.max, self.unit
+                )),
+            );
+        }
+        if raw > self.max {
+            *slot = self.max;
+            return (
+                self.max,
+                Some(format!(
+                    "{}：已限制为 {} {}（范围 {}–{} {}）",
+                    self.label, self.max, self.unit, self.min, self.max, self.unit
+                )),
+            );
+        }
+        *slot = raw;
+        (raw, Some(format!("{}：已更新为 {} {}", self.label, raw, self.unit)))
+    }
+}
+
+pub(super) fn limit_allows_negative(index: usize) -> bool {
+    LIMITS.get(index).is_some_and(|item| item.min < 0)
+}
+
+pub(super) fn apply_limit_value(
+    config: &mut SmuConfig,
+    index: usize,
+    raw: i32,
+) -> (i32, Option<String>) {
+    let Some(item) = LIMITS.get(index) else {
+        return (raw, None);
+    };
+    item.set_safe_value(config, raw)
+}
+
+pub(super) fn step_limit_value(config: &mut SmuConfig, index: usize, dir: i32) -> i32 {
+    let Some(item) = LIMITS.get(index) else {
+        return 0;
+    };
+    item.adjust(config, item.step * dir.signum());
+    (item.read)(config)
 }
 
 // Keep the control, its display value and the edited field paired.
@@ -277,30 +340,57 @@ mod tests {
         assert!(smu.is_boot_item("StapmLimit"));
         assert!(!smu.toggle_boot_item("StapmLimit"));
         assert!(!smu.is_boot_item("StapmLimit"));
+
+        // Manual numeric input safety clamping
+        let (v, _) = apply_limit_value(&mut smu, 14, 5); // OcVolt too low
+        assert_eq!(v, ryzen_smu::MIN_OC_VOLT_MV);
+        assert_eq!(smu.oc_volt, ryzen_smu::MIN_OC_VOLT_MV);
+        let (v, _) = apply_limit_value(&mut smu, 14, 0); // 0 restores default
+        assert_eq!(v, 0);
+        let (v, _) = apply_limit_value(&mut smu, 6, 150000); // VrmCurrentMp1 direct entry
+        assert_eq!(v, 150000);
+        let (v, _) = apply_limit_value(&mut smu, 6, 999999); // clamped to max
+        assert_eq!(v, ryzen_smu::MAX_CURRENT_MA);
+        let (v, _) = apply_limit_value(&mut smu, 13, -150); // OcClk negative allowed
+        assert_eq!(v, -150);
     }
 }
 
 impl ControlForgeApp {
     pub(super) fn limit_editor(&self, available: f32, cx: &mut Context<Self>) -> Div {
-        let item = &LIMITS[self.selected_limit];
+        let index = self.selected_limit;
+        let item = &LIMITS[index];
         let value = (item.read)(&self.config.smu);
+        let target = SmuInputTarget::Limit(index);
+        let editing = self.is_smu_input_active(target);
+        let edit_display = self.smu_input_display(target);
+        let edit_focus = self
+            .smu_input
+            .as_ref()
+            .filter(|ed| ed.target == target)
+            .map(|ed| ed.focus.clone());
         let boot_enabled = self.config.smu.is_boot_item(item.key);
-        let hint = if item.min > 0 {
+        let hint = if editing {
+            "输入数字 · Enter 确认 · Esc 取消 · 0 恢复默认".to_owned()
+        } else if item.min > 0 {
             format!(
-                "保持默认不写入固件 · 安全范围 {}–{} {}",
+                "点击数值可手动输入 · 0 为默认 · 安全范围 {}–{} {}",
                 item.min, item.max, item.unit
             )
         } else {
             format!(
-                "保持默认不写入固件 · 范围 {}–{} {}",
+                "点击数值可手动输入 · 0 为默认 · 范围 {}–{} {}",
                 item.min, item.max, item.unit
             )
         };
         let step = |delta: i32, cx: &mut Context<Self>| {
             self.step_button(
-                &format!("limit-{}-{delta}", self.selected_limit),
+                &format!("limit-{index}-{delta}"),
                 if delta < 0 { "−" } else { "+" },
                 move |this, cx| {
+                    if this.is_smu_input_active(target) {
+                        this.commit_smu_input(cx);
+                    }
                     item.adjust(&mut this.config.smu, delta);
                     if let Err(error) = this.config.save() {
                         this.notice = Some(format!("保存参数失败：{error}"));
@@ -310,26 +400,68 @@ impl ControlForgeApp {
                 cx,
             )
         };
+        let mut input_box = div()
+            .id(("limit-input", index))
+            .min_w(px(116.))
+            .px_3()
+            .py_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if editing {
+                self.accent_color()
+            } else {
+                self.border_color()
+            })
+            .bg(if editing {
+                self.tinted()
+            } else {
+                self.sidebar_color()
+            })
+            .hover(|d| d.border_color(self.accent_color()))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_smu_input(target, value, window, cx);
+            }));
+        if let Some(focus) = edit_focus {
+            input_box = input_box
+                .track_focus(&focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    this.handle_smu_input_key(event, cx);
+                }));
+        }
+        input_box = input_box.child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(if let Some(text) = edit_display {
+                    format!("{text} {}", item.unit)
+                } else if value == 0 {
+                    "保持默认".to_owned()
+                } else {
+                    format!("{value} {}", item.unit)
+                }),
+        );
         let controls = div()
             .flex()
             .gap_2()
             .items_center()
             .child(step(-item.step, cx))
-            .child(
-                div()
-                    .w_24()
-                    .text_center()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if value == 0 {
-                        "保持默认".to_owned()
-                    } else {
-                        format!("{value} {}", item.unit)
-                    }),
-            )
+            .child(input_box)
             .child(step(item.step, cx))
-            .when(value != 0, |d| {
+            .when(editing, |d| {
                 d.child(self.step_button(
-                    &format!("limit-reset-{}", self.selected_limit),
+                    &format!("limit-confirm-{index}"),
+                    "确定",
+                    move |this, cx| this.commit_smu_input(cx),
+                    cx,
+                ))
+            })
+            .when(value != 0 && !editing, |d| {
+                d.child(self.step_button(
+                    &format!("limit-reset-{index}"),
                     "设为默认",
                     move |this, cx| {
                         *(item.edit)(&mut this.config.smu) = 0;
@@ -505,9 +637,20 @@ impl ControlForgeApp {
                             )
                             .when(selected, |d| d.child(inline_step(item.step, cx))),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_limit = index;
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this
+                            .smu_input
+                            .as_ref()
+                            .is_some_and(|ed| ed.target != SmuInputTarget::Limit(index))
+                        {
+                            this.commit_smu_input(cx);
+                        }
+                        if this.selected_limit == index {
+                            this.open_smu_input(SmuInputTarget::Limit(index), value, window, cx);
+                        } else {
+                            this.selected_limit = index;
+                            cx.notify();
+                        }
                     }))
             });
             page = page.child(

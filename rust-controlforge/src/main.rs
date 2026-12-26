@@ -62,6 +62,8 @@ fn main() {
             move |window, cx| {
                 window.set_window_title("JiaoLong Control-Forge");
                 app::apply_window_icon(window);
+                app::init_system_tray(window);
+                window.on_window_should_close(cx, |_, _| !modules::tray::hide_main_window());
                 cx.new(|cx| app::ControlForgeApp::new(window, cx, mode_override))
             },
         )

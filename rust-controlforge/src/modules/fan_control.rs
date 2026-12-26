@@ -14,11 +14,70 @@ use std::{
 };
 
 const DRIVER_SERVICE: &str = "JiaoLongDriver64";
+const EC_ADDR_PORT: u16 = 0x4E;
+const EC_DATA_PORT: u16 = 0x4F;
+const EC_I2EC_ADDR_SELECT: u8 = 0x2E;
+const EC_I2EC_DATA_SELECT: u8 = 0x2F;
 const CPU_FAN_REGISTER: u16 = 0xC83C;
 const GPU_FAN_REGISTER: u16 = 0xC83D;
 const FAN_CONTROL_REGISTER: u16 = 0x0B20;
+const CPU_FAN_ENABLE_BIT: u8 = 0x02;
+const GPU_FAN_ENABLE_BIT: u8 = 0x08;
 const MAX_FAN_BYTE: u8 = 68;
 const RPM_UNIT: u16 = 100;
+const OEM_MAX_FAN_METHOD_ID: u8 = 20;
+
+trait PortIo {
+    fn read_port(&self, address: u16) -> Result<u8, String>;
+    fn write_port(&self, address: u16, value: u8) -> Result<(), String>;
+}
+
+// Matches Blding64.cs IT5570/SuperIO I2EC indirect addressing handshake via 0x4E/0x4F.
+fn ec_select_register(io: &impl PortIo, address: u16) -> Result<(), String> {
+    io.write_port(EC_ADDR_PORT, EC_I2EC_ADDR_SELECT)?;
+    io.write_port(EC_DATA_PORT, 0x11)?;
+    io.write_port(EC_ADDR_PORT, EC_I2EC_DATA_SELECT)?;
+    io.write_port(EC_DATA_PORT, (address >> 8) as u8)?;
+
+    io.write_port(EC_ADDR_PORT, EC_I2EC_ADDR_SELECT)?;
+    io.write_port(EC_DATA_PORT, 0x10)?;
+    io.write_port(EC_ADDR_PORT, EC_I2EC_DATA_SELECT)?;
+    io.write_port(EC_DATA_PORT, address as u8)
+}
+
+fn ec_ram_read(io: &impl PortIo, address: u16) -> Result<u8, String> {
+    ec_select_register(io, address)?;
+    io.write_port(EC_ADDR_PORT, EC_I2EC_ADDR_SELECT)?;
+    io.write_port(EC_DATA_PORT, 0x12)?;
+    io.write_port(EC_ADDR_PORT, EC_I2EC_DATA_SELECT)?;
+    io.read_port(EC_DATA_PORT)
+}
+
+fn ec_ram_write(io: &impl PortIo, address: u16, value: u8) -> Result<(), String> {
+    ec_select_register(io, address)?;
+    io.write_port(EC_ADDR_PORT, EC_I2EC_ADDR_SELECT)?;
+    io.write_port(EC_DATA_PORT, 0x12)?;
+    io.write_port(EC_ADDR_PORT, EC_I2EC_DATA_SELECT)?;
+    io.write_port(EC_DATA_PORT, value)
+}
+
+fn apply_cpu_fan_speed(io: &impl PortIo, speed: u8) -> Result<(), String> {
+    ec_ram_write(io, CPU_FAN_REGISTER, speed)?;
+    let mask = ec_ram_read(io, FAN_CONTROL_REGISTER)? | CPU_FAN_ENABLE_BIT;
+    ec_ram_write(io, FAN_CONTROL_REGISTER, mask)
+}
+
+fn apply_gpu_fan_speed(io: &impl PortIo, speed: u8) -> Result<(), String> {
+    ec_ram_write(io, GPU_FAN_REGISTER, speed)?;
+    let mask = ec_ram_read(io, FAN_CONTROL_REGISTER)? | GPU_FAN_ENABLE_BIT;
+    ec_ram_write(io, FAN_CONTROL_REGISTER, mask)
+}
+
+fn release_fan_control(io: &impl PortIo) -> Result<(), String> {
+    apply_gpu_fan_speed(io, 0)?;
+    apply_cpu_fan_speed(io, 0)?;
+    ec_ram_write(io, FAN_CONTROL_REGISTER, 0x00)
+}
 
 static DRIVER_DLL: &[u8] =
     include_bytes!("../../../JiaoLongControl/Drivers/Blding/JiaoLongDriver64.dll");
@@ -108,13 +167,48 @@ impl EcDriver {
             service_created_here,
             io_lock: Mutex::new(()),
         };
-        if driver.ec_read(0x2000) == 0x55 {
-            let value = driver.ec_read(0x1060) | 0x80;
+        if driver.ec_read(0x2000).ok() == Some(0x55) {
+            let value = driver.ec_read(0x1060)? | 0x80;
             driver.ec_write(0x1060, value)?;
         }
         Ok(driver)
     }
 
+    fn ec_read(&self, address: u16) -> Result<u8, String> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| "EC 控制锁异常".to_owned())?;
+        ec_ram_read(self, address)
+    }
+
+    fn ec_write(&self, address: u16, value: u8) -> Result<(), String> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| "EC 控制锁异常".to_owned())?;
+        ec_ram_write(self, address, value)
+    }
+
+    fn set_fans(&self, cpu: u8, gpu: u8) -> Result<(), String> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| "EC 控制锁异常".to_owned())?;
+        apply_gpu_fan_speed(self, gpu)?;
+        apply_cpu_fan_speed(self, cpu)
+    }
+
+    fn release_fans(&self) -> Result<(), String> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| "EC 控制锁异常".to_owned())?;
+        release_fan_control(self)
+    }
+}
+
+impl PortIo for EcDriver {
     fn read_port(&self, address: u16) -> Result<u8, String> {
         let mut value = 0;
         if unsafe { (self.read_port)(address, &mut value, 1) } {
@@ -130,49 +224,6 @@ impl EcDriver {
         } else {
             Err(format!("写入 EC 端口 0x{address:04X} 失败"))
         }
-    }
-
-    fn select_register(&self, address: u16) -> Result<(), String> {
-        self.write_port(0x4E, 0x11)?;
-        self.write_port(0x4F, (address >> 8) as u8)?;
-        self.write_port(0x4E, 0x10)?;
-        self.write_port(0x4F, address as u8)
-    }
-
-    fn ec_read(&self, address: u16) -> u8 {
-        let Ok(_guard) = self.io_lock.lock() else {
-            return 0;
-        };
-        if self.select_register(address).is_err()
-            || self.write_port(0x4E, 0x12).is_err()
-            || self.write_port(0x4F, 0x00).is_err()
-        {
-            return 0;
-        }
-        self.read_port(0x4F).unwrap_or(0)
-    }
-
-    fn ec_write(&self, address: u16, value: u8) -> Result<(), String> {
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| "EC 控制锁异常".to_owned())?;
-        self.select_register(address)?;
-        self.write_port(0x4E, 0x12)?;
-        self.write_port(0x4F, value)
-    }
-
-    fn set_fans(&self, cpu: u8, gpu: u8) -> Result<(), String> {
-        self.ec_write(CPU_FAN_REGISTER, cpu)?;
-        self.ec_write(GPU_FAN_REGISTER, gpu)?;
-        let control = self.ec_read(FAN_CONTROL_REGISTER);
-        self.ec_write(FAN_CONTROL_REGISTER, control | 0x0A)
-    }
-
-    fn release_fans(&self) -> Result<(), String> {
-        self.ec_write(CPU_FAN_REGISTER, 0)?;
-        self.ec_write(GPU_FAN_REGISTER, 0)?;
-        self.ec_write(FAN_CONTROL_REGISTER, 0)
     }
 }
 
@@ -250,6 +301,8 @@ fn start_with_mode(config: FanConfig, initial_manual_speed: Option<u8>) -> Resul
             .filter(|temperature| (20..=120).contains(temperature))
             .ok_or_else(|| "读取不到 CPU 温度，自动风扇控制未启动".to_owned())?;
     }
+    // Match FanController.cs: turn off MaxFanSpeedSwitch before taking manual/curve EC control.
+    disable_max_fan_if_enabled();
     let driver = EcDriver::load()?;
     let running = Arc::new(AtomicBool::new(true));
     let shared_config = Arc::new(RwLock::new(config));
@@ -338,16 +391,21 @@ fn start_with_mode(config: FanConfig, initial_manual_speed: Option<u8>) -> Resul
     Ok(())
 }
 
+fn disable_max_fan_if_enabled() {
+    if crate::modules::oem::get_oem_value(OEM_MAX_FAN_METHOD_ID).ok() == Some(1) {
+        let _ = crate::modules::oem::set_max_fan(false);
+    }
+}
+
 pub fn set_manual_speed(speed_rpm: u32, config: FanConfig) -> Result<(), String> {
+    let target = speed_byte(f64::from(speed_rpm));
     let service = SERVICE.get_or_init(|| Mutex::new(None));
     let service = service.lock().map_err(|_| "风扇服务锁异常".to_owned())?;
-    let target = (f64::from(speed_rpm) / f64::from(RPM_UNIT))
-        .round()
-        .clamp(0.0, 80.0) as u8;
     if let Some(current) = service
         .as_ref()
         .filter(|service| service.running.load(Ordering::Relaxed))
     {
+        disable_max_fan_if_enabled();
         if let Ok(mut current_config) = current.config.write() {
             *current_config = config;
         }
@@ -563,4 +621,130 @@ unsafe fn get_export<T: Copy>(module: *mut c_void, name: &str) -> Result<T, Stri
         return Err(format!("驱动 DLL 缺少接口 {}", name.to_string_lossy()));
     }
     Ok(std::mem::transmute_copy(&address))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Op {
+        Read(u16),
+        Write(u16, u8),
+    }
+
+    struct MockPortIo {
+        ops: RefCell<Vec<Op>>,
+        read_value: u8,
+    }
+
+    impl PortIo for MockPortIo {
+        fn read_port(&self, address: u16) -> Result<u8, String> {
+            self.ops.borrow_mut().push(Op::Read(address));
+            Ok(self.read_value)
+        }
+
+        fn write_port(&self, address: u16, value: u8) -> Result<(), String> {
+            self.ops.borrow_mut().push(Op::Write(address, value));
+            Ok(())
+        }
+    }
+
+    fn i2ec_select_ops(address: u16) -> Vec<Op> {
+        vec![
+            Op::Write(0x4E, 0x2E),
+            Op::Write(0x4F, 0x11),
+            Op::Write(0x4E, 0x2F),
+            Op::Write(0x4F, (address >> 8) as u8),
+            Op::Write(0x4E, 0x2E),
+            Op::Write(0x4F, 0x10),
+            Op::Write(0x4E, 0x2F),
+            Op::Write(0x4F, address as u8),
+        ]
+    }
+
+    #[test]
+    fn ec_read_uses_blding64_i2ec_handshake_without_clobbering_data_port() {
+        let io = MockPortIo {
+            ops: RefCell::new(Vec::new()),
+            read_value: 0x55,
+        };
+        let value = ec_ram_read(&io, 0x2000).unwrap();
+        assert_eq!(value, 0x55);
+
+        let mut expected = i2ec_select_ops(0x2000);
+        expected.extend([
+            Op::Write(0x4E, 0x2E),
+            Op::Write(0x4F, 0x12),
+            Op::Write(0x4E, 0x2F),
+            Op::Read(0x4F),
+        ]);
+        assert_eq!(*io.ops.borrow(), expected);
+    }
+
+    #[test]
+    fn ec_write_and_fan_control_match_blding64_sequence() {
+        let io = MockPortIo {
+            ops: RefCell::new(Vec::new()),
+            read_value: 0x04,
+        };
+        apply_gpu_fan_speed(&io, 32).unwrap();
+        apply_cpu_fan_speed(&io, 28).unwrap();
+
+        let mut expected = Vec::new();
+        // GPU: write 0xC83D = 32, read 0x0B20 (0x04), write 0x0B20 = 0x0C
+        expected.extend(i2ec_select_ops(GPU_FAN_REGISTER));
+        expected.extend([
+            Op::Write(0x4E, 0x2E),
+            Op::Write(0x4F, 0x12),
+            Op::Write(0x4E, 0x2F),
+            Op::Write(0x4F, 32),
+        ]);
+        expected.extend(i2ec_select_ops(FAN_CONTROL_REGISTER));
+        expected.extend([
+            Op::Write(0x4E, 0x2E),
+            Op::Write(0x4F, 0x12),
+            Op::Write(0x4E, 0x2F),
+            Op::Read(0x4F),
+        ]);
+        expected.extend(i2ec_select_ops(FAN_CONTROL_REGISTER));
+        expected.extend([
+            Op::Write(0x4E, 0x2E),
+            Op::Write(0x4F, 0x12),
+            Op::Write(0x4E, 0x2F),
+            Op::Write(0x4F, 0x04 | 0x08),
+        ]);
+        // CPU: write 0xC83C = 28, read 0x0B20 (0x04), write 0x0B20 = 0x06
+        expected.extend(i2ec_select_ops(CPU_FAN_REGISTER));
+        expected.extend([
+            Op::Write(0x4E, 0x2E),
+            Op::Write(0x4F, 0x12),
+            Op::Write(0x4E, 0x2F),
+            Op::Write(0x4F, 28),
+        ]);
+        expected.extend(i2ec_select_ops(FAN_CONTROL_REGISTER));
+        expected.extend([
+            Op::Write(0x4E, 0x2E),
+            Op::Write(0x4F, 0x12),
+            Op::Write(0x4E, 0x2F),
+            Op::Read(0x4F),
+        ]);
+        expected.extend(i2ec_select_ops(FAN_CONTROL_REGISTER));
+        expected.extend([
+            Op::Write(0x4E, 0x2E),
+            Op::Write(0x4F, 0x12),
+            Op::Write(0x4E, 0x2F),
+            Op::Write(0x4F, 0x04 | 0x02),
+        ]);
+        assert_eq!(*io.ops.borrow(), expected);
+    }
+
+    #[test]
+    fn speed_byte_clamps_to_max_fan_byte() {
+        assert_eq!(speed_byte(0.0), 0);
+        assert_eq!(speed_byte(1600.0), 16);
+        assert_eq!(speed_byte(6800.0), 68);
+        assert_eq!(speed_byte(8000.0), 68);
+    }
 }

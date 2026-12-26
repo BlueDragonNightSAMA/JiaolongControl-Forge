@@ -7,7 +7,17 @@ license = "MIT"
 
 [features]
 default = []
+installer = []
 visual-tests = ["gpui_platform/test-support"]
+
+[[bin]]
+name = "jiaolong-control-forge"
+path = "src/main.rs"
+
+[[bin]]
+name = "jiaolong-installer"
+path = "src/bin/installer.rs"
+required-features = ["installer"]
 
 [dependencies]
 gpui = "0.3.0"

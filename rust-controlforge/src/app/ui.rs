@@ -244,7 +244,11 @@ impl ControlForgeApp {
                         .on_click(cx.listener(move |_, _, window, _| match i {
                             0 => window.minimize_window(),
                             1 => toggle_window_maximize(window),
-                            _ => window.remove_window(),
+                            _ => {
+                                if !crate::modules::tray::hide_main_window() {
+                                    window.remove_window();
+                                }
+                            }
                         }))
                 }),
             )
@@ -852,7 +856,7 @@ impl ControlForgeApp {
         let fans = self
             .panel()
             .child(self.heading("风扇与噪音"))
-            .child(self.trend(&self.fan_history, 8000., false, cx))
+            .child(self.trend(&self.fan_history, 6800., false, cx))
             .child(self.caption(format!("噪音估算   {noise}")));
         let temps = self
             .panel()

@@ -247,26 +247,65 @@ while ($true) {
     if ($thermal.Count -gt 0) { $cpuTemperature = ($thermal | Measure-Object -Maximum).Maximum }
   } catch {}
   try {
-    $mi = Get-CimInstance -Namespace root/WMI -ClassName MICommonInterface | Where-Object InstanceName -eq 'ACPI\PNP0C14\MIFS_0' | Select-Object -First 1
-    if ($mi) {
+    if (-not $script:mi) {
+      $script:mi = Get-CimInstance -Namespace root/WMI -ClassName MICommonInterface | Where-Object InstanceName -eq 'ACPI\PNP0C14\MIFS_0' | Select-Object -First 1
+    }
+    if ($script:mi) {
       [byte[]]$fanInput = New-Object byte[] 32
       $fanInput[1] = 250
       $fanInput[3] = 13
-      $fanResult = Invoke-CimMethod -InputObject $mi -MethodName MiInterface -Arguments @{ InData = $fanInput }
+      $fanResult = Invoke-CimMethod -InputObject $script:mi -MethodName MiInterface -Arguments @{ InData = $fanInput }
       if ($fanResult.OutData -and $fanResult.OutData.Length -ge 8) {
-        $gpuFan = ([int]$fanResult.OutData[5] -shl 8) -bor [int]$fanResult.OutData[4]
-        $cpuFan = ([int]$fanResult.OutData[7] -shl 8) -bor [int]$fanResult.OutData[6]
+        $rawGpuFan = ([int]$fanResult.OutData[5] -shl 8) -bor [int]$fanResult.OutData[4]
+        $rawCpuFan = ([int]$fanResult.OutData[7] -shl 8) -bor [int]$fanResult.OutData[6]
+        if ($rawGpuFan -ge 0 -and $rawGpuFan -lt 10000) { $gpuFan = $rawGpuFan }
+        if ($rawCpuFan -ge 0 -and $rawCpuFan -lt 10000) { $cpuFan = $rawCpuFan }
+      } else {
+        $script:mi = $null
       }
-      [byte[]]$modeInput = New-Object byte[] 32
-      $modeInput[1] = 250
-      $modeInput[3] = 8
-      $modeResult = Invoke-CimMethod -InputObject $mi -MethodName MiInterface -Arguments @{ InData = $modeInput }
-      if ($modeResult.OutData -and $modeResult.OutData.Length -ge 5) { $performanceMode = [int]$modeResult.OutData[4] }
-      [byte[]]$maxFanInput = New-Object byte[] 32
-      $maxFanInput[1] = 250
-      $maxFanInput[3] = 20
-      $maxFanResult = Invoke-CimMethod -InputObject $mi -MethodName MiInterface -Arguments @{ InData = $maxFanInput }
-      if ($maxFanResult.OutData -and $maxFanResult.OutData.Length -ge 5) { $maxFanEnabled = ([int]$maxFanResult.OutData[4] -eq 1) }
+      if ($script:mi) {
+        [byte[]]$modeInput = New-Object byte[] 32
+        $modeInput[1] = 250
+        $modeInput[3] = 8
+        $modeResult = Invoke-CimMethod -InputObject $script:mi -MethodName MiInterface -Arguments @{ InData = $modeInput }
+        if ($modeResult.OutData -and $modeResult.OutData.Length -ge 5) { $performanceMode = [int]$modeResult.OutData[4] }
+        [byte[]]$maxFanInput = New-Object byte[] 32
+        $maxFanInput[1] = 250
+        $maxFanInput[3] = 20
+        $maxFanResult = Invoke-CimMethod -InputObject $script:mi -MethodName MiInterface -Arguments @{ InData = $maxFanInput }
+        if ($maxFanResult.OutData -and $maxFanResult.OutData.Length -ge 5) { $maxFanEnabled = ([int]$maxFanResult.OutData[4] -eq 1) }
+      }
+    }
+  } catch {
+    $script:mi = $null
+  }
+  try {
+    if (-not $script:fanEventRegistered) {
+      $null = Register-CimIndicationEvent -Namespace root/WMI -Query 'SELECT * FROM HID_EVENT20' -SourceIdentifier 'JL_FAN_EVENT' -ErrorAction Stop
+      $script:fanEventRegistered = $true
+    }
+    $fanEvents = @(Get-Event -SourceIdentifier 'JL_FAN_EVENT' -ErrorAction SilentlyContinue)
+    if ($fanEvents.Count -gt 0) {
+      $nowUtc = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+      foreach ($ev in $fanEvents) {
+        $detail = $ev.SourceEventArgs.NewEvent.EventDetail
+        if ($detail -and $detail.Length -ge 4) {
+          $evName = [int]$detail[1]
+          $evRpm = ([int]$detail[2] -shl 8) -bor [int]$detail[3]
+          if ($evRpm -gt 0 -and $evRpm -lt 10000) {
+            if ($evName -eq 26) { $script:evCpuFan = $evRpm; $script:evCpuFanAt = $nowUtc }
+            elseif ($evName -eq 32) { $script:evGpuFan = $evRpm; $script:evGpuFanAt = $nowUtc }
+          }
+        }
+      }
+      Remove-Event -SourceIdentifier 'JL_FAN_EVENT' -ErrorAction SilentlyContinue
+    }
+    $nowUtc = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if (($null -eq $cpuFan -or $cpuFan -eq 0) -and $script:evCpuFan -and ($nowUtc - $script:evCpuFanAt) -le 5) {
+      $cpuFan = $script:evCpuFan
+    }
+    if (($null -eq $gpuFan -or $gpuFan -eq 0) -and $script:evGpuFan -and ($nowUtc - $script:evGpuFanAt) -le 5) {
+      $gpuFan = $script:evGpuFan
     }
   } catch {}
   $gpuStatus = 'NVIDIA 驱动遥测不可用'

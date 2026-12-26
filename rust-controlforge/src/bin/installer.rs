@@ -1,0 +1,868 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use gpui::{
+    div, img, prelude::*, px, rgb, rgba, App, AppContext, Bounds, Context, Div, FontWeight,
+    InteractiveElement, IntoElement, ObjectFit, Render, Size, Window, WindowBounds,
+    WindowControlArea, WindowOptions,
+};
+use gpui_platform::application;
+use std::{
+    fs,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const INSTALLER_BG: &[u8] = include_bytes!("../../assets/installer_bg.jpg");
+const LOGO_ICON: &[u8] = include_bytes!("../../assets/logo_icon.png");
+const LOGO_ICO: &[u8] = include_bytes!("../../assets/logo.ico");
+const PAYLOAD_ZIP: &[u8] = include_bytes!("../../target/payload.zip");
+
+const TARGET_PROCESSES: &[&str] = &[
+    "JiaoLongControl-Forge",
+    "JiaoLongControl-Rust-GPUI",
+    "jiaolong-control-forge",
+    "JiaoLongSensorBridge",
+    "JiaoLongControl",
+];
+const TARGET_SERVICES: &[&str] = &["JiaoLongDriver64"];
+
+fn bg_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn asset_dir() -> PathBuf {
+    std::env::temp_dir().join("JiaoLongControl-Forge-Installer")
+}
+
+fn ensure_installer_assets() -> (PathBuf, PathBuf, PathBuf) {
+    let dir = asset_dir();
+    let _ = fs::create_dir_all(&dir);
+    let bg = dir.join("installer_bg.jpg");
+    let logo = dir.join("logo_icon.png");
+    let ico = dir.join("logo.ico");
+    for (path, bytes) in [
+        (&bg, INSTALLER_BG),
+        (&logo, LOGO_ICON),
+        (&ico, LOGO_ICO),
+    ] {
+        let needs_write = fs::metadata(path)
+            .map(|m| m.len() != bytes.len() as u64)
+            .unwrap_or(true);
+        if needs_write {
+            let _ = fs::write(path, bytes);
+        }
+    }
+    (bg, logo, ico)
+}
+
+fn detect_default_install_dir() -> PathBuf {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join("Programs")
+        .join("JiaoLongControl-Forge");
+    let pf = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join("JiaoLongControl-Forge");
+    if has_existing_install(&local) {
+        local
+    } else if has_existing_install(&pf) {
+        pf
+    } else {
+        local
+    }
+}
+
+fn has_existing_install(dir: &Path) -> bool {
+    dir.join("JiaoLongControl-Forge.exe").is_file()
+        || dir.join("JiaoLongControl-Rust-GPUI.exe").is_file()
+        || dir.join("jiaolong-control-forge.exe").is_file()
+}
+
+fn detect_running_targets() -> (Vec<String>, Vec<String>) {
+    let mut procs = Vec::new();
+    let mut services = Vec::new();
+
+    if let Ok(output) = bg_cmd("tasklist").args(["/FO", "CSV", "/NH"]).output() {
+        let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        for name in TARGET_PROCESSES {
+            let needle = format!("\"{}.exe\"", name.to_ascii_lowercase());
+            if text.contains(&needle) {
+                procs.push(format!("{name}.exe"));
+            }
+        }
+    }
+
+    for svc in TARGET_SERVICES {
+        if let Ok(output) = bg_cmd("sc").args(["query", svc]).output() {
+            let text = String::from_utf8_lossy(&output.stdout).to_ascii_uppercase();
+            if output.status.success() && (text.contains("RUNNING") || text.contains("STOP_PENDING"))
+            {
+                services.push((*svc).to_owned());
+            }
+        }
+    }
+    (procs, services)
+}
+
+fn stop_targets(kill_procs: &[String], stop_svcs: &[String]) {
+    for name in kill_procs {
+        let _ = bg_cmd("taskkill").args(["/F", "/IM", name, "/T"]).output();
+    }
+    for svc in stop_svcs {
+        let _ = bg_cmd("sc").args(["stop", svc]).output();
+    }
+    if !kill_procs.is_empty() || !stop_svcs.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+}
+
+fn create_shortcut(target_exe: &Path, work_dir: &Path) {
+    let exe_str = target_exe.display().to_string().replace('\'', "''");
+    let dir_str = work_dir.display().to_string().replace('\'', "''");
+    let script = format!(
+        "$ws = New-Object -ComObject WScript.Shell; \
+$desktop = [Environment]::GetFolderPath('Desktop'); \
+$programs = [Environment]::GetFolderPath('Programs'); \
+foreach ($folder in @($desktop, $programs)) {{ \
+  $lnk = $ws.CreateShortcut((Join-Path $folder 'JiaoLong Control-Forge.lnk')); \
+  $lnk.TargetPath = '{exe_str}'; \
+  $lnk.WorkingDirectory = '{dir_str}'; \
+  $lnk.IconLocation = '{exe_str},0'; \
+  $lnk.Save() \
+}}"
+    );
+    let _ = bg_cmd("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output();
+}
+
+#[cfg(target_os = "windows")]
+fn win32_hwnd(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn apply_window_icon(window: &Window, ico_path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if !ico_path.is_file() {
+            return;
+        }
+        let Some(hwnd) = win32_hwnd(window) else {
+            return;
+        };
+        let wide: Vec<u16> = ico_path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn LoadImageW(
+                    hinst: isize,
+                    name: *const u16,
+                    kind: u32,
+                    cx: i32,
+                    cy: i32,
+                    load: u32,
+                ) -> isize;
+                fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+            }
+            let big = LoadImageW(0, wide.as_ptr(), 1, 256, 256, 0x0010);
+            let small = LoadImageW(0, wide.as_ptr(), 1, 32, 32, 0x0010);
+            if big != 0 {
+                SendMessageW(hwnd, 0x0080, 1, big);
+            }
+            if small != 0 {
+                SendMessageW(hwnd, 0x0080, 0, small);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (window, ico_path);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallState {
+    Idle,
+    Installing,
+    Done,
+    Failed,
+}
+
+struct InstallerApp {
+    bg_path: PathBuf,
+    logo_path: PathBuf,
+    install_dir: PathBuf,
+    running_procs: Vec<String>,
+    running_services: Vec<String>,
+    stop_running: bool,
+    overwrite_existing: bool,
+    create_shortcuts: bool,
+    picking_dir: bool,
+    state: InstallState,
+    progress: f32,
+    status_text: String,
+    installed_exe: Option<PathBuf>,
+}
+
+impl InstallerApp {
+    fn new() -> Self {
+        let (bg_path, logo_path, _) = ensure_installer_assets();
+        let install_dir = detect_default_install_dir();
+        let (running_procs, running_services) = detect_running_targets();
+        let has_conflict = !running_procs.is_empty() || !running_services.is_empty();
+        let existing = has_existing_install(&install_dir);
+        Self {
+            bg_path,
+            logo_path,
+            install_dir,
+            running_procs,
+            running_services,
+            stop_running: has_conflict,
+            overwrite_existing: existing,
+            create_shortcuts: true,
+            picking_dir: false,
+            state: InstallState::Idle,
+            progress: 0.0,
+            status_text: String::new(),
+            installed_exe: None,
+        }
+    }
+
+    fn rescan(&mut self, cx: &mut Context<Self>) {
+        let (procs, services) = detect_running_targets();
+        let has_conflict = !procs.is_empty() || !services.is_empty();
+        self.running_procs = procs;
+        self.running_services = services;
+        self.stop_running = has_conflict;
+        self.overwrite_existing = has_existing_install(&self.install_dir);
+        cx.notify();
+    }
+
+    fn pick_dir(&mut self, cx: &mut Context<Self>) {
+        if self.picking_dir || self.state == InstallState::Installing {
+            return;
+        }
+        self.picking_dir = true;
+        let current = self.install_dir.display().to_string().replace('\'', "''");
+        let hwnd = unsafe {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn GetForegroundWindow() -> isize;
+            }
+            GetForegroundWindow()
+        };
+        let script = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+Add-Type -AssemblyName System.Windows.Forms; \
+Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class InstOwner : IWin32Window {{ private readonly IntPtr h; public IntPtr Handle {{ get {{ return h; }} }} public InstOwner(IntPtr v) {{ h = v; }} }}'; \
+$o = [InstOwner]::new([IntPtr]::new({hwnd})); \
+$d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+$d.SelectedPath = '{current}'; \
+if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Write($d.SelectedPath) }}"
+        );
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let out = bg_cmd("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+                .output();
+            let _ = tx.send(out);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.picking_dir = false;
+                if let Ok(Ok(out)) = res {
+                    if out.status.success() {
+                        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                        if !path.is_empty() {
+                            this.install_dir = PathBuf::from(path);
+                            this.overwrite_existing = has_existing_install(&this.install_dir);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_install(&mut self, cx: &mut Context<Self>) {
+        if self.state == InstallState::Installing {
+            return;
+        }
+        let target_dir = self.install_dir.clone();
+        let existing = has_existing_install(&target_dir);
+        if existing && !self.overwrite_existing {
+            self.state = InstallState::Failed;
+            self.status_text = "目标目录已存在旧版本，请勾选「覆盖安装」或更换目录。".into();
+            cx.notify();
+            return;
+        }
+        let stop_running = self.stop_running;
+        let procs = self.running_procs.clone();
+        let services = self.running_services.clone();
+        let make_shortcuts = self.create_shortcuts;
+
+        self.state = InstallState::Installing;
+        self.progress = 0.15;
+        self.status_text = if stop_running && (!procs.is_empty() || !services.is_empty()) {
+            "正在结束运行中的进程与服务…".into()
+        } else {
+            "正在准备安装目录…".into()
+        };
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let result: Result<PathBuf, String> = (|| {
+                if stop_running && (!procs.is_empty() || !services.is_empty()) {
+                    stop_targets(&procs, &services);
+                }
+                fs::create_dir_all(&target_dir)
+                    .map_err(|e| format!("无法创建安装目录：{e}（如安装在 Program Files 请以管理员运行）"))?;
+
+                let temp_zip = asset_dir().join("payload.zip");
+                fs::write(&temp_zip, PAYLOAD_ZIP)
+                    .map_err(|e| format!("写入安装包缓存失败：{e}"))?;
+
+                let extract = bg_cmd("tar.exe")
+                    .args([
+                        "-xf",
+                        &temp_zip.display().to_string(),
+                        "-C",
+                        &target_dir.display().to_string(),
+                    ])
+                    .output()
+                    .map_err(|e| format!("解压失败：{e}"))?;
+                let _ = fs::remove_file(&temp_zip);
+
+                if !extract.status.success() {
+                    let err = String::from_utf8_lossy(&extract.stderr).trim().to_owned();
+                    return Err(if err.is_empty() {
+                        "解压失败，请检查文件是否仍被占用。".into()
+                    } else {
+                        format!("解压失败：{err}")
+                    });
+                }
+
+                let exe_path = target_dir.join("JiaoLongControl-Forge.exe");
+                if !exe_path.is_file() {
+                    return Err("安装完成但未找到主程序文件。".into());
+                }
+                // Remove legacy executable name when upgrading older preview installs.
+                let legacy_exe = target_dir.join("JiaoLongControl-Rust-GPUI.exe");
+                if legacy_exe.is_file() {
+                    let _ = fs::remove_file(&legacy_exe);
+                }
+                if make_shortcuts {
+                    create_shortcut(&exe_path, &target_dir);
+                }
+                Ok(exe_path)
+            })();
+            let _ = tx.send(result);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("安装任务意外中断".into()));
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(exe) => {
+                        this.state = InstallState::Done;
+                        this.progress = 1.0;
+                        this.installed_exe = Some(exe);
+                        this.running_procs.clear();
+                        this.running_services.clear();
+                        this.status_text = if existing {
+                            "覆盖安装完成，已保留原有配置。".into()
+                        } else {
+                            "安装完成。".into()
+                        };
+                    }
+                    Err(err) => {
+                        this.state = InstallState::Failed;
+                        this.progress = 0.0;
+                        this.status_text = err;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn launch_and_close(&self, window: &mut Window) {
+        if let Some(exe) = self.installed_exe.as_ref() {
+            let work_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+            let _ = Command::new(exe).current_dir(work_dir).spawn();
+        }
+        window.remove_window();
+    }
+
+    fn toggle_switch(&self, on: bool) -> Div {
+        div()
+            .w(px(36.))
+            .h(px(20.))
+            .rounded_full()
+            .p(px(2.))
+            .bg(if on { rgb(0x2F86CE) } else { rgb(0x2A303C) })
+            .flex()
+            .items_center()
+            .when(on, |d| d.justify_end())
+            .child(div().size(px(16.)).rounded_full().bg(rgb(0xFFFFFF)))
+    }
+}
+
+impl Render for InstallerApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = rgb(0x2F86CE);
+        let text = rgb(0xF5F7FA);
+        let muted = rgb(0x9BA5B6);
+        let border = rgba(0x3A455888);
+        let card_bg = rgba(0x0B0E14CC);
+        let has_conflict = !self.running_procs.is_empty() || !self.running_services.is_empty();
+        let conflict_summary = if has_conflict {
+            let mut items = self.running_procs.clone();
+            items.extend(self.running_services.iter().map(|s| format!("服务:{s}")));
+            format!("检测到运行中：{}", items.join("、"))
+        } else {
+            "当前无冲突进程或服务".to_owned()
+        };
+        let is_installing = self.state == InstallState::Installing;
+        let is_done = self.state == InstallState::Done;
+        let is_overwrite = has_existing_install(&self.install_dir);
+
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(rgb(0x050608))
+            .text_color(text)
+            .text_sm()
+            // Pure black katana wallpaper background
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(
+                        img(self.bg_path.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .opacity(0.68),
+                    ),
+            )
+            // Soft dark scrim for crisp button & text visibility
+            .child(div().absolute().inset_0().bg(rgba(0x05060A7A)))
+            // Main layout
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    // Title bar
+                    .child(
+                        div()
+                            .h(px(46.))
+                            .px_4()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .window_control_area(WindowControlArea::Drag)
+                                    .flex_1()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        img(self.logo_path.clone())
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("JiaoLong Control-Forge v{APP_VERSION}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("inst-min")
+                                            .w(px(32.))
+                                            .h(px(28.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|d| d.bg(rgba(0xFFFFFF18)))
+                                            .on_click(|_, window, _| window.minimize_window())
+                                            .child("—"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("inst-close")
+                                            .w(px(32.))
+                                            .h(px(28.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|d| d.bg(rgb(0xB84545)))
+                                            .on_click(|_, window, _| window.remove_window())
+                                            .child("×"),
+                                    ),
+                            ),
+                    )
+                    // Minimal content card
+                    .child(
+                        div()
+                            .flex_1()
+                            .px_5()
+                            .pb_5()
+                            .flex()
+                            .flex_col()
+                            .justify_end()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .p_4()
+                                    .rounded(px(14.))
+                                    .bg(card_bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    // Install directory selector
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(px(9.))
+                                                    .bg(rgba(0x05070BD9))
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .text_xs()
+                                                    .child(self.install_dir.display().to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("inst-browse")
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(px(9.))
+                                                    .bg(rgba(0x161B24E6))
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .hover(|d| d.border_color(accent))
+                                                    .when(is_installing, |d| d.opacity(0.5))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_dir(cx)
+                                                    }))
+                                                    .child("浏览"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("inst-rescan")
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(px(9.))
+                                                    .bg(rgba(0x161B24E6))
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .hover(|d| d.border_color(accent))
+                                                    .when(is_installing, |d| d.opacity(0.5))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.rescan(cx)
+                                                    }))
+                                                    .child("重检"),
+                                            ),
+                                    )
+                                    // Running process/service indicator
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(9.))
+                                            .bg(if has_conflict {
+                                                rgba(0xF59E0B1F)
+                                            } else {
+                                                rgba(0x22C55E1A)
+                                            })
+                                            .border_1()
+                                            .border_color(if has_conflict {
+                                                rgba(0xF59E0B88)
+                                            } else {
+                                                rgba(0x22C55E66)
+                                            })
+                                            .child(div().size(px(7.)).rounded_full().bg(
+                                                if has_conflict {
+                                                    rgb(0xF59E0B)
+                                                } else {
+                                                    rgb(0x22C55E)
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
+                                                    .child(conflict_summary),
+                                            ),
+                                    )
+                                    // Toggle options (no fluff)
+                                    .child(
+                                        div()
+                                            .grid()
+                                            .grid_cols(2)
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("inst-toggle-stop")
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(px(9.))
+                                                    .bg(rgba(0x0D1118D9))
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.stop_running = !this.stop_running;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("结束运行中的进程和服务")
+                                                    .child(self.toggle_switch(self.stop_running)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("inst-toggle-overwrite")
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(px(9.))
+                                                    .bg(rgba(0x0D1118D9))
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.overwrite_existing =
+                                                            !this.overwrite_existing;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("替换覆盖安装")
+                                                    .child(
+                                                        self.toggle_switch(self.overwrite_existing),
+                                                    ),
+                                            ),
+                                    )
+                                    // Progress + action bar
+                                    .when(!self.status_text.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(
+                                                            if self.state == InstallState::Failed {
+                                                                rgb(0xF87171)
+                                                            } else if is_done {
+                                                                rgb(0x4ADE80)
+                                                            } else {
+                                                                muted
+                                                            },
+                                                        )
+                                                        .child(self.status_text.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(4.))
+                                                        .rounded_full()
+                                                        .bg(rgba(0xFFFFFF18))
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(gpui::relative(
+                                                                    self.progress.clamp(0.0, 1.0),
+                                                                ))
+                                                                .bg(if is_done {
+                                                                    rgb(0x22C55E)
+                                                                } else {
+                                                                    accent
+                                                                }),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("inst-toggle-shortcut")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.create_shortcuts =
+                                                            !this.create_shortcuts;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.toggle_switch(self.create_shortcuts))
+                                                    .child("创建桌面与开始菜单快捷方式"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .id("inst-cancel")
+                                                            .px_4()
+                                                            .py_2()
+                                                            .rounded(px(9.))
+                                                            .bg(rgba(0x161B24E6))
+                                                            .border_1()
+                                                            .border_color(border)
+                                                            .cursor_pointer()
+                                                            .hover(|d| d.bg(rgba(0x232B38E6)))
+                                                            .on_click(|_, window, _| {
+                                                                window.remove_window()
+                                                            })
+                                                            .child(if is_done {
+                                                                "关闭"
+                                                            } else {
+                                                                "取消"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("inst-primary")
+                                                            .px_5()
+                                                            .py_2()
+                                                            .rounded(px(9.))
+                                                            .bg(accent)
+                                                            .text_color(rgb(0xFFFFFF))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .cursor_pointer()
+                                                            .hover(|d| d.opacity(0.9))
+                                                            .when(is_installing, |d| d.opacity(0.5))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    if this.state
+                                                                        == InstallState::Done
+                                                                    {
+                                                                        this.launch_and_close(
+                                                                            window,
+                                                                        );
+                                                                    } else {
+                                                                        this.start_install(cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(if is_installing {
+                                                                "安装中…"
+                                                            } else if is_done {
+                                                                "立即启动"
+                                                            } else if is_overwrite {
+                                                                "覆盖安装"
+                                                            } else {
+                                                                "安装"
+                                                            }),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn main() {
+    let (_, _, ico_path) = ensure_installer_assets();
+    application().run(move |cx: &mut App| {
+        cx.set_app_identity(
+            "JiaoLong.ControlForge.Installer",
+            "JiaoLong Control-Forge 安装器",
+        );
+        let bounds = Bounds::centered(None, Size::new(px(660.0), px(430.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                show: true,
+                focus: true,
+                is_resizable: false,
+                is_minimizable: true,
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title(&format!("JiaoLong Control-Forge v{APP_VERSION} 安装器"));
+                apply_window_icon(window, &ico_path);
+                cx.new(|_| InstallerApp::new())
+            },
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}

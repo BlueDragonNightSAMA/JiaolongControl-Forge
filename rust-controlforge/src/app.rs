@@ -53,6 +53,21 @@ enum Page {
     Appearance,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SmuInputTarget {
+    Limit(usize),
+    CurveAll,
+    CurveCore(usize),
+}
+
+#[derive(Clone)]
+struct SmuNumberEditor {
+    target: SmuInputTarget,
+    buffer: String,
+    replace_on_type: bool,
+    focus: FocusHandle,
+}
+
 #[derive(Clone)]
 struct FanNodeEditor {
     index: usize,
@@ -437,11 +452,13 @@ pub struct ControlForgeApp {
     fan_curve_gpu_selected: bool,
     fan_curve_dragging: Option<usize>,
     fan_node_editor: Option<FanNodeEditor>,
+    smu_input: Option<SmuNumberEditor>,
     smu_core_count: usize,
 }
 
 impl Drop for ControlForgeApp {
     fn drop(&mut self) {
+        crate::modules::tray::remove_icon();
         let _ = crate::modules::fan_control::stop();
         let _ = crate::modules::keyboard_gradient::stop();
         crate::modules::keyboard_hook::stop();
@@ -538,6 +555,7 @@ impl ControlForgeApp {
             fan_curve_gpu_selected: false,
             fan_curve_dragging: None,
             fan_node_editor: None,
+            smu_input: None,
             smu_core_count: crate::modules::ryzen_smu::detect_core_count(),
         };
         app.cpu_draft = app.config.cpu.clone();
@@ -2132,7 +2150,7 @@ impl ControlForgeApp {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.config.fan.manual_speed_rpm =
-                                            (this.config.fan.manual_speed_rpm + 100).min(8000);
+                                            (this.config.fan.manual_speed_rpm + 100).min(6800);
                                         cx.notify();
                                     }))
                                     .child("+ 100 RPM"),
@@ -4529,6 +4547,217 @@ impl ControlForgeApp {
         self.save_appearance(cx);
     }
 
+    fn open_smu_input(
+        &mut self,
+        target: SmuInputTarget,
+        current_value: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .smu_input
+            .as_ref()
+            .is_some_and(|ed| ed.target != target)
+        {
+            self.commit_smu_input(cx);
+        }
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        self.smu_input = Some(SmuNumberEditor {
+            target,
+            buffer: current_value.to_string(),
+            replace_on_type: true,
+            focus,
+        });
+        cx.notify();
+    }
+
+    fn is_smu_input_active(&self, target: SmuInputTarget) -> bool {
+        self.smu_input.as_ref().is_some_and(|ed| ed.target == target)
+    }
+
+    fn smu_input_display(&self, target: SmuInputTarget) -> Option<String> {
+        let ed = self.smu_input.as_ref()?;
+        if ed.target != target {
+            return None;
+        }
+        Some(if ed.buffer.is_empty() {
+            "|".to_owned()
+        } else {
+            format!("{}|", ed.buffer)
+        })
+    }
+
+    fn smu_input_allows_negative(target: SmuInputTarget) -> bool {
+        match target {
+            SmuInputTarget::Limit(index) => limits::limit_allows_negative(index),
+            SmuInputTarget::CurveAll | SmuInputTarget::CurveCore(_) => true,
+        }
+    }
+
+    fn commit_smu_input(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.smu_input.take() else {
+            return;
+        };
+        let raw = ed.buffer.trim();
+        let parsed = if raw.is_empty() || raw == "-" {
+            0
+        } else {
+            match raw.parse::<i32>() {
+                Ok(v) => v,
+                Err(_) => {
+                    self.notice = Some("输入数值无效，已取消修改".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        match ed.target {
+            SmuInputTarget::Limit(index) => {
+                let (applied, note) = limits::apply_limit_value(&mut self.config.smu, index, parsed);
+                if let Err(error) = self.config.save() {
+                    self.notice = Some(format!("保存参数失败：{error}"));
+                } else {
+                    self.notice = note.or_else(|| Some(format!("已更新参数为 {applied}")));
+                }
+            }
+            SmuInputTarget::CurveAll => {
+                let clamped = parsed.clamp(-30, 30);
+                self.config.smu.curve_optimizer_all = clamped;
+                let _ = self.config.save();
+                self.notice = Some(if clamped != parsed {
+                    format!("全核偏移已安全修正为 {clamped}（范围 −30 至 +30）")
+                } else {
+                    format!("全核偏移已更新为 {clamped}")
+                });
+            }
+            SmuInputTarget::CurveCore(core) => {
+                let clamped = parsed.clamp(-30, 30);
+                if let Some(slot) = self.config.smu.curve_optimizer_per_core.get_mut(core) {
+                    *slot = clamped;
+                    let _ = self.config.save();
+                    self.notice = Some(if clamped != parsed {
+                        format!("核心 {core} 偏移已安全修正为 {clamped}（范围 −30 至 +30）")
+                    } else {
+                        format!("核心 {core} 偏移已更新为 {clamped}")
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_smu_input_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(target) = self.smu_input.as_ref().map(|ed| ed.target) else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        let ch = event.keystroke.key_char.as_deref();
+        match key {
+            "escape" => {
+                self.smu_input = None;
+                cx.notify();
+                return;
+            }
+            "enter" | "return" => {
+                self.commit_smu_input(cx);
+                return;
+            }
+            "up" | "down" => {
+                let dir = if key == "up" { 1 } else { -1 };
+                let saved_focus = self.smu_input.as_ref().map(|ed| ed.focus.clone());
+                self.commit_smu_input(cx);
+                let next = match target {
+                    SmuInputTarget::Limit(index) => {
+                        let next = limits::step_limit_value(&mut self.config.smu, index, dir);
+                        let _ = self.config.save();
+                        next
+                    }
+                    SmuInputTarget::CurveAll => {
+                        self.adjust_smu_all(dir, cx);
+                        self.config.smu.curve_optimizer_all
+                    }
+                    SmuInputTarget::CurveCore(core) => {
+                        self.adjust_smu_core(core, dir, cx);
+                        self.config
+                            .smu
+                            .curve_optimizer_per_core
+                            .get(core)
+                            .copied()
+                            .unwrap_or(0)
+                    }
+                };
+                if let Some(focus) = saved_focus {
+                    self.smu_input = Some(SmuNumberEditor {
+                        target,
+                        buffer: next.to_string(),
+                        replace_on_type: true,
+                        focus,
+                    });
+                }
+                cx.notify();
+                return;
+            }
+            "backspace" => {
+                if let Some(ed) = self.smu_input.as_mut() {
+                    if ed.replace_on_type {
+                        ed.buffer.clear();
+                        ed.replace_on_type = false;
+                    } else {
+                        ed.buffer.pop();
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let is_minus = key == "-" || key == "minus" || key == "subtract" || ch == Some("-");
+        if is_minus && Self::smu_input_allows_negative(target) {
+            if let Some(ed) = self.smu_input.as_mut() {
+                if ed.replace_on_type {
+                    ed.buffer = "-".to_owned();
+                    ed.replace_on_type = false;
+                } else if ed.buffer.starts_with('-') {
+                    ed.buffer.remove(0);
+                } else {
+                    ed.buffer.insert(0, '-');
+                }
+                cx.notify();
+            }
+            return;
+        }
+
+        let digit = ch
+            .filter(|s| s.len() == 1 && s.chars().all(|c| c.is_ascii_digit()))
+            .or_else(|| {
+                if key.len() == 1 && key.chars().all(|c| c.is_ascii_digit()) {
+                    Some(key)
+                } else {
+                    None
+                }
+            });
+        if let Some(digit) = digit {
+            if let Some(ed) = self.smu_input.as_mut() {
+                if ed.replace_on_type {
+                    ed.buffer.clear();
+                    ed.replace_on_type = false;
+                }
+                let max_len = if ed.buffer.starts_with('-') { 8 } else { 7 };
+                if ed.buffer.len() < max_len {
+                    if ed.buffer == "0" {
+                        ed.buffer.clear();
+                    } else if ed.buffer == "-0" {
+                        ed.buffer = "-".to_owned();
+                    }
+                    ed.buffer.push_str(digit);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     fn adjust_smu_all(&mut self, delta: i32, cx: &mut Context<Self>) {
         self.config.smu.curve_optimizer_all =
             (self.config.smu.curve_optimizer_all + delta).clamp(-30, 30);
@@ -4537,6 +4766,9 @@ impl ControlForgeApp {
     }
 
     fn apply_smu_all(&mut self, cx: &mut Context<Self>) {
+        if self.is_smu_input_active(SmuInputTarget::CurveAll) {
+            self.commit_smu_input(cx);
+        }
         let value = self.config.smu.curve_optimizer_all;
         self.run_hardware_action(
             "应用全核 Curve Optimizer",
@@ -4554,6 +4786,9 @@ impl ControlForgeApp {
     }
 
     fn apply_smu_core(&mut self, core: usize, cx: &mut Context<Self>) {
+        if self.is_smu_input_active(SmuInputTarget::CurveCore(core)) {
+            self.commit_smu_input(cx);
+        }
         let value = self
             .config
             .smu
@@ -4569,6 +4804,12 @@ impl ControlForgeApp {
     }
 
     fn apply_smu_settings(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.smu_input.as_ref().map(|ed| ed.target),
+            Some(SmuInputTarget::Limit(_))
+        ) {
+            self.commit_smu_input(cx);
+        }
         let smu = self.config.smu.clone();
         if [
             smu.stapm_limit,
@@ -5696,6 +5937,14 @@ fn win32_hwnd(window: &Window) -> Option<isize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         _ => None,
+    }
+}
+
+/// Start the Windows notification-area tray icon bound to the main window.
+pub(crate) fn init_system_tray(window: &Window) {
+    #[cfg(target_os = "windows")]
+    if let Some(hwnd) = win32_hwnd(window) {
+        crate::modules::tray::start(hwnd, brand::ico_path());
     }
 }
 

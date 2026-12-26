@@ -9,6 +9,7 @@ pub mod nvidia_control;
 pub mod oem;
 pub mod ryzen_smu;
 pub mod system_info;
+pub mod tray;
 
 /// Console helpers must not create a terminal when launched by the GUI subsystem.
 /// Keep their normal pipes and allow native file/color dialogs to open.
