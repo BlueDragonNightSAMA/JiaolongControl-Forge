@@ -1,0 +1,72 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod app;
+mod config;
+mod modules;
+
+use gpui::{px, App, AppContext, Bounds, Size, TaskExt as _, WindowBounds, WindowOptions};
+use gpui_platform::application;
+use std::env;
+use std::time::Duration;
+
+fn main() {
+    app::ensure_brand_assets();
+    application().run(|cx: &mut App| {
+        cx.set_app_identity("JiaoLong.ControlForge", "JiaoLong Control-Forge");
+        #[cfg(feature = "visual-tests")]
+        if env::args().any(|arg| arg == "--render-ui") {
+            cx.spawn(async move |cx| {
+                app::render_fixtures(cx).await;
+                cx.update(|app| app.quit());
+            })
+            .detach();
+            return;
+        }
+        let saved_config = config::AppConfig::load();
+        let appearance = saved_config.appearance;
+        let bounds = Bounds::centered(
+            None,
+            Size::new(
+                px(appearance.window_width as f32),
+                px(appearance.window_height as f32),
+            ),
+            cx,
+        );
+
+        let args: Vec<String> = env::args().collect();
+        let boot_mode = args.iter().any(|arg| arg.eq_ignore_ascii_case("--boot"));
+        let force_extreme = args.iter().any(|arg| {
+            arg.eq_ignore_ascii_case("--extreme-performance")
+                || arg.eq_ignore_ascii_case("--performance")
+        });
+        let mode_override = force_extreme.then_some(true);
+        let is_extreme =
+            force_extreme || saved_config.performance_mode == config::PerformanceMode::Extreme;
+        let boot_minimized = boot_mode && (saved_config.startup.boot_minimized || is_extreme);
+
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                show: !boot_minimized,
+                focus: !boot_minimized,
+                is_resizable: true,
+                is_minimizable: true,
+                window_min_size: Some(Size::new(px(900.0), px(600.0))),
+                inactive_frame_interval: Some(Duration::from_millis(if is_extreme {
+                    500
+                } else {
+                    100
+                })),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title("JiaoLong Control-Forge");
+                app::apply_window_icon(window);
+                cx.new(|cx| app::ControlForgeApp::new(window, cx, mode_override))
+            },
+        )
+        .detach_and_log_err(cx);
+
+        cx.activate(true);
+    });
+}

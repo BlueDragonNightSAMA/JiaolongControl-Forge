@@ -1,0 +1,6253 @@
+mod brand;
+mod limits;
+mod sections;
+mod ui;
+pub(crate) use brand::ensure_brand_assets;
+use crate::config::{AppConfig, CpuConfig, CpuProfile, FanPoint, PerformanceMode};
+use crate::modules::system_info::{
+    query_overview, SystemOverview, TelemetrySampler, TelemetrySnapshot,
+};
+use gpui::{
+    canvas, div, img, point, prelude::*, px, rgb, AppContext, Bounds, Context, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Render, ScrollHandle, SharedString, Size,
+    Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+};
+use sections::Section;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use ui::{icon, ui_font, Icon};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const REPO_RELEASES_API: &str =
+    "https://api.github.com/repos/BlueDragonNightSAMA/JiaolongControl-Forge/releases/latest";
+const REPO_RELEASES_URL: &str =
+    "https://github.com/BlueDragonNightSAMA/JiaolongControl-Forge/releases";
+const AUTHOR_GITHUB_URL: &str = "https://github.com/BlueDragonNightSAMA";
+const AUTHOR_BILIBILI_URL: &str = "https://space.bilibili.com/168162766";
+const COMMUNITY_QQ_GROUP_URL: &str = "https://qm.qq.com/q/4ase4LoAJi";
+const PAWNIO_DOWNLOAD_URL: &str = "https://pawnio.eu/";
+const UPSTREAM_AUTHOR_GITHUB_URL: &str = "https://github.com/GaoXanSheng";
+
+#[derive(Clone)]
+struct SpecialNotification {
+    badge: String,
+    title: String,
+    body: String,
+    url: Option<String>,
+    is_update: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Page {
+    Dashboard,
+    Cpu,
+    Gpu,
+    RyzenSmu,
+    FanCurve,
+    Fan,
+    Keyboard,
+    Osd,
+    General,
+    Settings,
+    Appearance,
+}
+
+#[derive(Clone)]
+struct FanNodeEditor {
+    index: usize,
+    focus_rpm: bool,
+    temp_input: String,
+    rpm_input: String,
+    min_temp: u8,
+    max_temp: u8,
+    focus: FocusHandle,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LockKey {
+    Caps,
+    Num,
+    Fn,
+    Touchpad,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpuField {
+    LongPower,
+    ShortPower,
+    TemperatureLimit,
+    MaxFrequency,
+}
+
+#[derive(Clone, Copy)]
+enum OsdInteraction {
+    None,
+    Volume { percent: u8, muted: bool },
+    Keyboard { level: u8 },
+    Media { playing: bool },
+}
+
+struct OsdOverlay {
+    title: String,
+    subtitle: String,
+    interaction: OsdInteraction,
+    accent: u32,
+    opacity: u8,
+    scale: f32,
+    progress: f32,
+    slide_from_top: bool,
+    dragging_volume: bool,
+}
+
+impl Render for OsdOverlay {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = self.scale;
+        let mut controls = div().flex().items_center().gap(px(8.0 * scale));
+
+        match self.interaction {
+            OsdInteraction::Volume { percent, muted } => {
+                let fill_width = 84.0 * scale * percent as f32 / 100.0;
+                controls = controls
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(84.0 * scale))
+                            .h(px(24.0 * scale))
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(10.0 * scale))
+                                    .w(px(84.0 * scale))
+                                    .h(px(4.0 * scale))
+                                    .rounded_full()
+                                    .bg(rgb(0x3A3D48)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(10.0 * scale))
+                                    .w(px(fill_width))
+                                    .h(px(4.0 * scale))
+                                    .rounded_full()
+                                    .bg(rgb(self.accent)),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    this.dragging_volume = true;
+                                    this.update_volume_from_pointer(event.position.x.as_f32());
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                if this.dragging_volume && event.dragging() {
+                                    this.update_volume_from_pointer(event.position.x.as_f32());
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.finish_volume_drag(cx)),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.finish_volume_drag(cx)),
+                            ),
+                    )
+                    .child(self.control_button(
+                        if muted { "取消静音" } else { "静音" },
+                        |this, cx| this.toggle_mute(cx),
+                        cx,
+                    ));
+            }
+            OsdInteraction::Keyboard { level } => {
+                for selected_level in 0..=3 {
+                    let selected = selected_level <= level;
+                    controls = controls.child(
+                        div()
+                            .id(format!("osd-keyboard-level-{selected_level}"))
+                            .w(px(12.0 * scale))
+                            .h(px(12.0 * scale))
+                            .rounded(px(2.0 * scale))
+                            .bg(rgb(if selected { self.accent } else { 0x3A3D48 }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_keyboard_level(selected_level, cx)
+                            })),
+                    );
+                }
+            }
+            OsdInteraction::Media { playing } => {
+                controls = controls
+                    .child(self.control_button(
+                        "上一曲",
+                        |this, _| this.send_media_command("prev"),
+                        cx,
+                    ))
+                    .child(self.control_button(
+                        if playing { "暂停" } else { "播放" },
+                        |this, cx| this.toggle_playback(cx),
+                        cx,
+                    ))
+                    .child(self.control_button(
+                        "下一曲",
+                        |this, _| this.send_media_command("next"),
+                        cx,
+                    ));
+            }
+            OsdInteraction::None => {}
+        }
+
+        let base_opacity = (self.opacity.clamp(30, 100) as f32) / 100.0;
+        let eased = self.progress.clamp(0.0, 1.0);
+        let slide_dir = if self.slide_from_top { -1.0 } else { 1.0 };
+        let slide_y = (1.0 - eased) * slide_dir * 20.0 * scale;
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .relative()
+                    .top(px(slide_y))
+                    .w(px(440.0 * scale))
+                    .h(px(96.0 * scale))
+                    .px(px(16.0 * scale))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0 * scale))
+                    .bg(rgb(0x151722))
+                    .border_1()
+                    .border_color(rgb(self.accent))
+                    .rounded_full()
+                    .opacity(base_opacity * eased)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0 * scale))
+                            .child(
+                                img(brand::logo_icon_path())
+                                    .w(px(44.0 * scale))
+                                    .h(px(44.0 * scale))
+                                    .flex_shrink_0()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .w(px(if matches!(
+                                        self.interaction,
+                                        OsdInteraction::Media { .. }
+                                    ) {
+                                        180.0 * scale
+                                    } else {
+                                        140.0 * scale
+                                    }))
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0 * scale))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0xF5F5F7))
+                                            .text_size(px(13.0 * scale))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .line_clamp(1)
+                                            .text_ellipsis()
+                                            .child(self.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0xA6A8B5))
+                                            .text_size(px(11.0 * scale))
+                                            .line_clamp(1)
+                                            .text_ellipsis()
+                                            .child(self.subtitle.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(controls),
+            )
+    }
+}
+
+impl OsdOverlay {
+    fn control_button(
+        &self,
+        label: &'static str,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let scale = self.scale;
+        div()
+            .id(format!("osd-control-{label}"))
+            .min_w(px(24.0 * scale))
+            .h(px(28.0 * scale))
+            .px(px(5.0 * scale))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0x282B36))
+            .text_color(rgb(0xFFFFFF))
+            .text_size(px(9.0 * scale))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+            .child(label)
+    }
+
+    fn update_volume_from_pointer(&mut self, pointer_x: f32) {
+        if let OsdInteraction::Volume { percent, .. } = &mut self.interaction {
+            let track_left = 275.0 * self.scale;
+            let track_width = 84.0 * self.scale;
+            *percent = (((pointer_x - track_left) / track_width) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8;
+        }
+    }
+
+    fn finish_volume_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.dragging_volume {
+            return;
+        }
+        self.dragging_volume = false;
+        if let OsdInteraction::Volume { percent, .. } = self.interaction {
+            let target = percent;
+            std::thread::spawn(move || {
+                let _ = crate::modules::audio::set_volume(target);
+            });
+        }
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if let OsdInteraction::Volume { muted, .. } = &mut self.interaction {
+            *muted = !*muted;
+            let target = *muted;
+            std::thread::spawn(move || {
+                let _ = crate::modules::audio::set_mute(target);
+            });
+            cx.notify();
+        }
+    }
+
+    fn set_keyboard_level(&mut self, level: u8, cx: &mut Context<Self>) {
+        self.interaction = OsdInteraction::Keyboard { level };
+        self.subtitle = format!("档位 {level} / 3");
+        std::thread::spawn(move || {
+            let _ = crate::modules::oem::set_keyboard_brightness(level);
+        });
+        cx.notify();
+    }
+
+    fn send_media_command(&self, command: &'static str) {
+        std::thread::spawn(move || {
+            let _ = crate::modules::oem::send_media_command(command);
+        });
+    }
+
+    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        self.send_media_command("playpause");
+        if let OsdInteraction::Media { playing } = &mut self.interaction {
+            *playing = !*playing;
+        }
+        cx.notify();
+    }
+}
+
+pub struct ControlForgeApp {
+    page: Page,
+    cpu_drag: Option<CpuField>,
+    sections: sections::Selection,
+    page_scrolls: HashMap<(Page, Option<Section>), ScrollHandle>,
+    selected_limit: usize,
+    selected_core: usize,
+    selected_node: usize,
+    chart_hover: Option<f32>,
+    window_bounds_subscription: Option<Subscription>,
+    config: AppConfig,
+    cpu_draft: CpuConfig,
+    extreme_performance: bool,
+    notice: Option<String>,
+    last_notice: Option<String>,
+    notification_toast: Option<String>,
+    notification_toast_opacity: f32,
+    notification_generation: u64,
+    notification_history: VecDeque<(u64, String)>,
+    unread_notifications: usize,
+    special_notification: Option<SpecialNotification>,
+    pawnio_installed: Option<bool>,
+    update_checking: bool,
+    update_status: String,
+    latest_release_url: String,
+    notification_center_open: bool,
+    notification_scroll: ScrollHandle,
+    native_dialog_open: bool,
+    system_overview: Option<SystemOverview>,
+    system_info_loading: bool,
+    system_info_message: String,
+    telemetry: Option<TelemetrySnapshot>,
+    telemetry_loading: bool,
+    telemetry_polling: bool,
+    telemetry_history: VecDeque<(Option<f64>, Option<f64>)>,
+    fan_history: VecDeque<(Option<f64>, Option<f64>)>,
+    cpu_power_history: VecDeque<Option<f64>>,
+    gpu_telemetry_history: VecDeque<[Option<f64>; 6]>,
+    telemetry_history_at: Option<std::time::Instant>,
+    telemetry_sampler: TelemetrySampler,
+    telemetry_message: String,
+    system_theme_light: bool,
+    cpu_applying: bool,
+    fan_control_pending: bool,
+    hardware_action_pending: bool,
+    lock_states: [Option<bool>; 4],
+    lock_states_loading: bool,
+    logo_light: Option<bool>,
+    gpu_mode_selected: Option<u8>,
+    selected_kb_color: Option<String>,
+    selected_kb_brightness: Option<u8>,
+    osd_volume: Option<(u8, bool)>,
+    osd_polling: bool,
+    osd_last_locks: Option<(bool, bool)>,
+    osd_last_performance: Option<u8>,
+    osd_last_extra_locks: Option<(Option<bool>, Option<bool>)>,
+    media_session: Option<crate::modules::media_session::MediaSessionSnapshot>,
+    media_session_message: String,
+    media_session_polling: bool,
+    media_session_loading: bool,
+    last_media_key: Option<String>,
+    keyboard_hook_listening: bool,
+    keyboard_hook_last_lock: Option<(
+        crate::modules::keyboard_hook::KeyboardEvent,
+        std::time::Instant,
+    )>,
+    gpu_device_info: Option<String>,
+    gpu_devices: Vec<String>,
+    gpu_devices_loading: bool,
+    gpu_curve_status: Option<crate::modules::nvapi::GpuCurveStatus>,
+    gpu_curve_loading: bool,
+    gpu_curve_message: String,
+    fan_curve_gpu_selected: bool,
+    fan_curve_dragging: Option<usize>,
+    fan_node_editor: Option<FanNodeEditor>,
+    smu_core_count: usize,
+}
+
+impl Drop for ControlForgeApp {
+    fn drop(&mut self) {
+        let _ = crate::modules::fan_control::stop();
+        let _ = crate::modules::keyboard_gradient::stop();
+        crate::modules::keyboard_hook::stop();
+    }
+}
+
+impl ControlForgeApp {
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>, mode_override: Option<bool>) -> Self {
+        let mut config = AppConfig::load();
+        config.startup.auto_start = crate::modules::autostart::is_enabled();
+        let extreme_performance =
+            mode_override.unwrap_or(config.performance_mode == PerformanceMode::Extreme);
+        let gpu_device_index = config.gpu.selected_device_index;
+        if mode_override == Some(true) {
+            config.performance_mode = PerformanceMode::Extreme;
+        }
+
+        let mut app = Self {
+            page: Page::Dashboard,
+            cpu_drag: None,
+            sections: Default::default(),
+            page_scrolls: Default::default(),
+            selected_limit: 0,
+            selected_core: 0,
+            selected_node: 0,
+            chart_hover: None,
+            window_bounds_subscription: None,
+            config,
+            cpu_draft: CpuConfig::default(),
+            extreme_performance,
+            notice: None,
+            last_notice: None,
+            notification_toast: None,
+            notification_toast_opacity: 1.0,
+            notification_generation: 0,
+            notification_history: load_notification_history(),
+            unread_notifications: 0,
+            special_notification: Some(SpecialNotification {
+                badge: "置顶 · 更新".into(),
+                title: format!("当前版本 v{APP_VERSION}"),
+                body: "点击前往 GitHub 查看项目发布与更新日志。".into(),
+                url: Some(REPO_RELEASES_URL.into()),
+                is_update: false,
+            }),
+            pawnio_installed: None,
+            update_checking: false,
+            update_status: format!("当前版本 v{APP_VERSION} · 可手动检查 GitHub 最新版本"),
+            latest_release_url: REPO_RELEASES_URL.into(),
+            notification_center_open: false,
+            notification_scroll: ScrollHandle::new(),
+            native_dialog_open: false,
+            system_overview: None,
+            system_info_loading: false,
+            system_info_message: "点击刷新，读取 CPU、GPU、Windows 和内存信息".into(),
+            telemetry: None,
+            telemetry_loading: false,
+            telemetry_polling: false,
+            telemetry_history: VecDeque::with_capacity(120),
+            fan_history: VecDeque::with_capacity(120),
+            cpu_power_history: VecDeque::with_capacity(120),
+            gpu_telemetry_history: VecDeque::with_capacity(120),
+            telemetry_history_at: None,
+            telemetry_sampler: TelemetrySampler::new(gpu_device_index),
+            telemetry_message: "正在启动实时硬件采样…".into(),
+            system_theme_light: !extreme_performance
+                && crate::modules::system_info::system_prefers_light_theme(),
+            cpu_applying: false,
+            fan_control_pending: false,
+            hardware_action_pending: false,
+            lock_states: [None; 4],
+            lock_states_loading: false,
+            logo_light: None,
+            gpu_mode_selected: None,
+            selected_kb_color: None,
+            selected_kb_brightness: None,
+            osd_volume: None,
+            osd_polling: false,
+            osd_last_locks: None,
+            osd_last_performance: None,
+            osd_last_extra_locks: None,
+            media_session: None,
+            media_session_message: "正在等待系统媒体会话…".into(),
+            media_session_polling: false,
+            media_session_loading: false,
+            last_media_key: None,
+            keyboard_hook_listening: false,
+            keyboard_hook_last_lock: None,
+            gpu_device_info: None,
+            gpu_devices: Vec::new(),
+            gpu_devices_loading: false,
+            gpu_curve_status: None,
+            gpu_curve_loading: false,
+            gpu_curve_message: "点击读取显卡 V/F 曲线与当前偏移".into(),
+            fan_curve_gpu_selected: false,
+            fan_curve_dragging: None,
+            fan_node_editor: None,
+            smu_core_count: crate::modules::ryzen_smu::detect_core_count(),
+        };
+        app.cpu_draft = app.config.cpu.clone();
+        if app.config.smu.curve_optimizer_per_core.len() < app.smu_core_count {
+            app.config
+                .smu
+                .curve_optimizer_per_core
+                .resize(app.smu_core_count, 0);
+        }
+        #[cfg(feature = "visual-tests")]
+        if std::env::args().any(|arg| arg == "--render-ui") {
+            return app;
+        }
+        app.window_bounds_subscription =
+            Some(cx.observe_window_bounds(_window, |this, window, _cx| {
+                let bounds = window.bounds();
+                let width = bounds.size.width.as_f32().round() as u32;
+                let height = bounds.size.height.as_f32().round() as u32;
+                if width >= 640
+                    && height >= 480
+                    && (this.config.appearance.window_width != width
+                        || this.config.appearance.window_height != height)
+                {
+                    this.config.appearance.window_width = width;
+                    this.config.appearance.window_height = height;
+                    let _ = this.config.save();
+                }
+            }));
+        // Always apply configured startup options (CPU/GPU/SMU/auto fan curve),
+        // including in extreme performance mode — that's its primary purpose.
+        app.apply_startup_options(cx);
+        if app.config.startup.keyboard_gradient {
+            let _ = crate::modules::keyboard_gradient::start((138, 43, 226));
+        }
+        if !extreme_performance {
+            app.start_telemetry_polling(cx);
+            app.start_osd_polling(cx);
+            app.start_media_session_polling(cx);
+            app.start_keyboard_hook(cx);
+            app.refresh_system_info(cx);
+            app.check_app_update(false, cx);
+            app.check_pawnio_installed(cx);
+        } else {
+            app.telemetry_message = "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
+        }
+        app
+    }
+
+    fn check_pawnio_installed(&mut self, cx: &mut Context<Self>) {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::ryzen_smu::is_pawnio_installed());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(installed) = receiver.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let was_missing = this.pawnio_installed == Some(false);
+                this.pawnio_installed = Some(installed);
+                if !installed && !was_missing {
+                    if !this.notification_center_open {
+                        this.unread_notifications = this.unread_notifications.saturating_add(1);
+                    }
+                    this.notice = Some(
+                        "未检测到 PawnIO 驱动：Ryzen SMU 与 Curve Optimizer 调节暂不可用，请点击通知中心重要提示下载安装"
+                            .into(),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn check_app_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status = "正在连接 GitHub 检查最新版本…".into();
+            self.notice = Some("正在检查软件更新…".into());
+        }
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = fetch_latest_app_release();
+            let _ = sender.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("检查更新任务意外中断".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.update_checking = false;
+                match result {
+                    Ok(Some(release)) => {
+                        let is_newer = is_newer_version(APP_VERSION, &release.tag);
+                        this.latest_release_url = release.url.clone();
+                        if is_newer {
+                            let summary = if release.summary.is_empty() {
+                                "点击前往 GitHub 下载最新版本。".to_owned()
+                            } else {
+                                release.summary
+                            };
+                            this.special_notification = Some(SpecialNotification {
+                                badge: "新版本".into(),
+                                title: format!("发现新版本 {}", release.tag),
+                                body: summary,
+                                url: Some(release.url),
+                                is_update: true,
+                            });
+                            this.update_status = format!("发现新版本 {}（当前 v{APP_VERSION}）", release.tag);
+                            if !this.notification_center_open {
+                                this.unread_notifications =
+                                    this.unread_notifications.saturating_add(1);
+                            }
+                            this.notice = Some(format!(
+                                "发现新版本 {}，已置顶显示在通知中心",
+                                release.tag
+                            ));
+                        } else {
+                            this.special_notification = Some(SpecialNotification {
+                                badge: "置顶 · 更新".into(),
+                                title: format!("已是最新版本 v{APP_VERSION}"),
+                                body: format!("GitHub 最新发布：{} · 点击查看发布页", release.tag),
+                                url: Some(release.url),
+                                is_update: false,
+                            });
+                            this.update_status =
+                                format!("当前已是最新版本 v{APP_VERSION}（GitHub 最新：{}）", release.tag);
+                            if manual {
+                                this.notice = Some(format!("当前已是最新版本 v{APP_VERSION}"));
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        this.update_status =
+                            format!("当前版本 v{APP_VERSION} · GitHub 暂无已发布的 Release");
+                        if manual {
+                            this.notice = Some("GitHub 暂无已发布的 Release 版本".into());
+                        }
+                    }
+                    Err(error) => {
+                        this.update_status = format!("检查更新失败：{error}");
+                        if manual {
+                            this.notice = Some(format!("检查更新失败：{error}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_startup_options(&mut self, cx: &mut Context<Self>) {
+        let startup = self.config.startup.clone();
+        let cpu_profile = self.active_cpu_profile().clone();
+        let fan_config = self.config.fan.clone();
+        let smu_config = self.config.smu.clone();
+        let smu_all = smu_config.curve_optimizer_all;
+        let smu_per_core = smu_config.curve_optimizer_per_core.clone();
+        let gpu_core = self.config.gpu.core_clock_mhz;
+        let gpu_memory = self.config.gpu.memory_clock_mhz;
+        let gpu_index = self.config.gpu.selected_device_index;
+        let gpu_core_offset = self.config.gpu.core_clock_offset_mhz;
+        let gpu_memory_offset = self.config.gpu.memory_clock_offset_mhz;
+        if !(startup.advanced_fan
+            || startup.advanced_cpu
+            || startup.advanced_gpu
+            || startup.smu_curve_all
+            || startup.smu_curve_per_core
+            || !smu_config.boot_apply_items.is_empty())
+        {
+            return;
+        }
+        self.notice = Some("正在后台应用启动设置…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut failures = Vec::new();
+                    if startup.advanced_fan {
+                        if let Err(error) = crate::modules::fan_control::start(fan_config) {
+                            failures.push(format!("风扇: {error}"));
+                        }
+                    }
+                    if startup.advanced_cpu {
+                        for (label, result) in [
+                            (
+                                "CPU 长期功耗",
+                                crate::modules::oem::set_cpu_power(2, cpu_profile.long_power_watts),
+                            ),
+                            (
+                                "CPU 短期功耗",
+                                crate::modules::oem::set_cpu_power(
+                                    3,
+                                    cpu_profile.short_power_watts,
+                                ),
+                            ),
+                            (
+                                "CPU 温度墙",
+                                crate::modules::oem::set_cpu_power(
+                                    4,
+                                    cpu_profile.temperature_limit_c,
+                                ),
+                            ),
+                            (
+                                "CPU 最高频率",
+                                crate::modules::oem::set_cpu_max_frequency(
+                                    cpu_profile.max_frequency_mhz,
+                                ),
+                            ),
+                            (
+                                "CPU 睿频",
+                                crate::modules::oem::set_turbo(cpu_profile.turbo_enabled),
+                            ),
+                        ] {
+                            if let Err(error) = result {
+                                failures.push(format!("{label}: {error}"));
+                            }
+                        }
+                    }
+                    if startup.advanced_gpu {
+                        if startup.gpu_use_advanced_offsets {
+                            if gpu_core_offset != 0 || gpu_memory_offset != 0 {
+                                if let Err(error) = crate::modules::nvapi::apply_gpu_offsets(
+                                    gpu_index,
+                                    gpu_core_offset,
+                                    gpu_memory_offset,
+                                ) {
+                                    failures.push(format!("GPU 高级偏移: {error}"));
+                                }
+                            }
+                        } else {
+                            if gpu_core > 0 {
+                                if let Err(error) = crate::modules::nvidia_control::lock_gpu_clock(
+                                    gpu_index, gpu_core, None,
+                                ) {
+                                    failures.push(format!("GPU 核心频率: {error}"));
+                                }
+                            }
+                            if gpu_memory > 0 {
+                                if let Err(error) =
+                                    crate::modules::nvidia_control::lock_memory_clock(
+                                        gpu_index, gpu_memory, None,
+                                    )
+                                {
+                                    failures.push(format!("GPU 显存频率: {error}"));
+                                }
+                            }
+                        }
+                    }
+                    if startup.smu_curve_all {
+                        if let Err(error) =
+                            crate::modules::ryzen_smu::set_curve_optimizer_all(smu_all)
+                        {
+                            failures.push(format!("SMU 全核: {error}"));
+                        }
+                    }
+                    if startup.smu_curve_per_core {
+                        for (core, value) in smu_per_core.into_iter().enumerate() {
+                            if let Err(error) =
+                                crate::modules::ryzen_smu::set_curve_optimizer_per_core(
+                                    core as u32,
+                                    value,
+                                )
+                            {
+                                failures.push(format!("SMU 核心 {core}: {error}"));
+                            }
+                        }
+                    }
+                    if !smu_config.boot_apply_items.is_empty() {
+                        let pick = |key: &str, value: i32| {
+                            if smu_config.is_boot_item(key) {
+                                value
+                            } else {
+                                0
+                            }
+                        };
+                        let params = [
+                            pick("StapmLimit", smu_config.stapm_limit),
+                            pick("StapmTime", smu_config.stapm_time),
+                            pick("FastLimit", smu_config.fast_limit),
+                            pick("SlowLimit", smu_config.slow_limit),
+                            pick("SlowTime", smu_config.slow_time),
+                            pick("PptLimitRsmu", smu_config.ppt_limit_rsmu),
+                            pick("VrmCurrentMp1", smu_config.vrm_current_mp1),
+                            pick("VrmCurrentRsmu", smu_config.vrm_current_rsmu),
+                            pick("EdcLimitMp1", smu_config.edc_limit_mp1),
+                            pick("EdcLimitRsmu", smu_config.edc_limit_rsmu),
+                            pick("TempLimitMp1", smu_config.temp_limit_mp1),
+                            pick("TempLimitRsmu", smu_config.temp_limit_rsmu),
+                            pick("PboScalar", smu_config.pbo_scalar),
+                            pick("OcClk", smu_config.oc_clk),
+                            pick("OcVolt", smu_config.oc_volt),
+                        ];
+                        if params.iter().any(|value| *value != 0) {
+                            if let Err(error) =
+                                crate::modules::ryzen_smu::set_power_and_oc_parameters(
+                                    params[0], params[1], params[2], params[3], params[4],
+                                    params[5], params[6], params[7], params[8], params[9],
+                                    params[10], params[11], params[12], params[13], params[14],
+                                )
+                            {
+                                failures.push(format!("SMU 参数: {error}"));
+                            }
+                        }
+                    }
+                    failures
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(if result.is_empty() {
+                    "启动设置已应用".into()
+                } else {
+                    format!("启动设置部分失败：{}", result.join("；"))
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.notification_center_open = false;
+        self.cpu_drag = None;
+        self.chart_hover = None;
+        if page == Page::Gpu && self.gpu_devices.is_empty() && !self.gpu_devices_loading {
+            self.refresh_gpu_device_info(cx);
+        }
+        if page == Page::General {
+            self.refresh_lock_states(cx);
+        }
+        if page == Page::Osd {
+            self.refresh_osd_volume(cx);
+        }
+        if matches!(
+            page,
+            Page::Dashboard | Page::Cpu | Page::Gpu | Page::RyzenSmu | Page::Fan
+        ) {
+            self.start_telemetry_polling(cx);
+        } else {
+            self.telemetry_sampler.stop();
+        }
+        cx.notify();
+    }
+
+    fn refresh_osd_volume(&mut self, cx: &mut Context<Self>) {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::audio::get_volume());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(volume)) = receiver.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.osd_volume = Some((volume.volume_percent, volume.muted));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_osd_polling(&mut self, cx: &mut Context<Self>) {
+        if self.osd_polling {
+            return;
+        }
+        self.osd_polling = true;
+        cx.spawn(async move |this, cx| {
+            let mut reader = crate::modules::oem::OsdReader::default();
+            loop {
+                let Ok(delay) = this.update(cx, |this, _| {
+                    this.config.osd.poll_interval_ms.clamp(500, 5000)
+                }) else {
+                    break;
+                };
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay.into()))
+                    .await;
+                let Ok((active, enabled)) = this.update(cx, |this, _| {
+                    if this.extreme_performance {
+                        this.osd_polling = false;
+                    }
+                    (this.osd_polling, this.config.osd.enabled)
+                }) else {
+                    break;
+                };
+                if !active {
+                    break;
+                }
+                if !enabled {
+                    reader = Default::default();
+                    continue;
+                }
+                let (next_reader, status) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let status = reader.read();
+                        (reader, status)
+                    })
+                    .await;
+                reader = next_reader;
+                if this
+                    .update(cx, |this, cx| {
+                        if this.extreme_performance || !this.config.osd.enabled {
+                            return;
+                        }
+                        let mut changed = false;
+                        if let Some(state) = status {
+                            if let Some(mode) = state.mode {
+                                changed |= this.config.osd.show_performance_mode
+                                    && this.osd_last_performance.is_some_and(|v| v != mode);
+                                this.osd_last_performance = Some(mode);
+                            }
+                            let (prev_fn, prev_pad) = this.osd_last_extra_locks.unwrap_or_default();
+                            changed |= this.config.osd.show_fn_lock
+                                && prev_fn.zip(state.fn_lock).is_some_and(|(a, b)| a != b);
+                            changed |= this.config.osd.show_touchpad
+                                && prev_pad.zip(state.touchpad).is_some_and(|(a, b)| a != b);
+                            this.osd_last_extra_locks =
+                                Some((state.fn_lock.or(prev_fn), state.touchpad.or(prev_pad)));
+                        }
+                        if changed {
+                            this.show_osd_preview(cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_media_session_polling(&mut self, cx: &mut Context<Self>) {
+        if self.media_session_polling {
+            return;
+        }
+        self.media_session_polling = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let should_query = this
+                .update(cx, |this, _| {
+                    if this.extreme_performance {
+                        this.media_session_polling = false;
+                        this.media_session_loading = false;
+                        return false;
+                    }
+                    if this.media_session_loading {
+                        false
+                    } else {
+                        this.media_session_loading = true;
+                        true
+                    }
+                })
+                .unwrap_or(false);
+            if !should_query {
+                let keep_running = this
+                    .update(cx, |this, _| !this.extreme_performance)
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+                continue;
+            }
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(crate::modules::media_session::current_session());
+            });
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("Windows 媒体会话查询任务中断".into()));
+            let keep_running = this
+                .update(cx, |this, cx| {
+                    if this.extreme_performance {
+                        this.media_session_polling = false;
+                        this.media_session_loading = false;
+                        return false;
+                    }
+                    this.media_session_loading = false;
+                    match result {
+                        Ok(Some(session)) => {
+                            let key = format!(
+                                "{}|{}|{}",
+                                session.title, session.artist, session.source_app_id
+                            );
+                            let changed = this.last_media_key.as_ref() != Some(&key);
+                            this.last_media_key = Some(key);
+                            this.media_session_message = format!(
+                                "{} · {} · {}",
+                                session.title,
+                                if session.artist.is_empty() {
+                                    "未知艺术家"
+                                } else {
+                                    session.artist.as_str()
+                                },
+                                if session.playing {
+                                    "正在播放"
+                                } else {
+                                    "已暂停"
+                                }
+                            );
+                            this.media_session = Some(session.clone());
+                            if changed
+                                && session.playing
+                                && this.config.osd.enabled
+                                && this.config.osd.show_media
+                            {
+                                let artist = if session.artist.is_empty() {
+                                    "正在播放".to_owned()
+                                } else {
+                                    session.artist.clone()
+                                };
+                                this.show_osd_media(
+                                    session.title.clone(),
+                                    artist,
+                                    session.playing,
+                                    cx,
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            this.media_session = None;
+                            this.last_media_key = None;
+                            this.media_session_message = "当前没有可显示的媒体会话".into();
+                        }
+                        Err(error) => {
+                            this.media_session_message = error;
+                        }
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_running {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn start_keyboard_hook(&mut self, cx: &mut Context<Self>) {
+        let monitoring = !self.extreme_performance;
+        crate::modules::keyboard_hook::set_monitoring(monitoring);
+        crate::modules::keyboard_hook::set_volume_suppression(
+            monitoring && self.config.osd.enabled && self.config.osd.suppress_native_volume_osd,
+        );
+        if self.keyboard_hook_listening {
+            return;
+        }
+        self.keyboard_hook_listening = true;
+        let mut events = crate::modules::keyboard_hook::start();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+
+            while let Some(event) = events.next().await {
+                let (monitoring, enabled, suppress_volume) = this
+                    .update(cx, |this, _| {
+                        (
+                            !this.extreme_performance,
+                            this.config.osd.enabled,
+                            this.config.osd.suppress_native_volume_osd,
+                        )
+                    })
+                    .unwrap_or((false, false, false));
+                if !monitoring || !enabled {
+                    continue;
+                }
+
+                match event {
+                    crate::modules::keyboard_hook::KeyboardEvent::VolumeUp
+                    | crate::modules::keyboard_hook::KeyboardEvent::VolumeDown
+                    | crate::modules::keyboard_hook::KeyboardEvent::VolumeMute => {
+                        if suppress_volume {
+                            let _ = this.update(cx, |this, cx| match event {
+                                crate::modules::keyboard_hook::KeyboardEvent::VolumeUp => {
+                                    this.set_osd_volume(2, cx)
+                                }
+                                crate::modules::keyboard_hook::KeyboardEvent::VolumeDown => {
+                                    this.set_osd_volume(-2, cx)
+                                }
+                                crate::modules::keyboard_hook::KeyboardEvent::VolumeMute => {
+                                    this.toggle_osd_mute(cx)
+                                }
+                                _ => {}
+                            });
+                            continue;
+                        }
+
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(120))
+                            .await;
+                        let (sender, receiver) = futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            let _ = sender.send(crate::modules::audio::get_volume());
+                        });
+                        if let Ok(Ok(volume)) = receiver.await {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.extreme_performance
+                                    || !this.config.osd.enabled
+                                    || !this.config.osd.show_volume
+                                {
+                                    return;
+                                }
+                                this.osd_volume = Some((volume.volume_percent, volume.muted));
+                                this.show_osd_volume(volume.volume_percent, volume.muted, cx);
+                                cx.notify();
+                            });
+                        }
+                    }
+                    lock_event => {
+                        let is_lock = matches!(
+                            lock_event,
+                            crate::modules::keyboard_hook::KeyboardEvent::CapsLock
+                                | crate::modules::keyboard_hook::KeyboardEvent::NumLock
+                                | crate::modules::keyboard_hook::KeyboardEvent::ScrollLock
+                        );
+                        if !is_lock {
+                            continue;
+                        }
+                        let debounce = this
+                            .update(cx, |this, _| {
+                                let now = std::time::Instant::now();
+                                if this.keyboard_hook_last_lock.is_some_and(
+                                    |(last_event, last_at)| {
+                                        last_event == lock_event
+                                            && now.duration_since(last_at)
+                                                < std::time::Duration::from_millis(300)
+                                    },
+                                ) {
+                                    false
+                                } else {
+                                    this.keyboard_hook_last_lock = Some((lock_event, now));
+                                    true
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !debounce {
+                            continue;
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(120))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.extreme_performance
+                                || !this.config.osd.enabled
+                                || !this.config.osd.show_lock_keys
+                            {
+                                return;
+                            }
+                            let (title, index) = match lock_event {
+                                crate::modules::keyboard_hook::KeyboardEvent::CapsLock => {
+                                    ("大写锁定", Some(0))
+                                }
+                                crate::modules::keyboard_hook::KeyboardEvent::NumLock => {
+                                    ("数字锁定", Some(1))
+                                }
+                                crate::modules::keyboard_hook::KeyboardEvent::ScrollLock => {
+                                    ("滚动锁定", None)
+                                }
+                                _ => return,
+                            };
+                            let Some(is_on) =
+                                crate::modules::keyboard_hook::current_lock_state(lock_event)
+                            else {
+                                return;
+                            };
+                            if let Some(index) = index {
+                                this.lock_states[index] = Some(is_on);
+                            }
+                            let caps = crate::modules::keyboard_hook::current_lock_state(
+                                crate::modules::keyboard_hook::KeyboardEvent::CapsLock,
+                            );
+                            let num = crate::modules::keyboard_hook::current_lock_state(
+                                crate::modules::keyboard_hook::KeyboardEvent::NumLock,
+                            );
+                            if let (Some(caps), Some(num)) = (caps, num) {
+                                this.osd_last_locks = Some((caps, num));
+                            }
+                            this.show_osd_message(
+                                format!("{title} · {}", if is_on { "已开启" } else { "已关闭" }),
+                                this.config.osd.duration_ms,
+                                cx,
+                            );
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn set_osd_volume(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let current = self.osd_volume.map(|value| value.0).unwrap_or(50);
+        let target = (current as i32 + delta).clamp(0, 100) as u8;
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = crate::modules::audio::set_volume(target)
+                .and_then(|_| crate::modules::audio::get_volume());
+            let _ = sender.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("音量操作任务中断".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(match result {
+                    Ok(volume) => {
+                        this.osd_volume = Some((volume.volume_percent, volume.muted));
+                        let message = format!(
+                            "系统音量：{}%{}",
+                            volume.volume_percent,
+                            if volume.muted { "（静音）" } else { "" }
+                        );
+                        if this.config.osd.enabled && this.config.osd.show_volume {
+                            this.show_osd_volume(volume.volume_percent, volume.muted, cx);
+                        }
+                        message
+                    }
+                    Err(error) => error,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_gpu_device_info(&mut self, cx: &mut Context<Self>) {
+        if self.gpu_devices_loading {
+            return;
+        }
+        self.gpu_devices_loading = true;
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let devices = crate::modules::nvidia_control::device_summaries();
+            let gpu_mode = crate::modules::oem::get_oem_value(9).ok().filter(|v| *v <= 1);
+            let _ = sender.send((devices, gpu_mode));
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, gpu_mode) = receiver
+                .await
+                .unwrap_or_else(|_| (Err("GPU 信息查询任务中断".into()), None));
+            let _ = this.update(cx, |this, cx| {
+                this.gpu_devices_loading = false;
+                if gpu_mode.is_some() {
+                    this.gpu_mode_selected = gpu_mode;
+                }
+                this.notice = Some(match result {
+                    Ok(devices) => {
+                        this.gpu_device_info = Some(
+                            devices
+                                .iter()
+                                .enumerate()
+                                .map(|(index, device)| format!("GPU {index}: {device}"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                        this.gpu_devices = devices;
+                        if !this.gpu_devices.is_empty()
+                            && this.config.gpu.selected_device_index as usize
+                                >= this.gpu_devices.len()
+                        {
+                            this.config.gpu.selected_device_index = 0;
+                            this.telemetry_sampler.set_gpu_index(0);
+                            let _ = this.config.save();
+                        }
+                        "NVIDIA 设备信息已读取".into()
+                    }
+                    Err(error) => error,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_gpu_curve_status(&mut self, cx: &mut Context<Self>) {
+        if self.gpu_curve_loading {
+            return;
+        }
+        self.gpu_curve_loading = true;
+        self.gpu_curve_message = "正在通过 NVAPI 读取 V/F 曲线…".into();
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let gpu_index = self.config.gpu.selected_device_index;
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::nvapi::get_gpu_curve_status(gpu_index));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("NVAPI 曲线读取任务中断".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.gpu_curve_loading = false;
+                match result {
+                    Ok(status) => {
+                        this.gpu_curve_message = if status.supported {
+                            format!("{} · V/F 曲线可用", status.gpu_name)
+                        } else {
+                            format!(
+                                "{} · {}",
+                                status.gpu_name,
+                                status.reason.as_deref().unwrap_or("V/F 曲线不可用")
+                            )
+                        };
+                        this.gpu_curve_status = Some(status);
+                    }
+                    Err(error) => {
+                        this.gpu_curve_message = error;
+                        this.gpu_curve_status = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_gpu_tuning_action(
+        &mut self,
+        label: &str,
+        action: impl FnOnce() -> Result<(), String> + Send + 'static,
+        reset_offsets_on_success: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hardware_action_pending {
+            return;
+        }
+        self.hardware_action_pending = true;
+        self.notice = Some(format!("正在执行：{label}…"));
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(action());
+        });
+        let label = label.to_owned();
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("GPU 调校任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.hardware_action_pending = false;
+                this.notice = Some(match result {
+                    Ok(()) => {
+                        if reset_offsets_on_success {
+                            this.config.gpu.core_clock_offset_mhz = 0;
+                            this.config.gpu.memory_clock_offset_mhz = 0;
+                        }
+                        match this.config.save() {
+                            Ok(()) => format!("{label}：已应用并保存设置"),
+                            Err(error) => format!("{label}：硬件已应用，但保存配置失败：{error}"),
+                        }
+                    }
+                    Err(error) => format!("{label}失败：{error}"),
+                });
+                this.refresh_gpu_curve_status(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_gpu_offsets(&mut self, cx: &mut Context<Self>) {
+        let core_offset = self.config.gpu.core_clock_offset_mhz;
+        let memory_offset = self.config.gpu.memory_clock_offset_mhz;
+        let gpu_index = self.config.gpu.selected_device_index;
+        self.run_gpu_tuning_action(
+            "应用 GPU 核心/显存偏移",
+            move || crate::modules::nvapi::apply_gpu_offsets(gpu_index, core_offset, memory_offset),
+            false,
+            cx,
+        );
+    }
+
+    fn reset_gpu_curve(&mut self, cx: &mut Context<Self>) {
+        let gpu_index = self.config.gpu.selected_device_index;
+        self.run_gpu_tuning_action(
+            "重置 GPU V/F 曲线与偏移",
+            move || crate::modules::nvapi::reset_gpu_curve(gpu_index),
+            true,
+            cx,
+        );
+    }
+
+    fn toggle_osd_mute(&mut self, cx: &mut Context<Self>) {
+        let muted = self.osd_volume.map(|value| value.1).unwrap_or(false);
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = crate::modules::audio::set_mute(!muted)
+                .and_then(|_| crate::modules::audio::get_volume());
+            let _ = sender.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("静音操作任务中断".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(match result {
+                    Ok(volume) => {
+                        this.osd_volume = Some((volume.volume_percent, volume.muted));
+                        let message = if volume.muted {
+                            "系统已静音".into()
+                        } else {
+                            "已取消静音".into()
+                        };
+                        if this.config.osd.enabled && this.config.osd.show_volume {
+                            this.show_osd_volume(volume.volume_percent, volume.muted, cx);
+                        }
+                        message
+                    }
+                    Err(error) => error,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn show_osd_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.config.osd.enabled {
+            self.notice = Some("请先启用 OSD 屏幕显示".into());
+            cx.notify();
+            return;
+        }
+        if self.config.osd.show_media {
+            if let Some(session) = &self.media_session {
+                self.show_osd_media(
+                    session.title.clone(),
+                    session.artist.clone(),
+                    session.playing,
+                    cx,
+                );
+                return;
+            }
+        }
+        if let Some((caps, num)) = self.osd_last_locks {
+            self.show_osd_message(
+                format!(
+                    "锁定键 · Caps {} · Num {}",
+                    if caps { "开" } else { "关" },
+                    if num { "开" } else { "关" }
+                ),
+                self.config.osd.duration_ms,
+                cx,
+            );
+            return;
+        }
+        if let Some(mode) = self.osd_last_performance {
+            self.show_osd_message(
+                format!("性能模式 · {}", format_performance_mode(Some(mode))),
+                self.config.osd.duration_ms,
+                cx,
+            );
+            return;
+        }
+        if let Some((volume, muted)) = self.osd_volume {
+            self.show_osd_volume(volume, muted, cx);
+            return;
+        }
+        self.show_osd_message(
+            "JiaoLongControl OSD".into(),
+            self.config.osd.duration_ms,
+            cx,
+        );
+    }
+
+    fn show_osd_message(&self, message: String, duration_ms: u32, cx: &mut Context<Self>) {
+        self.show_osd_content(
+            "JiaoLongControl".into(),
+            message,
+            OsdInteraction::None,
+            duration_ms,
+            cx,
+        );
+    }
+
+    fn show_osd_volume(&self, volume: u8, muted: bool, cx: &mut Context<Self>) {
+        self.show_osd_content(
+            "音量".into(),
+            if muted {
+                format!("{volume}% · 已静音")
+            } else {
+                format!("{volume}%")
+            },
+            OsdInteraction::Volume {
+                percent: volume,
+                muted,
+            },
+            self.config.osd.duration_ms,
+            cx,
+        );
+    }
+
+    fn show_osd_media(&self, title: String, artist: String, playing: bool, cx: &mut Context<Self>) {
+        self.show_osd_content(
+            title,
+            if artist.is_empty() {
+                "正在播放".into()
+            } else {
+                artist
+            },
+            OsdInteraction::Media { playing },
+            self.config.osd.duration_ms,
+            cx,
+        );
+    }
+
+    fn show_osd_keyboard(&self, level: u8, cx: &mut Context<Self>) {
+        self.show_osd_content(
+            "键盘背光".into(),
+            format!("档位 {} / 3", level.min(3)),
+            OsdInteraction::Keyboard {
+                level: level.min(3),
+            },
+            self.config.osd.duration_ms,
+            cx,
+        );
+    }
+
+    fn show_osd_content(
+        &self,
+        title: String,
+        subtitle: String,
+        interaction: OsdInteraction,
+        duration_ms: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let scale = self.config.osd.scale.clamp(100, 200) as f32 / 100.0;
+        let window_size = Size::new(px(460.0 * scale), px(120.0 * scale));
+        let bounds = cx
+            .primary_display()
+            .map(|display| {
+                let visible = display.visible_bounds();
+                let left = visible.origin.x.as_f32();
+                let top = visible.origin.y.as_f32();
+                let width = visible.size.width.as_f32();
+                let height = visible.size.height.as_f32();
+                let window_width = window_size.width.as_f32();
+                let window_height = window_size.height.as_f32();
+                let max_x = (width - window_width).max(0.0);
+                let max_y = (height - window_height).max(0.0);
+                let (x, y) = match self.config.osd.position.as_str() {
+                    "BottomCenter" => (
+                        left + ((width - window_width) / 2.0).max(0.0),
+                        top + max_y - 28.0,
+                    ),
+                    "Custom" => (
+                        left + max_x * self.config.osd.custom_x.min(100) as f32 / 100.0,
+                        top + max_y * self.config.osd.custom_y.min(100) as f32 / 100.0,
+                    ),
+                    _ => (left + ((width - window_width) / 2.0).max(0.0), top + 28.0),
+                };
+                Bounds::new(point(px(x), px(y)), window_size)
+            })
+            .unwrap_or_else(|| Bounds::centered(None, window_size, cx));
+        let accent = match interaction {
+            OsdInteraction::Volume { .. } => 0x3B82F6,
+            OsdInteraction::Keyboard { .. } => 0x8A2BE2,
+            OsdInteraction::Media { .. } => 0x22D3EE,
+            OsdInteraction::None => 0x34D399,
+        };
+        let opacity = self.config.osd.opacity;
+        let animation_ms = self.config.osd.animation_ms.clamp(120, 3000);
+        let slide_from_top = self.config.osd.position != "BottomCenter";
+        let open = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                strip_osd_window_chrome(window);
+                cx.new(|_| OsdOverlay {
+                    title,
+                    subtitle,
+                    interaction,
+                    accent,
+                    opacity,
+                    scale,
+                    progress: 0.0,
+                    slide_from_top,
+                    dragging_volume: false,
+                })
+            },
+        );
+        cx.spawn(async move |_, cx| {
+            let Ok(handle) = open.await else {
+                return;
+            };
+            let frame_ms = 16_u64;
+            let steps = (animation_ms as u64 / frame_ms).max(6);
+            // Smooth enter animation (ease-out cubic)
+            for step in 1..=steps {
+                let t = step as f32 / steps as f32;
+                let eased = 1.0 - (1.0 - t).powi(3);
+                if cx
+                    .update_window(handle.into(), |view, _, cx| {
+                        if let Ok(osd) = view.downcast::<OsdOverlay>() {
+                            osd.update(cx, |this, cx| {
+                                this.progress = eased;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(frame_ms))
+                    .await;
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(
+                    duration_ms.clamp(500, 10_000) as u64,
+                ))
+                .await;
+            // Smooth exit animation (ease-in cubic)
+            for step in 1..=steps {
+                let t = step as f32 / steps as f32;
+                let eased = (1.0 - t).powi(3);
+                if cx
+                    .update_window(handle.into(), |view, _, cx| {
+                        if let Ok(osd) = view.downcast::<OsdOverlay>() {
+                            osd.update(cx, |this, cx| {
+                                this.progress = eased;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(frame_ms))
+                    .await;
+            }
+            let _ = cx.update_window(handle.into(), |_, window, _| window.remove_window());
+        })
+        .detach();
+    }
+
+    fn start_telemetry_polling(&mut self, cx: &mut Context<Self>) {
+        if self.extreme_performance {
+            return;
+        }
+        self.telemetry_sampler.start();
+        if self.telemetry_polling {
+            return;
+        }
+        self.telemetry_polling = true;
+        self.telemetry_loading = true;
+        self.telemetry_message = "正在启动常驻硬件采样器…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            let keep_polling = this
+                .update(cx, |this, cx| {
+                    if this.extreme_performance
+                        || !matches!(
+                            this.page,
+                            Page::Dashboard | Page::Cpu | Page::Gpu | Page::RyzenSmu | Page::Fan
+                        )
+                    {
+                        this.telemetry_polling = false;
+                        return false;
+                    }
+                    if let Some(result) = this.telemetry_sampler.try_next() {
+                        this.telemetry_loading = false;
+                        match result {
+                            Ok(telemetry) => {
+                                if let Some(light) = telemetry.system_theme_light {
+                                    this.system_theme_light = light;
+                                }
+                                let should_record = this
+                                    .telemetry_history_at
+                                    .is_none_or(|last| last.elapsed().as_secs_f32() >= 0.5);
+                                if should_record {
+                                    if this.fan_history.len() == 120 {
+                                        this.fan_history.pop_front();
+                                    }
+                                    this.fan_history
+                                        .push_back((telemetry.cpu_fan_rpm, telemetry.gpu_fan_rpm));
+                                    this.telemetry_history.push_back((
+                                        telemetry.cpu_temperature_c,
+                                        telemetry.gpu_temperature_c,
+                                    ));
+                                    this.gpu_telemetry_history.push_back([
+                                        telemetry.gpu_usage_percent,
+                                        telemetry.gpu_memory_usage_percent,
+                                        telemetry.gpu_core_clock_mhz,
+                                        telemetry.gpu_memory_clock_mhz,
+                                        telemetry.gpu_temperature_c,
+                                        telemetry.gpu_fan_percent,
+                                    ]);
+                                    this.cpu_power_history
+                                        .push_back(telemetry.cpu_package_power_watts);
+                                    this.telemetry_history_at = Some(std::time::Instant::now());
+                                    if this.telemetry_history.len() > 120 {
+                                        this.telemetry_history.pop_front();
+                                    }
+                                    if this.gpu_telemetry_history.len() > 120 {
+                                        this.gpu_telemetry_history.pop_front();
+                                    }
+                                    if this.cpu_power_history.len() > 120 {
+                                        this.cpu_power_history.pop_front();
+                                    }
+                                }
+                                this.telemetry = Some(telemetry);
+                                this.telemetry_message =
+                                    "实时采样中 · 温度曲线约每 0.5 秒记录一次".into();
+                            }
+                            Err(error) => this.telemetry_message = error,
+                        }
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_polling {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_system_info(&mut self, cx: &mut Context<Self>) {
+        if self.system_info_loading {
+            return;
+        }
+        self.system_info_loading = true;
+        self.system_info_message = "正在读取系统信息…".into();
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(query_overview());
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("系统信息查询任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.system_info_loading = false;
+                match result {
+                    Ok(overview) => {
+                        this.system_overview = Some(overview);
+                        this.system_info_message = "系统信息已更新".into();
+                    }
+                    Err(error) => this.system_info_message = error,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn active_cpu_profile(&self) -> &CpuProfile {
+        match self.cpu_draft.selected_profile.as_str() {
+            "performance" => &self.cpu_draft.performance,
+            "saving" => &self.cpu_draft.saving,
+            "custom" => &self.cpu_draft.custom,
+            _ => &self.cpu_draft.default,
+        }
+    }
+
+    fn adjust_cpu(&mut self, field: CpuField, delta: i32, cx: &mut Context<Self>) {
+        let profile = match self.cpu_draft.selected_profile.as_str() {
+            "performance" => &mut self.cpu_draft.performance,
+            "saving" => &mut self.cpu_draft.saving,
+            "custom" => &mut self.cpu_draft.custom,
+            _ => &mut self.cpu_draft.default,
+        };
+        match field {
+            CpuField::LongPower => {
+                profile.long_power_watts =
+                    (i32::from(profile.long_power_watts) + delta).clamp(5, 120) as u8;
+            }
+            CpuField::ShortPower => {
+                profile.short_power_watts =
+                    (i32::from(profile.short_power_watts) + delta).clamp(5, 150) as u8;
+            }
+            CpuField::TemperatureLimit => {
+                profile.temperature_limit_c =
+                    (i32::from(profile.temperature_limit_c) + delta).clamp(60, 105) as u8;
+            }
+            CpuField::MaxFrequency => {
+                profile.max_frequency_mhz = (i64::from(profile.max_frequency_mhz)
+                    + i64::from(delta) * 100)
+                    .clamp(2000, 6000) as u32;
+            }
+        }
+        self.notice = Some("CPU 参数已暂存；点击应用保存，或取消放弃修改".into());
+        cx.notify();
+    }
+
+    fn select_cpu_profile(&mut self, profile: &str, cx: &mut Context<Self>) {
+        self.cpu_draft.selected_profile = profile.into();
+        self.notice = Some("CPU 档位已暂存".into());
+        cx.notify();
+    }
+
+    fn reset_cpu_profile(&mut self, cx: &mut Context<Self>) {
+        let selected = self.cpu_draft.selected_profile.clone();
+        let defaults = match selected.as_str() {
+            "performance" => CpuProfile {
+                long_power_watts: 65,
+                short_power_watts: 90,
+                temperature_limit_c: 95,
+                max_frequency_mhz: 4700,
+                turbo_enabled: true,
+            },
+            "saving" => CpuProfile {
+                long_power_watts: 30,
+                short_power_watts: 45,
+                temperature_limit_c: 85,
+                max_frequency_mhz: 3800,
+                turbo_enabled: true,
+            },
+            "custom" => CpuProfile {
+                long_power_watts: 45,
+                short_power_watts: 55,
+                temperature_limit_c: 95,
+                max_frequency_mhz: 4800,
+                turbo_enabled: true,
+            },
+            _ => CpuProfile {
+                long_power_watts: 45,
+                short_power_watts: 65,
+                temperature_limit_c: 90,
+                max_frequency_mhz: 4400,
+                turbo_enabled: true,
+            },
+        };
+        let profile = match selected.as_str() {
+            "performance" => &mut self.cpu_draft.performance,
+            "saving" => &mut self.cpu_draft.saving,
+            "custom" => &mut self.cpu_draft.custom,
+            _ => &mut self.cpu_draft.default,
+        };
+        *profile = defaults;
+        self.notice = Some("当前 CPU 档位已恢复默认值（暂存中）".into());
+        cx.notify();
+    }
+
+    fn cancel_cpu_edits(&mut self, cx: &mut Context<Self>) {
+        self.cpu_draft = self.config.cpu.clone();
+        self.notice = Some("已取消 CPU 修改，恢复到上次保存的内容".into());
+        cx.notify();
+    }
+
+    fn set_cpu_turbo(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let profile = match self.cpu_draft.selected_profile.as_str() {
+            "performance" => &mut self.cpu_draft.performance,
+            "saving" => &mut self.cpu_draft.saving,
+            "custom" => &mut self.cpu_draft.custom,
+            _ => &mut self.cpu_draft.default,
+        };
+        profile.turbo_enabled = enabled;
+        self.notice = Some("睿频设置已暂存".into());
+        cx.notify();
+    }
+
+    fn apply_cpu_profile(&mut self, cx: &mut Context<Self>) {
+        if self.cpu_applying {
+            return;
+        }
+        let profile = self.active_cpu_profile().clone();
+        let draft = self.cpu_draft.clone();
+        let optimizer_per_core = self.config.startup.cpu_curve_optimizer_per_core;
+        let optimizer_all = self.config.smu.curve_optimizer_all;
+        let optimizer_cores = self.config.smu.curve_optimizer_per_core.clone();
+        self.cpu_applying = true;
+        self.notice = Some("正在应用 CPU 设置…".into());
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut failures = Vec::new();
+            for (label, result) in [
+                (
+                    "长期功耗",
+                    crate::modules::oem::set_cpu_power(2, profile.long_power_watts),
+                ),
+                (
+                    "短期功耗",
+                    crate::modules::oem::set_cpu_power(3, profile.short_power_watts),
+                ),
+                (
+                    "温度墙",
+                    crate::modules::oem::set_cpu_power(4, profile.temperature_limit_c),
+                ),
+                (
+                    "最高频率",
+                    crate::modules::oem::set_cpu_max_frequency(profile.max_frequency_mhz),
+                ),
+                (
+                    "睿频",
+                    crate::modules::oem::set_turbo(profile.turbo_enabled),
+                ),
+            ] {
+                if let Err(error) = result {
+                    failures.push(format!("{label}: {error}"));
+                }
+            }
+            if optimizer_per_core {
+                for (core, value) in optimizer_cores.into_iter().enumerate() {
+                    if let Err(error) =
+                        crate::modules::ryzen_smu::set_curve_optimizer_per_core(core as u32, value)
+                    {
+                        failures.push(format!("核心 {core} Curve Optimizer: {error}"));
+                    }
+                }
+            } else if let Err(error) =
+                crate::modules::ryzen_smu::set_curve_optimizer_all(optimizer_all)
+            {
+                failures.push(format!("全核 Curve Optimizer: {error}"));
+            }
+            let _ = sender.send(failures);
+        });
+        cx.spawn(async move |this, cx| {
+            let failures = receiver
+                .await
+                .unwrap_or_else(|_| vec!["应用任务中断".into()]);
+            let _ = this.update(cx, |this, cx| {
+                this.cpu_applying = false;
+                this.config.cpu = draft;
+                let save_result = this.config.save();
+                this.cpu_draft = this.config.cpu.clone();
+                this.notice = Some(if let Err(error) = save_result {
+                    format!("CPU 设置已尝试应用，但配置保存失败：{error}")
+                } else if failures.is_empty() {
+                    "CPU 配置已应用并保存".into()
+                } else {
+                    format!("配置已保存，部分硬件设置失败：{}", failures.join("；"))
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_performance_mode(&mut self, mode: u8, cx: &mut Context<Self>) {
+        self.notice = Some("正在切换设备性能模式…".into());
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::oem::set_performance_mode(mode));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("切换任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(match result {
+                    Ok(()) => {
+                        this.telemetry_sampler.start();
+                        format!("已请求切换为{}", format_performance_mode(Some(mode)))
+                    }
+                    Err(error) => error,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_max_fan(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.fan_control_pending {
+            return;
+        }
+        self.fan_control_pending = true;
+        self.notice = Some(if enabled {
+            "正在请求设备启用最高转速…".into()
+        } else {
+            "正在请求设备恢复自动转速…".into()
+        });
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = crate::modules::fan_control::stop()
+                .and_then(|()| crate::modules::oem::set_max_fan(enabled));
+            let _ = sender.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("风扇操作任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.fan_control_pending = false;
+                this.notice = Some(match result {
+                    Ok(()) => {
+                        this.telemetry_sampler.start();
+                        if enabled {
+                            "设备已接受最高转速请求".into()
+                        } else {
+                            "设备已接受恢复自动转速请求".into()
+                        }
+                    }
+                    Err(error) => error,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn fan_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let telemetry = self.telemetry.as_ref();
+        let max_fan = telemetry.and_then(|value| value.max_fan_enabled);
+        let manual_speed = self.config.fan.manual_speed_rpm;
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.page_title("风扇控制", "查看实时转速，选择手动控制或自动曲线。"))
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(if available >= 780. { 4 } else { 2 })
+                    .gap_2()
+                    .child(self.parameter_tile(
+                        "CPU 风扇",
+                        format_rpm(telemetry.and_then(|value| value.cpu_fan_rpm)),
+                    ))
+                    .child(self.parameter_tile(
+                        "GPU 风扇",
+                        format_rpm(telemetry.and_then(|value| value.gpu_fan_rpm)),
+                    ))
+                    .child(
+                        self.parameter_tile(
+                            "最高转速",
+                            max_fan
+                                .map(|enabled| if enabled { "已开启" } else { "已关闭" })
+                                .unwrap_or("无法读取"),
+                        ),
+                    )
+                    .child(self.parameter_tile("手动目标转速", format!("{manual_speed} RPM"))),
+            )
+            .child(
+                self.panel()
+                    .gap_2()
+                    .child(self.section_label(Icon::Fan, "手动转速"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("manual-fan-speed-down")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .border_1()
+                                    .border_color(self.border_color())
+                                    .bg(self.sidebar_color())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.fan.manual_speed_rpm =
+                                            this.config.fan.manual_speed_rpm.saturating_sub(100);
+                                        cx.notify();
+                                    }))
+                                    .child("− 100 RPM"),
+                            )
+                            .child(
+                                div()
+                                    .id("manual-fan-speed-up")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .border_1()
+                                    .border_color(self.border_color())
+                                    .bg(self.sidebar_color())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.fan.manual_speed_rpm =
+                                            (this.config.fan.manual_speed_rpm + 100).min(8000);
+                                        cx.notify();
+                                    }))
+                                    .child("+ 100 RPM"),
+                            )
+                            .child(
+                                div()
+                                    .id("manual-fan-speed-apply")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .bg(self.accent_color())
+                                    .text_color(self.on_accent())
+                                    .cursor_pointer()
+                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let speed = this.config.fan.manual_speed_rpm;
+                                        let config = this.config.fan.clone();
+                                        let app_config = this.config.clone();
+                                        this.run_hardware_action(
+                                            "应用手动风扇转速",
+                                            move || {
+                                                app_config.save()?;
+                                                crate::modules::fan_control::set_manual_speed(
+                                                    speed, config,
+                                                )
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child("应用手动转速"),
+                            )
+                            .child(
+                                div()
+                                    .id("manual-fan-release")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .border_1()
+                                    .border_color(self.border_color())
+                                    .bg(self.sidebar_color())
+                                    .cursor_pointer()
+                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_hardware_action(
+                                            "释放手动风扇转速",
+                                            crate::modules::fan_control::stop,
+                                            cx,
+                                        )
+                                    }))
+                                    .child("恢复自动控制"),
+                            ),
+                    ),
+            )
+            .child(
+                self.panel()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .child(self.section_label(Icon::Bolt, "最高转速"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("fan-max-on")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .bg(self.sidebar_color())
+                                    .hover(|d| d.bg(self.tinted()))
+                                    .cursor_pointer()
+                                    .when(self.fan_control_pending, |this| this.opacity(0.5))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.set_max_fan(true, cx)),
+                                    )
+                                    .child("开启"),
+                            )
+                            .child(
+                                div()
+                                    .id("fan-max-off")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .border_1()
+                                    .border_color(self.border_color())
+                                    .bg(self.sidebar_color())
+                                    .cursor_pointer()
+                                    .when(self.fan_control_pending, |this| this.opacity(0.5))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.set_max_fan(false, cx)),
+                                    )
+                                    .child("恢复设备控制"),
+                            ),
+                    ),
+            )
+            .child(
+                self.panel()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .child(self.section_label(Icon::Curve, "自动风扇控制"))
+                    .child(self.step_button(
+                        "open-curve",
+                        "编辑风扇曲线",
+                        |this, cx| this.select_page(Page::FanCurve, cx),
+                        cx,
+                    )),
+            )
+    }
+
+    fn run_hardware_action<F>(&mut self, label: &str, action: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce() -> Result<(), String> + Send + 'static,
+    {
+        if self.hardware_action_pending {
+            return;
+        }
+        self.hardware_action_pending = true;
+        self.notice = Some(format!("正在执行：{label}…"));
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(action());
+        });
+        let label = label.to_owned();
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("设备操作任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.hardware_action_pending = false;
+                this.notice = Some(match result {
+                    Ok(()) => format!("{label}：设备已接受请求"),
+                    Err(error) => format!("{label}失败：{error}"),
+                });
+                if this.page == Page::General {
+                    this.refresh_lock_states(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_lock_states(&mut self, cx: &mut Context<Self>) {
+        if self.lock_states_loading {
+            return;
+        }
+        // Immediately reflect Windows Caps/Num lock states without waiting for WMI.
+        if let Some((caps, num)) = crate::modules::keyboard_hook::current_lock_states() {
+            self.lock_states[0] = Some(caps);
+            self.lock_states[1] = Some(num);
+        }
+        self.lock_states_loading = true;
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = crate::modules::oem::get_general_states();
+            let _ = sender.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("锁定状态读取任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.lock_states_loading = false;
+                if let Some((caps, num)) = crate::modules::keyboard_hook::current_lock_states() {
+                    this.lock_states[0] = Some(caps);
+                    this.lock_states[1] = Some(num);
+                }
+                match result {
+                    Ok((fn_lock, touchpad, logo_light)) => {
+                        this.lock_states[2] = fn_lock;
+                        this.lock_states[3] = touchpad;
+                        this.logo_light = logo_light;
+                    }
+                    Err(error) => {
+                        this.notice = Some(format!("读取固件开关状态失败：{error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_lock(&mut self, key: LockKey, cx: &mut Context<Self>) {
+        let index = match key {
+            LockKey::Caps => 0,
+            LockKey::Num => 1,
+            LockKey::Fn => 2,
+            LockKey::Touchpad => 3,
+        };
+        let Some(enabled) = self.lock_states[index].map(|value| !value) else {
+            self.notice = Some("当前状态未知，正在重新读取；请稍后再试".into());
+            self.refresh_lock_states(cx);
+            cx.notify();
+            return;
+        };
+        let (label, action): (&str, Box<dyn FnOnce() -> Result<(), String> + Send>) = match key {
+            LockKey::Caps => (
+                "切换大写键锁定",
+                Box::new(|| crate::modules::oem::tap_windows_lock_key(0x14)),
+            ),
+            LockKey::Num => (
+                "切换数字键锁定",
+                Box::new(|| crate::modules::oem::tap_windows_lock_key(0x90)),
+            ),
+            LockKey::Fn => (
+                "切换功能键锁定",
+                Box::new(move || crate::modules::oem::set_lock_state(11, enabled)),
+            ),
+            LockKey::Touchpad => (
+                "切换触摸板锁定",
+                Box::new(move || crate::modules::oem::set_lock_state(12, enabled)),
+            ),
+        };
+        self.run_hardware_action(label, action, cx);
+    }
+
+    fn adjust_fan_point(
+        &mut self,
+        index: usize,
+        temperature_delta: i16,
+        speed_delta: i16,
+        cx: &mut Context<Self>,
+    ) {
+        let curve = if self.fan_curve_gpu_selected {
+            &mut self.config.fan.gpu_curve
+        } else {
+            &mut self.config.fan.cpu_curve
+        };
+        if index >= curve.len() {
+            return;
+        }
+        let min_temperature = if index == 0 {
+            40
+        } else {
+            curve[index - 1].temperature_c.saturating_add(1) as i16
+        };
+        let max_temperature = if index + 1 == curve.len() {
+            105
+        } else {
+            curve[index + 1].temperature_c.saturating_sub(1) as i16
+        };
+        let point = &mut curve[index];
+        point.temperature_c = (i16::from(point.temperature_c) + temperature_delta)
+            .clamp(min_temperature, max_temperature) as u8;
+        point.speed_rpm =
+            (i32::from(point.speed_rpm) + i32::from(speed_delta)).clamp(0, 6800) as u16;
+        cx.notify();
+    }
+
+    fn add_fan_point(&mut self, cx: &mut Context<Self>) {
+        let curve = if self.fan_curve_gpu_selected {
+            &mut self.config.fan.gpu_curve
+        } else {
+            &mut self.config.fan.cpu_curve
+        };
+        let next_temperature = curve
+            .last()
+            .map(|point| point.temperature_c.saturating_add(5).min(105));
+        if curve.len() >= 20
+            || next_temperature.is_none_or(|temperature| {
+                temperature <= curve.last().map_or(0, |point| point.temperature_c)
+            })
+        {
+            self.notice = Some("曲线节点已达温度范围或节点数量上限".into());
+            cx.notify();
+            return;
+        }
+        let previous_speed = curve.last().map_or(1500, |point| point.speed_rpm);
+        curve.push(FanPoint {
+            temperature_c: next_temperature.unwrap_or(105),
+            speed_rpm: previous_speed.saturating_add(500).min(6800),
+        });
+        self.selected_node = curve.len() - 1;
+        cx.notify();
+    }
+
+    fn remove_fan_point(&mut self, index: usize, cx: &mut Context<Self>) {
+        let curve = if self.fan_curve_gpu_selected {
+            &mut self.config.fan.gpu_curve
+        } else {
+            &mut self.config.fan.cpu_curve
+        };
+        if curve.len() <= 2 || index >= curve.len() {
+            self.notice = Some("风扇曲线至少保留两个节点".into());
+        } else {
+            curve.remove(index);
+            self.selected_node = index.min(curve.len() - 1);
+        }
+        cx.notify();
+    }
+
+    fn reset_fan_curve(&mut self, cx: &mut Context<Self>) {
+        self.selected_node = 0;
+        let defaults = crate::config::FanConfig::default();
+        if self.fan_curve_gpu_selected {
+            self.config.fan.gpu_curve = defaults.gpu_curve;
+        } else {
+            self.config.fan.cpu_curve = defaults.cpu_curve;
+        }
+        self.notice = Some("当前风扇曲线已恢复原版默认点".into());
+        cx.notify();
+    }
+
+    fn drag_fan_point_to(
+        &mut self,
+        index: usize,
+        pointer_x: f32,
+        pointer_y: f32,
+        plot: (f32, f32, f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        let (left, top, width, height) = plot;
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let curve = if self.fan_curve_gpu_selected {
+            &mut self.config.fan.gpu_curve
+        } else {
+            &mut self.config.fan.cpu_curve
+        };
+        if index >= curve.len() {
+            return;
+        }
+        let low = if index == 0 {
+            40
+        } else {
+            curve[index - 1].temperature_c as i16 + 1
+        };
+        let high = if index + 1 == curve.len() {
+            105
+        } else {
+            curve[index + 1].temperature_c as i16 - 1
+        }
+        .max(low);
+        let temperature =
+            (40.0 + ((pointer_x - left) / width).clamp(0.0, 1.0) * 65.0).round() as i16;
+        let rpm = ((1.0 - ((pointer_y - top) / height).clamp(0.0, 1.0)) * 6800.0).round() as u16;
+        curve[index].temperature_c = temperature.clamp(low, high) as u8;
+        curve[index].speed_rpm = rpm;
+        cx.notify();
+    }
+
+    fn save_fan_config(&mut self, cx: &mut Context<Self>) {
+        self.notice = Some(match self.config.save() {
+            Ok(()) => {
+                crate::modules::fan_control::update_config(self.config.fan.clone());
+                "风扇曲线已保存".into()
+            }
+            Err(error) => format!("保存风扇曲线失败：{error}"),
+        });
+        cx.notify();
+    }
+
+    fn open_fan_node_editor(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let curve = if self.fan_curve_gpu_selected {
+            &self.config.fan.gpu_curve
+        } else {
+            &self.config.fan.cpu_curve
+        };
+        let Some(point) = curve.get(index) else {
+            return;
+        };
+        let min_temp = if index == 0 {
+            40
+        } else {
+            curve[index - 1].temperature_c.saturating_add(1).max(40)
+        };
+        let max_temp = if index + 1 == curve.len() {
+            105
+        } else {
+            curve[index + 1].temperature_c.saturating_sub(1).min(105)
+        }
+        .max(min_temp);
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        self.fan_curve_dragging = None;
+        self.selected_node = index;
+        self.fan_node_editor = Some(FanNodeEditor {
+            index,
+            focus_rpm: false,
+            temp_input: point.temperature_c.to_string(),
+            rpm_input: point.speed_rpm.to_string(),
+            min_temp,
+            max_temp,
+            focus,
+        });
+        cx.notify();
+    }
+
+    fn apply_fan_node_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.fan_node_editor.take() else {
+            return;
+        };
+        let curve = if self.fan_curve_gpu_selected {
+            &mut self.config.fan.gpu_curve
+        } else {
+            &mut self.config.fan.cpu_curve
+        };
+        let Some(point) = curve.get_mut(editor.index) else {
+            cx.notify();
+            return;
+        };
+        let temp = editor
+            .temp_input
+            .parse::<i32>()
+            .unwrap_or(i32::from(point.temperature_c))
+            .clamp(i32::from(editor.min_temp), i32::from(editor.max_temp)) as u8;
+        let rpm = editor
+            .rpm_input
+            .parse::<i32>()
+            .unwrap_or(i32::from(point.speed_rpm))
+            .clamp(0, 6800) as u16;
+        point.temperature_c = temp;
+        point.speed_rpm = rpm;
+        self.notice = Some(format!(
+            "节点 {} 已更新为 {} °C / {} RPM（点击「保存曲线」写入配置）",
+            editor.index + 1,
+            temp,
+            rpm
+        ));
+        cx.notify();
+    }
+
+    fn step_fan_node_editor(&mut self, is_rpm: bool, delta: i32, cx: &mut Context<Self>) {
+        let Some(editor) = self.fan_node_editor.as_mut() else {
+            return;
+        };
+        if is_rpm {
+            let current = editor.rpm_input.parse::<i32>().unwrap_or(0);
+            editor.rpm_input = (current + delta).clamp(0, 6800).to_string();
+        } else {
+            let current = editor
+                .temp_input
+                .parse::<i32>()
+                .unwrap_or(i32::from(editor.min_temp));
+            editor.temp_input = (current + delta)
+                .clamp(i32::from(editor.min_temp), i32::from(editor.max_temp))
+                .to_string();
+        }
+        cx.notify();
+    }
+
+    fn fan_node_editor_modal(
+        &self,
+        editor: &FanNodeEditor,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let curve_name = if self.fan_curve_gpu_selected {
+            "GPU"
+        } else {
+            "CPU"
+        };
+        let min_temp = editor.min_temp;
+        let max_temp = editor.max_temp;
+        let focus = editor.focus.clone();
+        let field_box = |id: &'static str,
+                         label: &'static str,
+                         range_hint: String,
+                         value: String,
+                         unit: &'static str,
+                         is_rpm: bool,
+                         active: bool,
+                         step: i32,
+                         cx: &mut Context<Self>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(self.caption(label))
+                        .child(self.caption(range_hint)),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .px_3()
+                        .py_2()
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(if active {
+                            self.accent_color()
+                        } else {
+                            self.border_color()
+                        })
+                        .bg(if active {
+                            self.tinted()
+                        } else {
+                            self.sidebar_color()
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(ed) = this.fan_node_editor.as_mut() {
+                                ed.focus_rpm = is_rpm;
+                                window.focus(&ed.focus, cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if value.is_empty() {
+                                    "0".to_owned()
+                                } else {
+                                    value
+                                }),
+                        )
+                        .child(self.caption(unit)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(self.step_button(
+                            &format!("{id}-minus-big"),
+                            &format!("−{}", step * 5),
+                            move |this, cx| this.step_fan_node_editor(is_rpm, -step * 5, cx),
+                            cx,
+                        ))
+                        .child(self.step_button(
+                            &format!("{id}-minus"),
+                            &format!("−{step}"),
+                            move |this, cx| this.step_fan_node_editor(is_rpm, -step, cx),
+                            cx,
+                        ))
+                        .child(self.step_button(
+                            &format!("{id}-plus"),
+                            &format!("+{step}"),
+                            move |this, cx| this.step_fan_node_editor(is_rpm, step, cx),
+                            cx,
+                        ))
+                        .child(self.step_button(
+                            &format!("{id}-plus-big"),
+                            &format!("+{}", step * 5),
+                            move |this, cx| this.step_fan_node_editor(is_rpm, step * 5, cx),
+                            cx,
+                        )),
+                )
+        };
+        div()
+            .id("fan-node-editor-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.fan_node_editor = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("fan-node-editor-card")
+                    .occlude()
+                    .track_focus(&focus)
+                    .w(px(520.))
+                    .max_w(px(520.))
+                    .p_5()
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(self.panel_color())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        let key = event.keystroke.key.as_str();
+                        let Some(ed) = this.fan_node_editor.as_mut() else {
+                            return;
+                        };
+                        match key {
+                            "escape" => {
+                                this.fan_node_editor = None;
+                                cx.notify();
+                            }
+                            "enter" => {
+                                this.apply_fan_node_editor(cx);
+                            }
+                            "tab" => {
+                                ed.focus_rpm = !ed.focus_rpm;
+                                cx.notify();
+                            }
+                            "backspace" => {
+                                let buf = if ed.focus_rpm {
+                                    &mut ed.rpm_input
+                                } else {
+                                    &mut ed.temp_input
+                                };
+                                buf.pop();
+                                cx.notify();
+                            }
+                            k if k.len() == 1 && k.chars().all(|c| c.is_ascii_digit()) => {
+                                let buf = if ed.focus_rpm {
+                                    &mut ed.rpm_input
+                                } else {
+                                    &mut ed.temp_input
+                                };
+                                let max_len = if ed.focus_rpm { 4 } else { 3 };
+                                if buf.len() < max_len {
+                                    if buf == "0" {
+                                        buf.clear();
+                                    }
+                                    buf.push_str(k);
+                                    cx.notify();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(self.heading(&format!(
+                                "编辑节点 {}（{curve_name} 曲线）",
+                                editor.index + 1
+                            )))
+                            .child(
+                                self.caption(
+                                    "可直接输入数字，Tab 切换输入框，Enter 确认，Esc 取消",
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(field_box(
+                                "fan-edit-temp",
+                                "温度",
+                                format!("{min_temp}–{max_temp} °C"),
+                                editor.temp_input.clone(),
+                                "°C",
+                                false,
+                                !editor.focus_rpm,
+                                1,
+                                cx,
+                            ))
+                            .child(field_box(
+                                "fan-edit-rpm",
+                                "转速",
+                                "0–6800 RPM".into(),
+                                editor.rpm_input.clone(),
+                                "RPM",
+                                true,
+                                editor.focus_rpm,
+                                100,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(self.step_button(
+                                "fan-edit-cancel",
+                                "取消",
+                                |this, cx| {
+                                    this.fan_node_editor = None;
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(self.primary_button(
+                                "fan-edit-confirm",
+                                "确认修改",
+                                Self::apply_fan_node_editor,
+                                cx,
+                            )),
+                    ),
+            )
+    }
+
+    fn fan_curve_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let curve = if self.fan_curve_gpu_selected {
+            self.config.fan.gpu_curve.clone()
+        } else {
+            self.config.fan.cpu_curve.clone()
+        };
+        let accent = self.accent_color();
+        let graph_curve = curve.clone();
+        let selected = self.selected_node.min(curve.len().saturating_sub(1));
+        let grid_color = self.border_color();
+        let graph_bounds = Arc::new(Mutex::new(None::<(f32, f32, f32, f32)>));
+        let paint_bounds = graph_bounds.clone();
+        let down_bounds = graph_bounds.clone();
+        let move_bounds = graph_bounds.clone();
+        let selected_gpu = self.fan_curve_gpu_selected;
+        let service_running = crate::modules::fan_control::is_running();
+        let service_status = crate::modules::fan_control::status_message().unwrap_or_else(|| {
+            if service_running {
+                "服务状态：运行中".into()
+            } else {
+                "服务状态：已停止".into()
+            }
+        });
+        let y_ticks = [6800, 5100, 3400, 1700, 0];
+        let x_ticks = [40, 53, 66, 79, 92, 105];
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.page_title(
+                "风扇曲线编辑器",
+                "拖动圆点调整，双击圆点精确修改温度和转速。保存后用于自动风扇控制。",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("fan-curve-cpu")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .when(!selected_gpu, |d| {
+                                d.bg(self.tinted()).border_color(self.accent_color())
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.fan_curve_gpu_selected = false;
+                                this.fan_curve_dragging = None;
+                                this.selected_node = 0;
+                                cx.notify();
+                            }))
+                            .child("CPU 曲线"),
+                    )
+                    .child(
+                        div()
+                            .id("fan-curve-gpu")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .when(selected_gpu, |d| {
+                                d.bg(self.tinted()).border_color(self.accent_color())
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.fan_curve_gpu_selected = true;
+                                this.fan_curve_dragging = None;
+                                this.selected_node = 0;
+                                cx.notify();
+                            }))
+                            .child("GPU 曲线"),
+                    )
+                    .child(
+                        div()
+                            .id("fan-curve-merge")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .when(self.config.fan.merge_curves, |d| {
+                                d.bg(self.tinted()).border_color(self.accent_color())
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.fan.merge_curves = !this.config.fan.merge_curves;
+                                this.save_fan_config(cx);
+                            }))
+                            .child(if self.config.fan.merge_curves {
+                                "已合并 CPU/GPU 曲线"
+                            } else {
+                                "独立 CPU/GPU 曲线"
+                            }),
+                    ),
+            )
+            .child(
+                self.panel()
+                    .h(px(236.0))
+                    .w_full()
+                    .p_3()
+                    .gap_0()
+                    .flex_row()
+                    .child(
+                        div()
+                            .w(px(68.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .items_end()
+                            .pr_2()
+                            .pt(px(2.0))
+                            .pb(px(26.0))
+                            .children(y_ticks.into_iter().map(|rpm| {
+                                div()
+                                    .text_xs()
+                                    .text_color(self.muted_text_color())
+                                    .child(format!("{rpm} RPM"))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("fan-curve-plot")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .cursor_pointer()
+                                    .child(
+                                        canvas(
+                                            move |_, _, _| {},
+                                            move |bounds, _, window, _| {
+                                                let left = bounds.origin.x.as_f32() + 10.0;
+                                                let top = bounds.origin.y.as_f32() + 10.0;
+                                                let width = bounds.size.width.as_f32() - 20.0;
+                                                let height = bounds.size.height.as_f32() - 20.0;
+                                                if let Ok(mut cached) = paint_bounds.lock() {
+                                                    *cached = Some((left, top, width, height));
+                                                }
+                                                paint_fan_curve(
+                                                    bounds,
+                                                    &graph_curve,
+                                                    accent,
+                                                    grid_color,
+                                                    selected,
+                                                    window,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                            let Some((left, top, width, height)) =
+                                                down_bounds.lock().ok().and_then(|bounds| *bounds)
+                                            else {
+                                                return;
+                                            };
+                                            let points = if this.fan_curve_gpu_selected {
+                                                &this.config.fan.gpu_curve
+                                            } else {
+                                                &this.config.fan.cpu_curve
+                                            };
+                                            let nearest = points
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(index, point)| {
+                                                    let x = left
+                                                        + ((point.temperature_c as f32 - 40.0)
+                                                            / 65.0)
+                                                            * width;
+                                                    let y = top
+                                                        + (1.0 - point.speed_rpm as f32 / 6800.0)
+                                                            * height;
+                                                    (
+                                                        index,
+                                                        (x - event.position.x.as_f32()).powi(2)
+                                                            + (y - event.position.y.as_f32())
+                                                                .powi(2),
+                                                    )
+                                                })
+                                                .min_by(|a, b| a.1.total_cmp(&b.1));
+                                            if let Some((index, _)) = nearest
+                                                .filter(|(_, distance)| *distance <= 28.0 * 28.0)
+                                            {
+                                                if event.click_count >= 2 {
+                                                    this.open_fan_node_editor(index, window, cx);
+                                                    return;
+                                                }
+                                                this.fan_curve_dragging = Some(index);
+                                                this.selected_node = index;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        move |this, event: &MouseMoveEvent, _, cx| {
+                                            if !event.dragging() {
+                                                return;
+                                            }
+                                            let Some(index) = this.fan_curve_dragging else {
+                                                return;
+                                            };
+                                            let Some((left, top, width, height)) =
+                                                move_bounds.lock().ok().and_then(|bounds| *bounds)
+                                            else {
+                                                return;
+                                            };
+                                            this.drag_fan_point_to(
+                                                index,
+                                                event.position.x.as_f32(),
+                                                event.position.y.as_f32(),
+                                                (left, top, width, height),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                            this.fan_curve_dragging = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                            this.fan_curve_dragging = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(22.0))
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .children(x_ticks.into_iter().map(|temp| {
+                                        div()
+                                            .text_xs()
+                                            .text_color(self.muted_text_color())
+                                            .child(format!("{temp}°C"))
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                self.panel()
+                    .gap_2()
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(if available >= 740. {
+                                5
+                            } else if available >= 540. {
+                                3
+                            } else {
+                                2
+                            })
+                            .gap_2()
+                            .children(curve.iter().enumerate().map(|(index, node)| {
+                                self.cell()
+                                    .id(("fan-node", index))
+                                    .px_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(self.tinted()))
+                                    .when(index == selected, |d| {
+                                        d.bg(self.tinted()).border_color(accent)
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(self.caption(format!("{:02}", index + 1)))
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(format!("{} °C", node.temperature_c)),
+                                            ),
+                                    )
+                                    .child(self.caption(format!("{} RPM", node.speed_rpm)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_node = index;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .when_some(curve.get(selected), |d, node| {
+                        d.child(
+                            div()
+                                .mt_2()
+                                .flex()
+                                .flex_wrap()
+                                .gap_4()
+                                .items_center()
+                                .justify_between()
+                                .child(self.heading(&format!("节点 {}", selected + 1)))
+                                .children(
+                                    [
+                                        (true, format!("{} °C", node.temperature_c)),
+                                        (false, format!("{} RPM", node.speed_rpm)),
+                                    ]
+                                    .into_iter()
+                                    .map(|(temp, value)| {
+                                        let button = |sign: i16, cx: &mut Context<Self>| {
+                                            self.step_button(
+                                                &format!("fan-{temp}-{sign}"),
+                                                if sign > 0 { "+" } else { "−" },
+                                                move |this, cx| {
+                                                    this.adjust_fan_point(
+                                                        selected,
+                                                        if temp { sign } else { 0 },
+                                                        if temp { 0 } else { sign * 100 },
+                                                        cx,
+                                                    )
+                                                },
+                                                cx,
+                                            )
+                                        };
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(button(-1, cx))
+                                            .child(div().w_20().text_center().child(value))
+                                            .child(button(1, cx))
+                                    }),
+                                )
+                                .child(self.step_button(
+                                    "fan-remove",
+                                    "删除节点",
+                                    move |this, cx| this.remove_fan_point(selected, cx),
+                                    cx,
+                                )),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.step_button("fan-point-add", "添加节点", Self::add_fan_point, cx))
+                    .child(self.step_button(
+                        "fan-curve-reset",
+                        "恢复默认曲线",
+                        Self::reset_fan_curve,
+                        cx,
+                    ))
+                    .child(div().flex_1())
+                    .child(self.primary_button(
+                        "fan-curve-save",
+                        "保存曲线",
+                        Self::save_fan_config,
+                        cx,
+                    )),
+            )
+            .child(
+                self.panel()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.step_button(
+                        "fan-service-toggle",
+                        if service_running {
+                            "停止自动风扇控制"
+                        } else {
+                            "启动自动风扇控制"
+                        },
+                        |this, cx| {
+                            if crate::modules::fan_control::is_running() {
+                                this.run_hardware_action(
+                                    "停止自动风扇控制",
+                                    crate::modules::fan_control::stop,
+                                    cx,
+                                );
+                            } else {
+                                let config = this.config.fan.clone();
+                                this.run_hardware_action(
+                                    "启动自动风扇控制",
+                                    move || crate::modules::fan_control::start(config),
+                                    cx,
+                                );
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_color(self.muted_text_color())
+                            .child(service_status),
+                    ),
+            )
+            .child(self.caption("自动控制每秒根据温度调整转速，启动需要管理员权限。"))
+    }
+
+    fn gpu_frequency_rows(&self, advanced: bool, cx: &mut Context<Self>) -> gpui::Div {
+        div().flex().flex_col().gap_2().children(
+            [
+                (
+                    "核心频率下限",
+                    self.config.gpu.core_clock_mhz as i32,
+                    50,
+                    true,
+                    false,
+                ),
+                (
+                    "显存频率下限",
+                    self.config.gpu.memory_clock_mhz as i32,
+                    100,
+                    false,
+                    false,
+                ),
+                (
+                    "核心偏移",
+                    self.config.gpu.core_clock_offset_mhz,
+                    25,
+                    true,
+                    true,
+                ),
+                (
+                    "显存偏移",
+                    self.config.gpu.memory_clock_offset_mhz,
+                    50,
+                    false,
+                    true,
+                ),
+            ]
+            .into_iter()
+            .filter(|item| item.4 == advanced)
+            .map(|(name, val, step, core, offset)| {
+                self.cell()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(div().flex_1().child(name))
+                    .child(format!("{val} MHz"))
+                    .children([-step, step].into_iter().map(|delta| {
+                        let id = format!("gpu-{name}-{delta}");
+                        let label = format!("{delta:+}");
+                        if offset {
+                            self.gpu_offset_button(&id, &label, delta, core, cx)
+                                .into_any_element()
+                        } else {
+                            self.gpu_adjust_button(&id, &label, delta, core, cx)
+                                .into_any_element()
+                        }
+                    }))
+            }),
+        )
+    }
+
+    fn gpu_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.sections.current(Page::Gpu) == Some(Section::Tuning) {
+            return self.gpu_tuning_page(available, cx);
+        }
+        let telemetry = self.telemetry.as_ref();
+
+        let metrics = [
+            (
+                "GPU 使用率",
+                format_percent(telemetry.and_then(|value| value.gpu_usage_percent)),
+                100.0,
+                self.accent_color(),
+                0,
+            ),
+            (
+                "显存使用率",
+                format_percent(telemetry.and_then(|value| value.gpu_memory_usage_percent)),
+                100.0,
+                self.chart_secondary_color(),
+                1,
+            ),
+            (
+                "核心频率",
+                format_mhz(telemetry.and_then(|value| value.gpu_core_clock_mhz)),
+                3000.0,
+                self.accent_color(),
+                2,
+            ),
+            (
+                "显存频率",
+                format_mhz(telemetry.and_then(|value| value.gpu_memory_clock_mhz)),
+                16000.0,
+                self.chart_secondary_color(),
+                3,
+            ),
+            (
+                "GPU 温度",
+                format_celsius(telemetry.and_then(|value| value.gpu_temperature_c)),
+                110.0,
+                self.accent_color(),
+                4,
+            ),
+            (
+                "风扇转速",
+                format_rpm(telemetry.and_then(|value| value.gpu_fan_rpm)),
+                6800.0,
+                self.chart_secondary_color(),
+                5,
+            ),
+        ];
+        let wide = available >= 840.;
+        let controls = div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                self.panel()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .child(self.heading(&format!(
+                                "NVIDIA 显卡 · GPU {}",
+                                self.config.gpu.selected_device_index
+                            )))
+                            .child(self.step_button(
+                                "gpu-device-info",
+                                "刷新设备信息",
+                                Self::refresh_gpu_device_info,
+                                cx,
+                            )),
+                    )
+                    .child(if self.gpu_devices_loading {
+                        "正在读取 NVIDIA 显卡列表…"
+                    } else if self.gpu_devices.is_empty() {
+                        "未检测到显卡，请检查驱动或刷新设备。"
+                    } else {
+                        "选择要监控和调整的设备"
+                    })
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        (0..self.gpu_devices.len()).map(|position| {
+                            let index = position as u32;
+                            let device_name = self.gpu_devices[position]
+                                .split(',')
+                                .next()
+                                .unwrap_or("NVIDIA GPU")
+                                .trim()
+                                .to_owned();
+                            div()
+                                .id(format!("gpu-device-{index}"))
+                                .px_3()
+                                .py_2()
+                                .rounded(px(9.))
+                                .border_1()
+                                .border_color(self.border_color())
+                                .bg(if self.config.gpu.selected_device_index == index {
+                                    self.tinted()
+                                } else {
+                                    self.sidebar_color()
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.config.gpu.selected_device_index = index;
+                                    this.telemetry_sampler.set_gpu_index(index);
+                                    let _ = this.config.save();
+                                    this.notice = Some(format!(
+                                        "已选择 NVIDIA GPU {index}；频率写入将针对该设备"
+                                    ));
+                                    this.refresh_gpu_curve_status(cx);
+                                    cx.notify();
+                                }))
+                                .child(format!("GPU {index}: {device_name}"))
+                        }),
+                    )),
+            )
+            .child(
+                self.panel()
+                    .gap_2()
+                    .child(self.heading("设备图形模式"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child({
+                                let active = self.gpu_mode_selected == Some(0);
+                                div()
+                                    .id("gpu-hybrid-mode")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .when(active, |d| {
+                                        d.bg(self.accent_color()).text_color(self.on_accent())
+                                    })
+                                    .when(!active, |d| {
+                                        d.bg(self.sidebar_color())
+                                            .border_1()
+                                            .border_color(self.border_color())
+                                            .hover(|h| h.bg(self.tinted()))
+                                    })
+                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.gpu_mode_selected = Some(0);
+                                        this.run_hardware_action(
+                                            "切换混合显卡模式",
+                                            || crate::modules::oem::set_gpu_mode(0),
+                                            cx,
+                                        )
+                                    }))
+                                    .child("混合模式")
+                            })
+                            .child({
+                                let active = self.gpu_mode_selected == Some(1);
+                                div()
+                                    .id("gpu-discrete-mode")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .when(active, |d| {
+                                        d.bg(self.accent_color()).text_color(self.on_accent())
+                                    })
+                                    .when(!active, |d| {
+                                        d.border_1()
+                                            .border_color(self.border_color())
+                                            .bg(self.sidebar_color())
+                                            .hover(|h| h.bg(self.tinted()))
+                                    })
+                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.gpu_mode_selected = Some(1);
+                                        this.run_hardware_action(
+                                            "切换独显直连模式",
+                                            || crate::modules::oem::set_gpu_mode(1),
+                                            cx,
+                                        )
+                                    }))
+                                    .child("独显直连")
+                            }),
+                    ),
+            )
+            .child(
+                self.panel()
+                    .gap_2()
+                    .child(self.heading("NVIDIA 频率控制"))
+                    .child(self.gpu_frequency_rows(false, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(self.gpu_action_button(
+                                "gpu-apply-core",
+                                "应用核心下限",
+                                |this, cx| {
+                                    let value = this.config.gpu.core_clock_mhz;
+                                    this.run_hardware_action(
+                                        "应用 GPU 核心频率下限",
+                                        {
+                                            let index = this.config.gpu.selected_device_index;
+                                            move || {
+                                                crate::modules::nvidia_control::lock_gpu_clock(
+                                                    index, value, None,
+                                                )
+                                            }
+                                        },
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(self.gpu_action_button(
+                                "gpu-apply-memory",
+                                "应用显存下限",
+                                |this, cx| {
+                                    let value = this.config.gpu.memory_clock_mhz;
+                                    this.run_hardware_action(
+                                        "应用显存下限",
+                                        {
+                                            let index = this.config.gpu.selected_device_index;
+                                            move || {
+                                                crate::modules::nvidia_control::lock_memory_clock(
+                                                    index, value, None,
+                                                )
+                                            }
+                                        },
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(self.gpu_action_button(
+                                "gpu-reset-clocks",
+                                "恢复默认频率",
+                                |this, cx| {
+                                    this.run_hardware_action(
+                                        "恢复 GPU 默认频率",
+                                        {
+                                            let index = this.config.gpu.selected_device_index;
+                                            move || crate::modules::nvidia_control::reset_all(index)
+                                        },
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(self.config_toggle(
+                        "gpu-boot-auto-apply",
+                        "开机自动应用显卡设置",
+                        self.config.startup.advanced_gpu,
+                        "startup.advanced_gpu",
+                        cx,
+                    ))
+                    .when_some(self.gpu_device_info.clone(), |d, info| {
+                        d.child(self.caption(info))
+                    }),
+            );
+        let readings =
+            self.panel()
+                .child(self.heading("实时监控"))
+                .child(
+                    div()
+                        .grid()
+                        .grid_cols(if wide || available < 680. { 2 } else { 3 })
+                        .gap_2()
+                        .children(metrics.into_iter().map(
+                            |(title, value, scale, color, index)| {
+                                let history: Vec<_> = self
+                                    .gpu_telemetry_history
+                                    .iter()
+                                    .map(|point| point[index])
+                                    .collect();
+                                self.cell()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(self.muted_text_color())
+                                            .child(title),
+                                    )
+                                    .child(div().text_lg().child(value))
+                                    .child(
+                                        canvas(
+                                            move |_, _, _| {},
+                                            move |bounds, _, window, _| {
+                                                paint_sparkline(
+                                                    bounds, &history, scale, color, window,
+                                                );
+                                            },
+                                        )
+                                        .h(px(48.0))
+                                        .w_full(),
+                                    )
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .grid()
+                        .grid_cols(2)
+                        .gap_2()
+                        .child(self.cell().child(format!(
+                            "功耗   {}",
+                            format_watts(telemetry.and_then(|v| v.gpu_power_watts))
+                        )))
+                        .child(self.cell().child(format!(
+                            "风扇占空比   {}",
+                            format_percent(telemetry.and_then(|v| v.gpu_fan_percent))
+                        ))),
+                )
+                .child(
+                    div().text_xs().text_color(self.muted_text_color()).child(
+                        telemetry
+                            .map(|v| v.gpu_status.clone())
+                            .unwrap_or_else(|| "等待读数…".into()),
+                    ),
+                );
+        div()
+            .flex()
+            .gap_4()
+            .when(!wide, |d| d.flex_col())
+            .child(controls.when(wide, |d| d.w(gpui::relative(0.52))))
+            .child(readings.when(wide, |d| d.flex_1()))
+    }
+
+    fn gpu_tuning_page(&self, available: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(self.gpu_action_button(
+                "gpu-curve-apply-offsets",
+                "应用偏移",
+                Self::apply_gpu_offsets,
+                cx,
+            ))
+            .child(self.gpu_action_button(
+                "gpu-curve-reset",
+                "重置曲线与偏移",
+                Self::reset_gpu_curve,
+                cx,
+            ));
+        let offsets = self
+            .panel()
+            .gap_2()
+            .child(self.section_label(
+                Icon::Gpu,
+                &format!("GPU {} · 高级偏移", self.config.gpu.selected_device_index),
+            ))
+            .child(self.gpu_frequency_rows(true, cx))
+            .child(self.config_toggle(
+                "gpu-boot-use-advanced-offsets",
+                "开机应用优先使用高级偏移",
+                self.config.startup.gpu_use_advanced_offsets,
+                "startup.gpu_use_advanced_offsets",
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(self.caption("调整会自动保存，点击应用后写入所选显卡。"))
+                    .child(actions),
+            );
+        let mut curve = self
+            .panel()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(self.section_label(Icon::Curve, "电压与频率曲线"))
+                    .child(self.gpu_action_button(
+                        "gpu-curve-refresh",
+                        if self.gpu_curve_loading {
+                            "读取中…"
+                        } else {
+                            "读取曲线状态"
+                        },
+                        Self::refresh_gpu_curve_status,
+                        cx,
+                    )),
+            )
+            .child(self.caption(self.gpu_curve_message.clone()));
+        if let Some(status) = self.gpu_curve_status.as_ref() {
+            let metrics = [
+                (
+                    "当前核心偏移",
+                    status.core_offset_mhz,
+                    format!(
+                        "{} 至 {} MHz",
+                        status.core_offset_min_mhz, status.core_offset_max_mhz
+                    ),
+                ),
+                (
+                    "当前显存偏移",
+                    status.memory_offset_mhz,
+                    format!(
+                        "{} 至 {} MHz",
+                        status.memory_offset_min_mhz, status.memory_offset_max_mhz
+                    ),
+                ),
+                (
+                    "出厂显存频率",
+                    status.base_memory_clock_mhz,
+                    format!("{} 个曲线锚点", status.points.len()),
+                ),
+            ];
+            curve = curve.child(
+                div()
+                    .grid()
+                    .grid_cols(if available >= 520. { 3 } else { 1 })
+                    .gap_2()
+                    .children(metrics.into_iter().map(|(label, value, detail)| {
+                        self.cell()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(self.caption(label))
+                            .child(self.heading(&format!("{value} MHz")))
+                            .child(self.caption(detail))
+                    })),
+            );
+            if status.supported {
+                let points = status.points.clone();
+                let accent = self.accent_color();
+                let grid = self.border_color();
+                let point = status
+                    .operating_point
+                    .as_ref()
+                    .map(|p| format!("估算工作点：{} mV · {} MHz", p.millivolts, p.megahertz))
+                    .unwrap_or_else(|| "暂无稳定的工作点读数".into());
+                curve = curve
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                paint_vf_curve(bounds, &points, accent, grid, window)
+                            },
+                        )
+                        .h(px(144.))
+                        .w_full(),
+                    )
+                    .child(self.caption(point));
+            }
+        }
+        let voltage = self
+            .panel()
+            .flex_row()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .child(self.section_label(Icon::Bolt, "核心电压"))
+            .child(self.gpu_action_button(
+                "gpu-nvapi-voltage-boost",
+                "提升核心电压 5%",
+                |this, cx| {
+                    let index = this.config.gpu.selected_device_index;
+                    this.run_hardware_action(
+                        "应用 NVAPI 核心电压提升",
+                        move || crate::modules::nvapi::set_voltage_boost_percent(index, 5),
+                        cx,
+                    )
+                },
+                cx,
+            ));
+        self.section_stack()
+            .child(offsets)
+            .child(curve)
+            .child(voltage)
+    }
+
+    fn gpu_adjust_button(
+        &self,
+        id: &str,
+        label: &str,
+        delta: i32,
+        core: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id.to_owned())
+            .px_3()
+            .py_2()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(self.border_color())
+            .bg(self.sidebar_color())
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if core {
+                    this.config.gpu.core_clock_mhz =
+                        (this.config.gpu.core_clock_mhz as i32 + delta).max(0) as u32;
+                } else {
+                    this.config.gpu.memory_clock_mhz =
+                        (this.config.gpu.memory_clock_mhz as i32 + delta).max(0) as u32;
+                }
+                let _ = this.config.save();
+                cx.notify();
+            }))
+            .child(label.to_owned())
+    }
+
+    fn gpu_action_button(
+        &self,
+        id: &str,
+        label: &str,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let primary = matches!(
+            id,
+            "gpu-curve-apply-offsets" | "gpu-apply-core" | "gpu-apply-memory"
+        );
+        div()
+            .id(id.to_owned())
+            .px_3()
+            .py_2()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(self.border_color())
+            .bg(self.sidebar_color())
+            .when(primary, |d| {
+                d.bg(self.accent_color()).text_color(self.on_accent())
+            })
+            .hover(|d| {
+                if primary {
+                    d.opacity(0.9)
+                } else {
+                    d.bg(self.tinted())
+                }
+            })
+            .cursor_pointer()
+            .when(self.hardware_action_pending, |this| this.opacity(0.5))
+            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+            .child(label.to_owned())
+    }
+
+    fn gpu_offset_button(
+        &self,
+        id: &str,
+        label: &str,
+        delta: i32,
+        core: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id.to_owned())
+            .px_3()
+            .py_2()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(self.border_color())
+            .bg(self.sidebar_color())
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if core {
+                    this.config.gpu.core_clock_offset_mhz =
+                        (this.config.gpu.core_clock_offset_mhz + delta).clamp(-1000, 1000);
+                } else {
+                    this.config.gpu.memory_clock_offset_mhz =
+                        (this.config.gpu.memory_clock_offset_mhz + delta).clamp(-2000, 2000);
+                }
+                let _ = this.config.save();
+                this.notice =
+                    Some("GPU 高级偏移已保存；点击“应用已保存的高级偏移”后写入显卡".into());
+                cx.notify();
+            }))
+            .child(label.to_owned())
+    }
+
+    fn keyboard_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let presets = [
+            ("紫色", 138, 43, 226),
+            ("冰蓝", 0, 240, 255),
+            ("极光绿", 0, 255, 102),
+            ("红色", 255, 51, 102),
+            ("黄色", 255, 204, 0),
+            ("白色", 255, 255, 255),
+        ];
+        let running = crate::modules::keyboard_gradient::is_running();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.page_title("键盘 RGB 灯效", "选择颜色预设并调整灯光亮度。"))
+            .child(
+                self.panel()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(self.section_label(Icon::Color, "颜色预设"))
+                            .child(self.step_button(
+                                "keyboard-color-custom",
+                                "自定义颜色",
+                                Self::pick_keyboard_color,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(if available >= 720. { 6 } else { 3 })
+                            .gap_2()
+                            .children(presets.into_iter().map(|(label, red, green, blue)| {
+                                let selected = self.selected_kb_color.as_deref() == Some(label);
+                                div()
+                                    .id(format!("keyboard-color-{label}"))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .hover(|d| d.bg(self.tinted()))
+                                    .child(
+                                        div()
+                                            .size(px(16.))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(self.border_color())
+                                            .bg(rgb((u32::from(red) << 16)
+                                                | (u32::from(green) << 8)
+                                                | u32::from(blue))),
+                                    )
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .border_1()
+                                    .border_color(if selected {
+                                        self.accent_color()
+                                    } else {
+                                        self.border_color()
+                                    })
+                                    .bg(if selected {
+                                        self.tinted()
+                                    } else {
+                                        self.sidebar_color()
+                                    })
+                                    .cursor_pointer()
+                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_kb_color = Some(label.to_owned());
+                                        this.run_hardware_action(
+                                            &format!("应用键盘{label}"),
+                                            move || {
+                                                crate::modules::oem::set_keyboard_color(
+                                                    red, green, blue,
+                                                )
+                                            },
+                                            cx,
+                                        )
+                                    }))
+                                    .child(label)
+                            })),
+                    ),
+            )
+            .child(
+                self.panel()
+                    .child(self.section_label(Icon::Keys, "背光亮度"))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(4)
+                            .gap_2()
+                            .children((0_u8..=3).map(|level| {
+                                let selected = self.selected_kb_brightness == Some(level);
+                                div()
+                                    .id(format!("keyboard-brightness-{level}"))
+                                    .text_center()
+                                    .hover(|d| d.bg(self.tinted()))
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .when(selected, |d| {
+                                        d.bg(self.accent_color()).text_color(self.on_accent())
+                                    })
+                                    .when(!selected, |d| {
+                                        d.border_1()
+                                            .border_color(self.border_color())
+                                            .bg(self.sidebar_color())
+                                    })
+                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_kb_brightness = Some(level);
+                                        if this.config.osd.enabled
+                                            && this.config.osd.show_keyboard_backlight
+                                        {
+                                            this.show_osd_keyboard(level, cx);
+                                        }
+                                        this.run_hardware_action(
+                                            "调整键盘灯亮度",
+                                            move || {
+                                                crate::modules::oem::set_keyboard_brightness(level)
+                                            },
+                                            cx,
+                                        )
+                                    }))
+                                    .child(format!("档位 {level}"))
+                            })),
+                    ),
+            )
+            .child(
+                self.panel()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(self.section_label(Icon::Pulse, "键盘渐变"))
+                            .child(self.caption(if running {
+                                "正在循环切换颜色"
+                            } else {
+                                "可在设置的启动选项中开启自动渐变"
+                            })),
+                    )
+                    .child(
+                        self.cell()
+                            .id("keyboard-gradient-toggle")
+                            .cursor_pointer()
+                            .hover(|d| d.bg(self.tinted()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if crate::modules::keyboard_gradient::is_running() {
+                                    this.run_hardware_action(
+                                        "停止键盘渐变",
+                                        crate::modules::keyboard_gradient::stop,
+                                        cx,
+                                    );
+                                } else {
+                                    this.run_hardware_action(
+                                        "启动键盘渐变",
+                                        || crate::modules::keyboard_gradient::start((138, 43, 226)),
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(if running {
+                                "停止渐变"
+                            } else {
+                                "启动渐变"
+                            }),
+                    ),
+            )
+    }
+
+    fn pick_keyboard_color(&mut self, cx: &mut Context<Self>) {
+        if self.native_dialog_open {
+            return;
+        }
+        self.native_dialog_open = true;
+        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.ColorDialog; if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write(('{{0}},{{1}},{{2}}' -f $d.Color.R,$d.Color.G,$d.Color.B))}}"
+        );
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let output = crate::modules::background_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+                .output();
+            let _ = sender.send(output);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                this.native_dialog_open = false;
+                match result {
+                    Ok(Ok(output)) if output.status.success() => {
+                        let values = String::from_utf8_lossy(&output.stdout)
+                            .trim()
+                            .split(',')
+                            .filter_map(|value| value.parse::<u8>().ok())
+                            .collect::<Vec<_>>();
+                        if values.len() == 3 {
+                            this.run_hardware_action(
+                                "应用自定义键盘颜色",
+                                move || {
+                                    crate::modules::oem::set_keyboard_color(
+                                        values[0], values[1], values[2],
+                                    )
+                                },
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Ok(output)) => {
+                        this.notice = Some(format!(
+                            "颜色选择器打开失败：{}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ));
+                        cx.notify();
+                    }
+                    Ok(Err(error)) => {
+                        this.notice = Some(format!("无法打开颜色选择器：{error}"));
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        this.notice = Some("颜色选择器任务中断".into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn general_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let lock_items = [
+            (LockKey::Caps, "大写键锁定"),
+            (LockKey::Num, "数字键锁定"),
+            (LockKey::Fn, "功能键锁定"),
+            (LockKey::Touchpad, "触摸板锁定"),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.page_title("常规设置", "设备快捷开关。"))
+            .child(
+                self.panel()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(self.section_label(Icon::Keys, "锁定控制"))
+                            .child(self.step_button(
+                                "refresh-lock-states",
+                                if self.lock_states_loading {
+                                    "读取中…"
+                                } else {
+                                    "刷新状态"
+                                },
+                                Self::refresh_lock_states,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(if available >= 800. { 4 } else { 2 })
+                            .gap_2()
+                            .children(lock_items.into_iter().enumerate().map(
+                                |(index, (key, label))| {
+                                    let status = match self.lock_states[index] {
+                                        Some(true) => "已开启",
+                                        Some(false) => "已关闭",
+                                        None if self.lock_states_loading => "读取中…",
+                                        None => "未知",
+                                    };
+                                    div()
+                                        .id(format!("lock-control-{index}"))
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(9.))
+                                        .border_1()
+                                        .border_color(self.border_color())
+                                        .bg(self.sidebar_color())
+                                        .cursor_pointer()
+                                        .when(self.hardware_action_pending, |this| {
+                                            this.opacity(0.5)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_lock(key, cx)
+                                        }))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .hover(|d| d.bg(self.tinted()))
+                                        .child(label)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(self.caption(status))
+                                                .when_some(self.lock_states[index], |d, on| {
+                                                    d.child(self.switch(on))
+                                                }),
+                                        )
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                self.panel()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(self.heading("机身 Logo 灯"))
+                    .child({
+                        let logo_is_on = self.logo_light == Some(true);
+                        let logo_is_off = self.logo_light == Some(false);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.caption(match self.logo_light {
+                                Some(true) => "当前：已开启",
+                                Some(false) => "当前：已关闭",
+                                None => "当前：未知",
+                            }))
+                            .child(
+                                div()
+                                    .id("logo-light-on")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .when(logo_is_on, |d| {
+                                        d.bg(self.accent_color()).text_color(self.on_accent())
+                                    })
+                                    .when(!logo_is_on, |d| {
+                                        d.border_1()
+                                            .border_color(self.border_color())
+                                            .bg(self.sidebar_color())
+                                            .hover(|h| h.bg(self.tinted()))
+                                    })
+                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.logo_light = Some(true);
+                                        this.run_hardware_action(
+                                            "开启 Logo 灯",
+                                            || crate::modules::oem::set_logo_light(true),
+                                            cx,
+                                        )
+                                    }))
+                                    .child("开启"),
+                            )
+                            .child(
+                                div()
+                                    .id("logo-light-off")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .when(logo_is_off, |d| {
+                                        d.bg(self.accent_color()).text_color(self.on_accent())
+                                    })
+                                    .when(!logo_is_off, |d| {
+                                        d.border_1()
+                                            .border_color(self.border_color())
+                                            .bg(self.sidebar_color())
+                                            .hover(|h| h.bg(self.tinted()))
+                                    })
+                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.logo_light = Some(false);
+                                        this.run_hardware_action(
+                                            "关闭 Logo 灯",
+                                            || crate::modules::oem::set_logo_light(false),
+                                            cx,
+                                        )
+                                    }))
+                                    .child("关闭"),
+                            )
+                    }),
+            )
+            .child(
+                self.panel()
+                    .gap_2()
+                    .child(self.heading("控制偏好"))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(if available >= 650. { 2 } else { 1 })
+                            .gap_2()
+                            .child(self.config_toggle(
+                                "general-merge-fan-curves",
+                                "合并 CPU / GPU 风扇曲线",
+                                self.config.fan.merge_curves,
+                                "fan.merge_curves",
+                                cx,
+                            ))
+                            .child(self.config_toggle(
+                                "general-cpu-per-core-optimizer",
+                                "CPU 页面使用分核心偏移",
+                                self.config.startup.cpu_curve_optimizer_per_core,
+                                "startup.cpu_curve_optimizer_per_core",
+                                cx,
+                            )),
+                    )
+                    .child(self.caption("合并后，自动风扇控制会使用同一条温度曲线。")),
+            )
+    }
+
+    fn toggle_config_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
+        if field == "startup.auto_start" {
+            let enabled = !self.config.startup.auto_start;
+            self.notice = match crate::modules::autostart::set_enabled(enabled) {
+                Ok(()) => {
+                    self.config.startup.auto_start = enabled;
+                    Some(if enabled {
+                        "已启用开机自动启动".into()
+                    } else {
+                        "已禁用开机自动启动".into()
+                    })
+                }
+                Err(error) => Some(error),
+            };
+            let _ = self.config.save();
+            cx.notify();
+            return;
+        }
+        match field {
+            "osd.enabled" => self.config.osd.enabled = !self.config.osd.enabled,
+            "osd.show_volume" => self.config.osd.show_volume = !self.config.osd.show_volume,
+            "osd.show_lock_keys" => {
+                self.config.osd.show_lock_keys = !self.config.osd.show_lock_keys
+            }
+            "osd.show_keyboard_backlight" => {
+                self.config.osd.show_keyboard_backlight = !self.config.osd.show_keyboard_backlight
+            }
+            "osd.show_performance_mode" => {
+                self.config.osd.show_performance_mode = !self.config.osd.show_performance_mode
+            }
+            "osd.show_perf_telemetry" => {
+                self.config.osd.show_perf_telemetry = !self.config.osd.show_perf_telemetry
+            }
+            "osd.show_fn_lock" => self.config.osd.show_fn_lock = !self.config.osd.show_fn_lock,
+            "osd.show_touchpad" => self.config.osd.show_touchpad = !self.config.osd.show_touchpad,
+            "osd.show_media" => self.config.osd.show_media = !self.config.osd.show_media,
+            "osd.suppress_native_volume_osd" => {
+                self.config.osd.suppress_native_volume_osd =
+                    !self.config.osd.suppress_native_volume_osd
+            }
+            "fan.merge_curves" => {
+                self.config.fan.merge_curves = !self.config.fan.merge_curves;
+                crate::modules::fan_control::update_config(self.config.fan.clone());
+            }
+            "startup.boot_minimized" => {
+                self.config.startup.boot_minimized = !self.config.startup.boot_minimized
+            }
+            "startup.advanced_fan" => {
+                self.config.startup.advanced_fan = !self.config.startup.advanced_fan
+            }
+            "startup.advanced_cpu" => {
+                self.config.startup.advanced_cpu = !self.config.startup.advanced_cpu
+            }
+            "startup.advanced_gpu" => {
+                self.config.startup.advanced_gpu = !self.config.startup.advanced_gpu
+            }
+            "startup.smu_curve_all" => {
+                self.config.startup.smu_curve_all = !self.config.startup.smu_curve_all
+            }
+            "startup.smu_curve_per_core" => {
+                self.config.startup.smu_curve_per_core = !self.config.startup.smu_curve_per_core
+            }
+            "startup.keyboard_gradient" => {
+                self.config.startup.keyboard_gradient = !self.config.startup.keyboard_gradient;
+                let result = if self.config.startup.keyboard_gradient {
+                    crate::modules::keyboard_gradient::start((138, 43, 226))
+                } else {
+                    crate::modules::keyboard_gradient::stop()
+                };
+                if let Err(error) = result {
+                    self.notice = Some(error);
+                }
+            }
+            "startup.cpu_curve_optimizer_per_core" => {
+                self.config.startup.cpu_curve_optimizer_per_core =
+                    !self.config.startup.cpu_curve_optimizer_per_core
+            }
+            "startup.gpu_use_advanced_offsets" => {
+                self.config.startup.gpu_use_advanced_offsets =
+                    !self.config.startup.gpu_use_advanced_offsets
+            }
+            _ => return,
+        }
+        crate::modules::keyboard_hook::set_volume_suppression(
+            !self.extreme_performance
+                && self.config.osd.enabled
+                && self.config.osd.suppress_native_volume_osd,
+        );
+        self.notice = match self.config.save() {
+            Ok(()) => Some("设置已保存".into()),
+            Err(error) => Some(format!("保存设置失败：{error}")),
+        };
+        cx.notify();
+    }
+
+    fn config_toggle(
+        &self,
+        id: &str,
+        title: &str,
+        enabled: bool,
+        field: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.cell()
+            .id(id.to_owned())
+            .min_h(px(48.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .cursor_pointer()
+            .hover(|d| d.bg(self.tinted()))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_config_bool(field, cx)))
+            .child(title.to_owned())
+            .child(self.switch(enabled))
+    }
+
+    fn adjust_osd_value(&mut self, field: &'static str, delta: i32, cx: &mut Context<Self>) {
+        match field {
+            "custom_x" => {
+                self.config.osd.custom_x =
+                    (self.config.osd.custom_x as i32 + delta).clamp(0, 100) as u8
+            }
+            "custom_y" => {
+                self.config.osd.custom_y =
+                    (self.config.osd.custom_y as i32 + delta).clamp(0, 100) as u8
+            }
+            "animation_ms" => {
+                self.config.osd.animation_ms =
+                    (self.config.osd.animation_ms as i32 + delta).clamp(200, 3000) as u32
+            }
+            "duration_ms" => {
+                self.config.osd.duration_ms =
+                    (self.config.osd.duration_ms as i32 + delta).clamp(500, 5000) as u32
+            }
+            "poll_interval_ms" => {
+                self.config.osd.poll_interval_ms =
+                    (self.config.osd.poll_interval_ms as i32 + delta).clamp(500, 5000) as u32
+            }
+            "opacity" => {
+                self.config.osd.opacity =
+                    (self.config.osd.opacity as i32 + delta).clamp(30, 100) as u8
+            }
+            "scale" => {
+                self.config.osd.scale = (self.config.osd.scale as i32 + delta).clamp(100, 200) as u8
+            }
+            _ => return,
+        }
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    fn set_osd_position(&mut self, position: &'static str, cx: &mut Context<Self>) {
+        self.config.osd.position = position.into();
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    fn osd_value_row(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        value: String,
+        step: i32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.cell()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .child(title)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.step_button(
+                        &format!("{id}-down"),
+                        "−",
+                        move |this, cx| this.adjust_osd_value(id, -step, cx),
+                        cx,
+                    ))
+                    .child(value)
+                    .child(self.step_button(
+                        &format!("{id}-up"),
+                        "+",
+                        move |this, cx| this.adjust_osd_value(id, step, cx),
+                        cx,
+                    )),
+            )
+    }
+
+    fn apply_theme_preset(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let preset = brand::preset_by_key(key);
+        let appearance = &mut self.config.appearance;
+        appearance.theme = "custom".into();
+        appearance.preset = preset.key.into();
+        appearance.accent_color = preset.accent.into();
+        appearance.background_color = preset.background.into();
+        appearance.sidebar_color = preset.sidebar.into();
+        appearance.panel_color = preset.panel.into();
+        appearance.text_color = preset.text.into();
+        appearance.muted_text_color = preset.muted.into();
+        appearance.background_opacity = preset.opacity;
+        // Selecting a built-in preset restores its paired built-in background.
+        appearance.background_image = None;
+        self.save_appearance(cx);
+    }
+
+    fn adjust_smu_all(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.config.smu.curve_optimizer_all =
+            (self.config.smu.curve_optimizer_all + delta).clamp(-30, 30);
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    fn apply_smu_all(&mut self, cx: &mut Context<Self>) {
+        let value = self.config.smu.curve_optimizer_all;
+        self.run_hardware_action(
+            "应用全核 Curve Optimizer",
+            move || crate::modules::ryzen_smu::set_curve_optimizer_all(value),
+            cx,
+        );
+    }
+
+    fn adjust_smu_core(&mut self, core: usize, delta: i32, cx: &mut Context<Self>) {
+        if let Some(value) = self.config.smu.curve_optimizer_per_core.get_mut(core) {
+            *value = (*value + delta).clamp(-30, 30);
+            let _ = self.config.save();
+        }
+        cx.notify();
+    }
+
+    fn apply_smu_core(&mut self, core: usize, cx: &mut Context<Self>) {
+        let value = self
+            .config
+            .smu
+            .curve_optimizer_per_core
+            .get(core)
+            .copied()
+            .unwrap_or(0);
+        self.run_hardware_action(
+            &format!("应用核心 {core} Curve Optimizer"),
+            move || crate::modules::ryzen_smu::set_curve_optimizer_per_core(core as u32, value),
+            cx,
+        );
+    }
+
+    fn apply_smu_settings(&mut self, cx: &mut Context<Self>) {
+        let smu = self.config.smu.clone();
+        if [
+            smu.stapm_limit,
+            smu.stapm_time,
+            smu.fast_limit,
+            smu.slow_limit,
+            smu.slow_time,
+            smu.ppt_limit_rsmu,
+            smu.vrm_current_mp1,
+            smu.vrm_current_rsmu,
+            smu.edc_limit_mp1,
+            smu.edc_limit_rsmu,
+            smu.temp_limit_mp1,
+            smu.temp_limit_rsmu,
+            smu.pbo_scalar,
+            smu.oc_clk,
+            smu.oc_volt,
+        ]
+        .into_iter()
+        .all(|value| value == 0)
+        {
+            self.notice = Some("所有项目都保持设备默认，未向硬件写入任何参数".into());
+            cx.notify();
+            return;
+        }
+        self.run_hardware_action(
+            "应用已设置的 Ryzen SMU 参数",
+            move || {
+                crate::modules::ryzen_smu::set_power_and_oc_parameters(
+                    smu.stapm_limit,
+                    smu.stapm_time,
+                    smu.fast_limit,
+                    smu.slow_limit,
+                    smu.slow_time,
+                    smu.ppt_limit_rsmu,
+                    smu.vrm_current_mp1,
+                    smu.vrm_current_rsmu,
+                    smu.edc_limit_mp1,
+                    smu.edc_limit_rsmu,
+                    smu.temp_limit_mp1,
+                    smu.temp_limit_rsmu,
+                    smu.pbo_scalar,
+                    smu.oc_clk,
+                    smu.oc_volt,
+                )
+            },
+            cx,
+        );
+    }
+
+    fn step_button(
+        &self,
+        id: &str,
+        label: &str,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id.to_owned())
+            .px_3()
+            .py_1()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(self.border_color())
+            .bg(self.sidebar_color())
+            .cursor_pointer()
+            .hover(|d| d.bg(self.tinted()))
+            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+            .child(label.to_owned())
+    }
+
+    fn primary_button(
+        &self,
+        id: &str,
+        label: &str,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id.to_owned())
+            .px_3()
+            .py_1()
+            .rounded(px(9.))
+            .bg(self.accent_color())
+            .text_color(self.on_accent())
+            .cursor_pointer()
+            .when(self.hardware_action_pending, |this| this.opacity(0.5))
+            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+            .child(label.to_owned())
+    }
+
+    fn pick_background(&mut self, cx: &mut Context<Self>) {
+        if self.native_dialog_open {
+            return;
+        }
+        self.native_dialog_open = true;
+        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
+        let filter = "Images and GIF (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp|All files (*.*)|*.*";
+        let script = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='{filter}'; if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write($d.FileName)}}"
+        );
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let output = crate::modules::background_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+                .output();
+            let _ = sender.send(output);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                this.native_dialog_open = false;
+                match result {
+                    Ok(Ok(output)) if output.status.success() => {
+                        let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                        if !path.is_empty() {
+                            let file_path = std::path::PathBuf::from(&path);
+                            if file_path.is_file() {
+                                this.config.appearance.background_image = Some(file_path);
+                                this.save_appearance(cx);
+                            } else {
+                                this.notice = Some(format!("所选背景文件不存在或无法读取：{path}"));
+                                cx.notify();
+                            }
+                        }
+                    }
+                    Ok(Ok(output)) => {
+                        this.notice = Some(format!(
+                            "打开文件选择器失败：{}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ));
+                        cx.notify();
+                    }
+                    Ok(Err(error)) => {
+                        this.notice = Some(format!("无法打开文件选择器：{error}"));
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        this.notice = Some("文件选择器任务中断".into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_appearance(&mut self, cx: &mut Context<Self>) {
+        self.notice = Some(match self.config.save() {
+            Ok(()) => "外观设置已保存".into(),
+            Err(error) => format!("保存外观设置失败：{error}"),
+        });
+        cx.notify();
+    }
+
+    fn pick_color(&mut self, field: u8, cx: &mut Context<Self>) {
+        if self.native_dialog_open {
+            return;
+        }
+        self.native_dialog_open = true;
+        let current = match field {
+            0 => &self.config.appearance.accent_color,
+            1 => &self.config.appearance.background_color,
+            2 => &self.config.appearance.sidebar_color,
+            3 => &self.config.appearance.panel_color,
+            _ => &self.config.appearance.text_color,
+        };
+        let initial = current.trim_start_matches('#');
+        let initial = if initial.len() == 6 && initial.chars().all(|c| c.is_ascii_hexdigit()) {
+            initial.to_owned()
+        } else {
+            "FFFFFF".into()
+        };
+        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.ColorDialog; $d.Color=[System.Drawing.Color]::FromArgb([Convert]::ToInt32('{initial}',16)); if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write(('#{{0:X2}}{{1:X2}}{{2:X2}}' -f $d.Color.R,$d.Color.G,$d.Color.B))}}"
+        );
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let output = crate::modules::background_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+                .output();
+            let _ = sender.send(output);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                this.native_dialog_open = false;
+                match result {
+                    Ok(Ok(output)) if output.status.success() => {
+                        let color = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                        if color.len() == 7 && color.starts_with('#') {
+                            this.config.appearance.theme = "custom".into();
+                            match field {
+                                0 => this.config.appearance.accent_color = color,
+                                1 => this.config.appearance.background_color = color,
+                                2 => this.config.appearance.sidebar_color = color,
+                                3 => this.config.appearance.panel_color = color,
+                                _ => this.config.appearance.text_color = color,
+                            }
+                            this.save_appearance(cx);
+                        }
+                    }
+                    Ok(Ok(output)) => {
+                        this.notice = Some(format!(
+                            "颜色选择器打开失败：{}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ));
+                        cx.notify();
+                    }
+                    Ok(Err(error)) => {
+                        this.notice = Some(format!("无法打开颜色选择器：{error}"));
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        this.notice = Some("颜色选择器任务中断".into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn adjust_background_opacity(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = ((self.config.appearance.background_opacity + delta) * 100.0).round() / 100.0;
+        self.config.appearance.background_opacity = next.clamp(0.0, 1.0);
+        self.save_appearance(cx);
+    }
+
+    fn adjust_ui_scale(&mut self, delta: i8, cx: &mut Context<Self>) {
+        self.config.appearance.ui_scale =
+            (self.config.appearance.ui_scale as i16 + delta as i16).clamp(80, 160) as u8;
+        self.save_appearance(cx);
+    }
+
+    fn toggle_extreme_performance(&mut self, cx: &mut Context<Self>) {
+        self.config.performance_mode = if self.extreme_performance {
+            PerformanceMode::Normal
+        } else {
+            PerformanceMode::Extreme
+        };
+        self.extreme_performance = self.config.performance_mode == PerformanceMode::Extreme;
+        match self.config.save() {
+            Ok(()) => {
+                self.notice = Some(if self.extreme_performance {
+                    "极致性能模式已启用：界面遥测、背景图与媒体监听已停止，自动风扇控制保持运行"
+                        .into()
+                } else {
+                    "极致性能模式已关闭：正在恢复实时遥测与界面功能".into()
+                });
+                if self.extreme_performance {
+                    self.telemetry_sampler.stop();
+                    self.telemetry_polling = false;
+                    self.telemetry = None;
+                    self.telemetry_history.clear();
+                    self.cpu_power_history.clear();
+                    self.fan_history.clear();
+                    self.gpu_telemetry_history.clear();
+                    self.telemetry_message = "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
+                    crate::modules::keyboard_hook::set_monitoring(false);
+                    crate::modules::keyboard_hook::set_volume_suppression(false);
+                } else {
+                    self.telemetry_message = "正在恢复实时硬件采样…".into();
+                    self.start_telemetry_polling(cx);
+                    self.start_osd_polling(cx);
+                    self.start_media_session_polling(cx);
+                    self.start_keyboard_hook(cx);
+                    self.refresh_system_info(cx);
+                }
+            }
+            Err(error) => self.notice = Some(format!("保存性能设置失败：{error}")),
+        }
+        cx.notify();
+    }
+
+    fn set_theme(&mut self, theme: &'static str, cx: &mut Context<Self>) {
+        self.config.appearance.theme = theme.into();
+        if theme == "system" {
+            self.system_theme_light = crate::modules::system_info::system_prefers_light_theme();
+        }
+        self.notice = Some(match self.config.save() {
+            Ok(()) => "界面主题已更新".into(),
+            Err(error) => format!("主题已切换，但保存失败：{error}"),
+        });
+        cx.notify();
+    }
+
+    fn color_button(
+        &self,
+        title: &'static str,
+        field: u8,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let a = &self.config.appearance;
+        let color = match field {
+            0 => &a.accent_color,
+            1 => &a.background_color,
+            2 => &a.sidebar_color,
+            3 => &a.panel_color,
+            _ => &a.text_color,
+        };
+        self.cell()
+            .id(format!("choose-color-{field}"))
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .hover(|d| d.bg(self.tinted()))
+            .child(
+                div()
+                    .size(px(28.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(parse_hex(color)),
+            )
+            .child(
+                div().flex().flex_col().child(title).child(
+                    div()
+                        .text_xs()
+                        .text_color(self.muted_text_color())
+                        .child(color.clone()),
+                ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.pick_color(field, cx)))
+    }
+
+    fn appearance_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let appearance = &self.config.appearance;
+        let active_preset = brand::preset_by_key(&appearance.preset);
+        let is_custom_bg = appearance.background_image.is_some();
+        let image = appearance
+            .background_image
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| format!("内置默认背景：{}（{}）", active_preset.label, active_preset.bg_file));
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.page_title("外观", "内置 JiaoLong FORGE 品牌主题预设，支持自定义背景图片或 GIF。官方 Logo 不可替换。"))
+            .child(
+                self.panel()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(self.section_label(Icon::Color, "主题预设与界面配色"))
+                            .child(self.step_button(
+                                "appearance-reset-default",
+                                "恢复默认主题",
+                                |this, cx| this.apply_theme_preset(brand::DEFAULT_PRESET_KEY, cx),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(if available >= 720. { 4 } else { 2 })
+                            .gap_2()
+                            .children(brand::THEME_PRESETS.iter().map(|preset| {
+                                let selected = active_preset.key == preset.key && !is_custom_bg;
+                                let key = preset.key;
+                                let swatch = parse_hex(preset.accent);
+                                div()
+                                    .id(format!("appearance-preset-{key}"))
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .border_1()
+                                    .border_color(if selected {
+                                        swatch
+                                    } else {
+                                        self.border_color()
+                                    })
+                                    .bg(if selected {
+                                        self.tinted()
+                                    } else {
+                                        self.sidebar_color()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(self.tinted()))
+                                    .child(div().size(px(14.)).rounded_full().bg(swatch))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().font_weight(FontWeight::SEMIBOLD).child(preset.label))
+                                            .child(self.caption(if key == brand::DEFAULT_PRESET_KEY {
+                                                "默认 · 纯黑极简"
+                                            } else if preset.bg_file == "bg_watermark.jpg" {
+                                                "暗纹水印背景"
+                                            } else {
+                                                "纯黑极简背景"
+                                            })),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_theme_preset(key, cx)
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(if available >= 720. {
+                                5
+                            } else if available >= 500. {
+                                3
+                            } else {
+                                2
+                            })
+                            .gap_2()
+                            .child(self.color_button("主色", 0, cx))
+                            .child(self.color_button("背景色", 1, cx))
+                            .child(self.color_button("侧栏色", 2, cx))
+                            .child(self.color_button("面板色", 3, cx))
+                            .child(self.color_button("文字色", 4, cx)),
+                    ),
+            )
+            .child(
+                self.panel()
+                    .child(self.section_label(Icon::Display, "背景图片或 GIF"))
+                    .child(self.cell().overflow_hidden().text_ellipsis().child(image))
+                    .when(
+                        appearance
+                            .background_image
+                            .as_ref()
+                            .is_some_and(|path| !path.is_file()),
+                        |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xF87171))
+                                    .child("找不到自定义背景文件，已回退显示当前主题的内置背景。"),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(self.step_button(
+                                        "appearance-pick-image",
+                                        "选择自定义图片或 GIF",
+                                        Self::pick_background,
+                                        cx,
+                                    ))
+                                    .child(self.step_button(
+                                        "appearance-clear-media",
+                                        "恢复默认背景",
+                                        |this, cx| {
+                                            this.config.appearance.background_image = None;
+                                            this.config.appearance.background_opacity =
+                                                brand::preset_by_key(
+                                                    &this.config.appearance.preset,
+                                                )
+                                                .opacity;
+                                            this.save_appearance(cx)
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.caption("背景不透明度"))
+                                    .child(self.step_button(
+                                        "appearance-opacity-down",
+                                        "−",
+                                        |this, cx| this.adjust_background_opacity(-0.1, cx),
+                                        cx,
+                                    ))
+                                    .child(div().w_12().text_center().child(format!(
+                                        "{:.0}%",
+                                        appearance.background_opacity * 100.
+                                    )))
+                                    .child(self.step_button(
+                                        "appearance-opacity-up",
+                                        "+",
+                                        |this, cx| this.adjust_background_opacity(0.1, cx),
+                                        cx,
+                                    )),
+                            ),
+                    ),
+            )
+            .child(self.caption("支持 PNG、JPG、BMP、GIF 和 WebP；恢复默认背景或主题不会替换官方 JiaoLong FORGE Logo。"))
+    }
+
+    fn parameter_tile(&self, label: &str, value: impl Into<SharedString>) -> impl IntoElement {
+        self.cell()
+            .bg(self.panel_color())
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(self.muted_text_color())
+                    .child(label.to_owned()),
+            )
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(value.into()))
+    }
+
+    fn effective_background_path(&self) -> Option<std::path::PathBuf> {
+        if self.extreme_performance {
+            return None;
+        }
+        if let Some(path) = self.config.appearance.background_image.as_ref() {
+            if path.is_file() {
+                return Some(path.clone());
+            }
+        }
+        let default_bg = brand::preset_background_path(&self.config.appearance.preset);
+        default_bg.is_file().then_some(default_bg)
+    }
+
+    fn has_background_image(&self) -> bool {
+        self.effective_background_path().is_some()
+    }
+
+    fn background_layer(&self) -> gpui::AnyElement {
+        if let Some(path) = self.effective_background_path() {
+            return img(path)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .opacity(self.config.appearance.background_opacity)
+                .into_any_element();
+        }
+
+        div()
+            .size_full()
+            .bg(self.background_color())
+            .into_any_element()
+    }
+
+    fn accent_color(&self) -> gpui::Rgba {
+        parse_hex(&self.config.appearance.accent_color)
+    }
+
+    fn is_light_theme(&self) -> bool {
+        self.config.appearance.theme == "light"
+            || (self.config.appearance.theme == "system" && self.system_theme_light)
+    }
+
+    fn background_color(&self) -> gpui::Rgba {
+        if self.is_light_theme() {
+            rgb(0xF4F4F4)
+        } else {
+            parse_hex(&self.config.appearance.background_color)
+        }
+    }
+
+    fn sidebar_color(&self) -> gpui::Rgba {
+        if self.is_light_theme() {
+            rgb(0xEBEBEB)
+        } else {
+            parse_hex(&self.config.appearance.sidebar_color)
+        }
+    }
+
+    fn panel_color(&self) -> gpui::Rgba {
+        if self.is_light_theme() {
+            rgb(0xFFFFFF)
+        } else {
+            parse_hex(&self.config.appearance.panel_color)
+        }
+    }
+
+    fn text_color(&self) -> gpui::Rgba {
+        if self.is_light_theme() {
+            rgb(0x1A1A1A)
+        } else {
+            parse_hex(&self.config.appearance.text_color)
+        }
+    }
+
+    fn muted_text_color(&self) -> gpui::Rgba {
+        if self.is_light_theme() {
+            rgb(0x616161)
+        } else {
+            parse_hex(&self.config.appearance.muted_text_color)
+        }
+    }
+}
+
+impl Render for ControlForgeApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(message) = self.notice.clone() {
+            if self.last_notice.as_deref() != Some(message.as_str()) {
+                self.last_notice = Some(message.clone());
+                self.notification_toast = Some(message.clone());
+                self.notification_toast_opacity = 1.0;
+                self.notification_generation = self.notification_generation.wrapping_add(1);
+                let generation = self.notification_generation;
+                if let Some(last) = self.notification_history.back_mut() {
+                    if last.1 == message {
+                        last.0 = unix_timestamp();
+                    } else {
+                        self.notification_history
+                            .push_back((unix_timestamp(), message));
+                        if !self.notification_center_open {
+                            self.unread_notifications = self.unread_notifications.saturating_add(1);
+                        }
+                    }
+                } else {
+                    self.notification_history
+                        .push_back((unix_timestamp(), message));
+                    if !self.notification_center_open {
+                        self.unread_notifications = self.unread_notifications.saturating_add(1);
+                    }
+                }
+                while self.notification_history.len() > 50 {
+                    self.notification_history.pop_front();
+                }
+                save_notification_history(&self.notification_history);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(3))
+                        .await;
+                    for step in 1..=6 {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(45))
+                            .await;
+                        let should_continue = this
+                            .update(cx, |this, cx| {
+                                if this.notification_generation != generation {
+                                    return false;
+                                }
+                                this.notification_toast_opacity = 1.0 - (step as f32 / 6.0);
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !should_continue {
+                            return;
+                        }
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        if this.notification_generation == generation {
+                            this.notification_toast = None;
+                            this.notice = None;
+                            this.last_notice = None;
+                            this.notification_toast_opacity = 1.0;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        window.set_rem_size(px(16.0
+            * self.config.appearance.ui_scale.clamp(80, 160) as f32
+            / 100.0));
+        let scale = self.config.appearance.ui_scale.clamp(80, 160) as f32 / 100.0;
+        let width = window.viewport_size().width.as_f32();
+        let compact_layout = width < 1100.0;
+        let rail = if width / scale < 850.0 {
+            68.0
+        } else if compact_layout {
+            168.0
+        } else {
+            200.0
+        };
+        let padding = if compact_layout { 16. } else { 24. };
+        let right_inset = if self.page == Page::Dashboard {
+            padding * scale
+        } else {
+            64. + 16. * scale
+        };
+        let available = (width - rail - right_inset) / scale - padding;
+        let section = self.sections.current(self.page);
+        let scroll = self
+            .page_scrolls
+            .entry((self.page, section))
+            .or_insert_with(ScrollHandle::new)
+            .clone();
+        let content = match self.page {
+            Page::Dashboard => self.dashboard(available, cx).into_any_element(),
+            Page::Cpu => self.cpu_page(available, cx).into_any_element(),
+            Page::Gpu => self.gpu_page(available, cx).into_any_element(),
+            Page::RyzenSmu => self.ryzen_smu_page(available, cx).into_any_element(),
+            Page::FanCurve => self.fan_curve_page(available, cx).into_any_element(),
+            Page::Fan => self.fan_page(available, cx).into_any_element(),
+            Page::Keyboard => self.keyboard_page(available, cx).into_any_element(),
+            Page::Osd => self.osd_page(available, cx).into_any_element(),
+            Page::General => self.general_page(available, cx).into_any_element(),
+            Page::Settings => self.settings_page(available, cx).into_any_element(),
+            Page::Appearance => self.appearance_page(available, cx).into_any_element(),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .relative()
+            .font(ui_font())
+            .text_sm()
+            .bg(self.background_color())
+            .text_color(self.text_color())
+            .child(div().absolute().inset_0().child(self.background_layer()))
+            .child(self.title_bar(window, cx))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.sidebar(rail, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .when_some(section, |d, active| {
+                                d.child(self.section_bar(
+                                    active,
+                                    padding,
+                                    right_inset,
+                                    available,
+                                    cx,
+                                ))
+                            })
+                            .when(section == Some(Section::Limits), |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .pl(gpui::rems(padding / 16.))
+                                        .pr(px(right_inset))
+                                        .py_2()
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            self.limit_editor(available, cx)
+                                                .w_full()
+                                                .max_w(px(1320.)),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(format!("page-{:?}-{section:?}", self.page))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .p_6()
+                                            .when(compact_layout, |d| d.p_4())
+                                            .when(section.is_some(), |d| d.pt_2())
+                                            .pr(px(right_inset))
+                                            .pb(px(if section.is_some() { 16. } else { 88.0 }))
+                                            .flex()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .max_w(px(if self.page == Page::Dashboard {
+                                                        1640.0
+                                                    } else {
+                                                        1320.0
+                                                    }))
+                                                    .child(content),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            .when_some(self.fan_node_editor.clone(), |d, editor| {
+                d.child(self.fan_node_editor_modal(&editor, cx))
+            })
+            .when_some(
+                self.notification_toast
+                    .clone()
+                    .filter(|_| !self.notification_center_open),
+                |d, message| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(48.0 - (1.0 - self.notification_toast_opacity) * 8.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .occlude()
+                                    .shadow_md()
+                                    .max_w(px(480.0))
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(999.))
+                                    .bg(surface_alpha_app(self.panel_color(), 0.92))
+                                    .border_1()
+                                    .border_color(self.border_color())
+                                    .opacity(self.notification_toast_opacity)
+                                    .text_sm()
+                                    .child(div().line_clamp(2).child(message)),
+                            ),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_4()
+                    .right_4()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap_2()
+                    .when(self.notification_center_open, |this| {
+                        this.child(
+                            div()
+                                .occlude()
+                                .shadow_lg()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .w(px(360.0 * scale))
+                                .h(px(360.0))
+                                .p_3()
+                                .rounded(px(9.))
+                                .border_1()
+                                .border_color(self.border_color())
+                                .bg(self.panel_color())
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div().font_weight(FontWeight::BOLD).child("操作通知"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("notification-clear")
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(8.))
+                                                .cursor_pointer()
+                                                .hover(|this| {
+                                                    this.border_1()
+                                                        .border_color(self.border_color())
+                                                        .bg(self.sidebar_color())
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.notification_history.clear();
+                                                    save_notification_history(
+                                                        &this.notification_history,
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("清空记录"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("notification-list")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.notification_scroll)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .when(self.pawnio_installed == Some(false), |d| {
+                                            let warn = rgb(0xF59E0B);
+                                            d.child(
+                                                div()
+                                                    .id("notification-pawnio-missing")
+                                                    .flex_shrink_0()
+                                                    .p_3()
+                                                    .rounded(px(10.))
+                                                    .border_1()
+                                                    .border_color(warn)
+                                                    .bg(surface_alpha_app(warn, 0.14))
+                                                    .cursor_pointer()
+                                                    .hover(|h| h.opacity(0.9))
+                                                    .on_click(cx.listener(|_, _, _, _| {
+                                                        open_url(PAWNIO_DOWNLOAD_URL)
+                                                    }))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .px_2()
+                                                                    .py(px(2.))
+                                                                    .rounded_full()
+                                                                    .bg(warn)
+                                                                    .text_color(rgb(0x121212))
+                                                                    .text_size(px(10.))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .child("重要 · 缺少驱动"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(warn)
+                                                                    .child("前往下载 ↗"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child("未检测到 PawnIO 驱动"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(self.muted_text_color())
+                                                            .child(
+                                                                "未安装时，以下依赖功能不可用：Ryzen SMU 功耗/电流/温度墙/电压调节、Curve Optimizer 全核与分核心降压（含 CPU 页面联动）。点击下载安装后重启本软件即可使用。",
+                                                            ),
+                                                    ),
+                                            )
+                                        })
+                                        .when_some(
+                                            self.special_notification.clone(),
+                                            |d, special| {
+                                                let url = special.url.clone();
+                                                let accent = self.accent_color();
+                                                d.child(
+                                                    div()
+                                                        .id("notification-special")
+                                                        .flex_shrink_0()
+                                                        .p_3()
+                                                        .rounded(px(10.))
+                                                        .border_1()
+                                                        .border_color(accent)
+                                                        .bg(self.tinted())
+                                                        .when(url.is_some(), |d| {
+                                                            d.cursor_pointer()
+                                                                .hover(|h| h.opacity(0.9))
+                                                                .on_click(cx.listener(
+                                                                    move |_, _, _, _| {
+                                                                        if let Some(target) =
+                                                                            url.as_deref()
+                                                                        {
+                                                                            open_url(target);
+                                                                        }
+                                                                    },
+                                                                ))
+                                                        })
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py(px(2.))
+                                                                        .rounded_full()
+                                                                        .bg(accent)
+                                                                        .text_color(
+                                                                            self.on_accent(),
+                                                                        )
+                                                                        .text_size(px(10.))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .child(special.badge),
+                                                                )
+                                                                .when(special.is_update, |d| {
+                                                                    d.child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(accent)
+                                                                            .child("点击查看 ↗"),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .child(special.title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    self.muted_text_color(),
+                                                                )
+                                                                .child(special.body),
+                                                        ),
+                                                )
+                                            },
+                                        )
+                                        .children(self.notification_history.iter().rev().map(
+                                            |(created_at, message)| {
+                                                let age =
+                                                    unix_timestamp().saturating_sub(*created_at);
+                                                let age_label = if age < 60 {
+                                                    format!("{age} 秒前")
+                                                } else {
+                                                    format!("{} 分钟前", age / 60)
+                                                };
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .p_3()
+                                                    .rounded(px(9.))
+                                                    .border_1()
+                                                    .border_color(self.border_color())
+                                                    .bg(self.sidebar_color())
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(self.muted_text_color())
+                                                            .child(age_label),
+                                                    )
+                                                    .child(message.clone())
+                                            },
+                                        ))
+                                        .when(self.notification_history.is_empty(), |this| {
+                                            this.child(
+                                                div()
+                                                    .p_4()
+                                                    .text_color(self.muted_text_color())
+                                                    .child("还没有操作记录"),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("notification-center-toggle")
+                            .occlude()
+                            .size(px(48.))
+                            .rounded(px(16.))
+                            .bg(self.panel_color())
+                            .border_1()
+                            .border_color(self.border_color())
+                            .shadow_md()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|d| d.bg(self.tinted()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notification_center_open = !this.notification_center_open;
+                                if this.notification_center_open {
+                                    this.unread_notifications = 0;
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Bell, 21., self.text_color()))
+                            .when(self.unread_notifications > 0, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(-5.))
+                                        .right(px(-5.))
+                                        .min_w(px(20.))
+                                        .h(px(20.))
+                                        .px_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .bg(self.accent_color())
+                                        .text_color(self.on_accent())
+                                        .text_size(px(11.))
+                                        .child(if self.unread_notifications > 99 {
+                                            "99+".to_owned()
+                                        } else {
+                                            self.unread_notifications.to_string()
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+    }
+}
+
+fn surface_alpha_app(mut color: gpui::Rgba, alpha: f32) -> gpui::Rgba {
+    color.a = alpha.clamp(0.0, 1.0);
+    color
+}
+
+#[cfg(target_os = "windows")]
+fn win32_hwnd(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// Apply the locked official JiaoLong FORGE icon to the window titlebar and taskbar.
+pub(crate) fn apply_window_icon(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let path = brand::ico_path();
+        if !path.is_file() {
+            return;
+        }
+        let Some(hwnd) = win32_hwnd(window) else {
+            return;
+        };
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn LoadImageW(
+                    hinst: isize,
+                    name: *const u16,
+                    kind: u32,
+                    cx: i32,
+                    cy: i32,
+                    load: u32,
+                ) -> isize;
+                fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+            }
+            const IMAGE_ICON: u32 = 1;
+            const LR_LOADFROMFILE: u32 = 0x0010;
+            const WM_SETICON: u32 = 0x0080;
+            const ICON_SMALL: usize = 0;
+            const ICON_BIG: usize = 1;
+            let big = LoadImageW(0, wide.as_ptr(), IMAGE_ICON, 256, 256, LR_LOADFROMFILE);
+            let small = LoadImageW(0, wide.as_ptr(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE);
+            if big != 0 {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, big);
+            }
+            if small != 0 {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
+/// Work around gpui_platform_windows 0.3.0 zoom() always calling SW_MAXIMIZE.
+pub(super) fn toggle_window_maximize(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = win32_hwnd(window) {
+            unsafe {
+                #[link(name = "user32")]
+                unsafe extern "system" {
+                    fn IsZoomed(hwnd: isize) -> i32;
+                    fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
+                }
+                const SW_RESTORE: i32 = 9;
+                const SW_MAXIMIZE: i32 = 3;
+                let cmd = if IsZoomed(hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindowAsync(hwnd, cmd);
+                return;
+            }
+        }
+    }
+    window.zoom_window();
+}
+
+/// Remove the 1px DWM top line/border Windows 11 draws on popup windows.
+fn strip_osd_window_chrome(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = win32_hwnd(window) {
+            unsafe {
+                #[link(name = "user32")]
+                unsafe extern "system" {
+                    fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+                    fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+                    fn SetWindowPos(
+                        hwnd: isize,
+                        after: isize,
+                        x: i32,
+                        y: i32,
+                        cx: i32,
+                        cy: i32,
+                        flags: u32,
+                    ) -> i32;
+                }
+                #[link(name = "dwmapi")]
+                unsafe extern "system" {
+                    fn DwmSetWindowAttribute(
+                        hwnd: isize,
+                        attribute: u32,
+                        value: *const std::ffi::c_void,
+                        size: u32,
+                    ) -> i32;
+                }
+                const GWL_STYLE: i32 = -16;
+                const WS_BORDER: isize = 0x0080_0000;
+                const WS_DLGFRAME: isize = 0x0040_0000;
+                const WS_THICKFRAME: isize = 0x0004_0000;
+                const WS_CAPTION: isize = 0x00C0_0000;
+                const WS_POPUP: isize = 0x8000_0000_u32 as isize;
+                const SWP_NOSIZE: u32 = 0x0001;
+                const SWP_NOMOVE: u32 = 0x0002;
+                const SWP_NOZORDER: u32 = 0x0004;
+                const SWP_NOACTIVATE: u32 = 0x0010;
+                const SWP_FRAMECHANGED: u32 = 0x0020;
+                const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+                const DWMWA_BORDER_COLOR: u32 = 34;
+                const DWMWCP_DONOTROUND: u32 = 1;
+                const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let clean = (style & !(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME))
+                    | WS_POPUP;
+                SetWindowLongPtrW(hwnd, GWL_STYLE, clean);
+                let border_none = DWMWA_COLOR_NONE;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    (&border_none as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let no_round = DWMWCP_DONOTROUND;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&no_round as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
+struct ReleaseInfo {
+    tag: String,
+    url: String,
+    summary: String,
+}
+
+fn fetch_latest_app_release() -> Result<Option<ReleaseInfo>, String> {
+    let http = reqwest::blocking::Client::builder()
+        .user_agent("JiaoLong-Control-Forge")
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|error| format!("无法创建网络连接: {error}"))?;
+    let response = http
+        .get(REPO_RELEASES_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .map_err(|error| format!("连接 GitHub 失败: {error}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(format!("GitHub 返回 HTTP {}", response.status()));
+    }
+    let json: serde_json::Value = response
+        .json()
+        .map_err(|error| format!("版本信息解析失败: {error}"))?;
+    let Some(tag) = json.get("tag_name").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    let url = json
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(REPO_RELEASES_URL)
+        .to_owned();
+    let summary = json
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|body| body.lines().map(str::trim).find(|line| !line.is_empty()))
+        .map(|line| line.chars().take(80).collect::<String>())
+        .unwrap_or_default();
+    Ok(Some(ReleaseInfo {
+        tag: tag.to_owned(),
+        url,
+        summary,
+    }))
+}
+
+fn parse_version_tuple(raw: &str) -> Vec<u32> {
+    raw.trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .filter_map(|part| part.parse::<u32>().ok())
+        .collect()
+}
+
+fn is_newer_version(current: &str, latest: &str) -> bool {
+    let cur = parse_version_tuple(current);
+    let lat = parse_version_tuple(latest);
+    if lat.is_empty() {
+        return false;
+    }
+    for i in 0..cur.len().max(lat.len()) {
+        let a = cur.get(i).copied().unwrap_or(0);
+        let b = lat.get(i).copied().unwrap_or(0);
+        if b > a {
+            return true;
+        }
+        if b < a {
+            return false;
+        }
+    }
+    false
+}
+
+pub(super) fn open_url(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    let target = url.to_owned();
+    #[cfg(target_os = "windows")]
+    {
+        // Launch out-of-process on a worker thread so shell handlers can never
+        // stall or crash the GPUI UI thread.
+        std::thread::spawn(move || {
+            let _ = crate::modules::background_command("explorer.exe")
+                .arg(&target)
+                .spawn();
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = target;
+}
+
+fn parse_hex(value: &str) -> gpui::Rgba {
+    let normalized = value.trim_start_matches('#');
+    let parsed = u32::from_str_radix(normalized, 16).unwrap_or(0x0b1621);
+    rgb(parsed)
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn compares_semantic_versions_with_or_without_prefix() {
+        assert!(is_newer_version("0.1.0", "v0.1.1"));
+        assert!(is_newer_version("0.1.0", "v1.0.0"));
+        assert!(is_newer_version("v1.2", "1.2.1"));
+        assert!(!is_newer_version("0.1.0", "v0.1.0"));
+        assert!(!is_newer_version("0.2.0", "v0.1.9"));
+        assert!(!is_newer_version("0.1.0", ""));
+    }
+}
+
+fn unix_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn notification_history_path() -> std::path::PathBuf {
+    AppConfig::path().with_file_name("notifications.json")
+}
+
+fn load_notification_history() -> VecDeque<(u64, String)> {
+    let Ok(text) = std::fs::read_to_string(notification_history_path()) else {
+        return VecDeque::with_capacity(50);
+    };
+    let Ok(mut entries) = serde_json::from_str::<Vec<(u64, String)>>(&text) else {
+        return VecDeque::with_capacity(50);
+    };
+    if entries.len() > 50 {
+        entries.drain(..entries.len() - 50);
+    }
+    entries.into()
+}
+
+fn save_notification_history(history: &VecDeque<(u64, String)>) {
+    let path = notification_history_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let entries = history.iter().cloned().collect::<Vec<_>>();
+    if let Ok(text) = serde_json::to_string_pretty(&entries) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn estimated_noise_db(rpm: f64) -> u8 {
+    const CALIBRATION: [(f64, f64); 5] = [
+        (1500.0, 19.0),
+        (3000.0, 25.0),
+        (4800.0, 40.0),
+        (5800.0, 45.0),
+        (6800.0, 48.0),
+    ];
+    if rpm <= CALIBRATION[0].0 {
+        return CALIBRATION[0].1 as u8;
+    }
+    for pair in CALIBRATION.windows(2) {
+        let (low_rpm, low_db) = pair[0];
+        let (high_rpm, high_db) = pair[1];
+        if rpm <= high_rpm {
+            let ratio = ((rpm - low_rpm) / (high_rpm - low_rpm)).clamp(0.0, 1.0);
+            return (low_db + ratio * (high_db - low_db)).round() as u8;
+        }
+    }
+    CALIBRATION[CALIBRATION.len() - 1].1 as u8
+}
+
+fn paint_sparkline(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    history: &[Option<f64>],
+    scale: f64,
+    color: gpui::Rgba,
+    window: &mut Window,
+) {
+    if history.len() < 2 {
+        return;
+    }
+    let denominator = (history.len() - 1) as f32;
+    let mut builder = PathBuilder::stroke(px(1.5));
+    let mut previous: Option<gpui::Point<gpui::Pixels>> = None;
+    let mut total_points = 0;
+    for (index, value) in history.iter().enumerate() {
+        let Some(value) = value else {
+            previous = None;
+            continue;
+        };
+        let x = bounds.origin.x + bounds.size.width * (index as f32 / denominator);
+        let normalized = (value / scale).clamp(0.0, 1.0) as f32;
+        let y = bounds.origin.y + bounds.size.height * (1.0 - normalized);
+        let point = gpui::point(x, y);
+        if let Some(prev) = previous {
+            let mid = (prev.x + x) * 0.5;
+            builder.cubic_bezier_to(point, gpui::point(mid, prev.y), gpui::point(mid, y));
+            total_points += 1;
+        } else {
+            builder.move_to(point);
+
+            total_points += 1;
+        }
+        previous = Some(point);
+    }
+    if total_points >= 2 {
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+fn paint_fan_curve(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    points: &[FanPoint],
+    color: gpui::Rgba,
+    grid_color: gpui::Rgba,
+    selected: usize,
+    window: &mut Window,
+) {
+    if points.is_empty() {
+        return;
+    }
+    let left = bounds.origin.x + px(10.0);
+    let top = bounds.origin.y + px(10.0);
+    let width = bounds.size.width - px(20.0);
+    let height = bounds.size.height - px(20.0);
+    if width <= px(0.0) || height <= px(0.0) {
+        return;
+    }
+    let map_x =
+        |temperature: u8| left + width * ((f32::from(temperature.clamp(40, 105)) - 40.0) / 65.0);
+    let map_y = |rpm: u16| top + height * (1.0 - (f32::from(rpm.min(6800)) / 6800.0));
+    let mut grid = PathBuilder::stroke(px(1.0));
+    for step in 0..=4 {
+        let y = top + height * (step as f32 / 4.0);
+        grid.move_to(gpui::point(left, y));
+        grid.line_to(gpui::point(left + width, y));
+    }
+    for step in 0..=5 {
+        let x = left + width * (step as f32 / 5.0);
+        grid.move_to(gpui::point(x, top));
+        grid.line_to(gpui::point(x, top + height));
+    }
+    if let Ok(path) = grid.build() {
+        window.paint_path(path, grid_color);
+    }
+    let mut sorted: Vec<_> = points.iter().enumerate().collect();
+    sorted.sort_by_key(|(_, point)| point.temperature_c);
+    let mut line = PathBuilder::stroke(px(2.0));
+    let mut nodes = PathBuilder::stroke(px(3.));
+    for (index, (original, point)) in sorted.into_iter().enumerate() {
+        let radius = if original == selected { 9. } else { 4. };
+        let position = gpui::point(map_x(point.temperature_c), map_y(point.speed_rpm));
+        for i in 0..=24 {
+            let angle = std::f32::consts::TAU * i as f32 / 24.;
+            let v = gpui::point(
+                position.x + px(radius * angle.cos()),
+                position.y + px(radius * angle.sin()),
+            );
+            if i == 0 {
+                nodes.move_to(v)
+            } else {
+                nodes.line_to(v)
+            }
+        }
+        if index == 0 {
+            line.move_to(position);
+        } else {
+            line.line_to(position);
+        }
+    }
+    if let Ok(path) = nodes.build() {
+        window.paint_path(path, color);
+    }
+    if let Ok(path) = line.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_vf_curve(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    points: &[crate::modules::nvapi::VfPoint],
+    accent: gpui::Rgba,
+    grid_color: gpui::Rgba,
+    window: &mut Window,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let left = bounds.origin.x + px(38.0);
+    let top = bounds.origin.y + px(12.0);
+    let width = bounds.size.width - px(50.0);
+    let height = bounds.size.height - px(30.0);
+    if width <= px(0.0) || height <= px(0.0) {
+        return;
+    }
+    let min_mv = points.first().map_or(300, |point| point.millivolts);
+    let max_mv = points
+        .last()
+        .map_or(1_300, |point| point.millivolts)
+        .max(min_mv + 1);
+    let min_mhz = 0;
+    let max_mhz = points
+        .iter()
+        .map(|point| point.megahertz)
+        .max()
+        .unwrap_or(3_000)
+        .max(1_000);
+    let map_x =
+        |millivolts: i32| left + width * ((millivolts - min_mv) as f32 / (max_mv - min_mv) as f32);
+    let map_y = |megahertz: i32| {
+        top + height
+            * (1.0 - ((megahertz - min_mhz) as f32 / (max_mhz - min_mhz) as f32).clamp(0.0, 1.0))
+    };
+
+    let mut grid = PathBuilder::stroke(px(1.0));
+    for step in 0..=4 {
+        let y = top + height * (step as f32 / 4.0);
+        grid.move_to(gpui::point(left, y));
+        grid.line_to(gpui::point(left + width, y));
+    }
+    for step in 0..=5 {
+        let x = left + width * (step as f32 / 5.0);
+        grid.move_to(gpui::point(x, top));
+        grid.line_to(gpui::point(x, top + height));
+    }
+    if let Ok(path) = grid.build() {
+        window.paint_path(path, grid_color);
+    }
+
+    let mut line = PathBuilder::stroke(px(2.0));
+    for (index, point) in points.iter().enumerate() {
+        let position = gpui::point(map_x(point.millivolts), map_y(point.megahertz));
+        if index == 0 {
+            line.move_to(position);
+        } else {
+            line.line_to(position);
+        }
+    }
+    if let Ok(path) = line.build() {
+        window.paint_path(path, accent);
+    }
+}
+
+fn format_percent(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.0}%"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_mhz(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.0} MHz"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_celsius(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.0} °C"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_volts(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.3} V"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_watts(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.1} W"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_rpm(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.0} RPM"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_performance_mode(value: Option<u8>) -> String {
+    match value {
+        Some(0) => "平衡".into(),
+        Some(1) => "高性能".into(),
+        Some(2) => "静音".into(),
+        Some(_) => "未知".into(),
+        None => "—".into(),
+    }
+}
+
+#[cfg(feature = "visual-tests")]
+pub use fixtures::render_fixtures;
+#[cfg(feature = "visual-tests")]
+mod fixtures;

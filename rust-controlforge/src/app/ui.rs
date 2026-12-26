@@ -1,0 +1,1276 @@
+use super::*;
+use gpui::{relative, svg, Div, Rgba, WindowControlArea};
+
+pub(super) fn ui_font() -> gpui::Font {
+    let mut font = gpui::font("Segoe UI");
+    font.fallbacks = Some(gpui::FontFallbacks(Arc::new(vec![
+        "Microsoft YaHei UI".into(),
+        "Microsoft JhengHei UI".into(),
+    ])));
+    font.features = gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
+    font
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Icon {
+    Home,
+    Cpu,
+    Gpu,
+    Chip,
+    Curve,
+    Fan,
+    Keys,
+    Display,
+    Controls,
+    Settings,
+    Bolt,
+    Color,
+    List,
+    Bell,
+    Rocket,
+    Balance,
+    Leaf,
+    Refresh,
+    Pulse,
+    Close,
+    Min,
+    Max,
+    Restore,
+}
+fn surface_alpha(mut color: Rgba, alpha: f32) -> Rgba {
+    color.a = alpha.clamp(0.0, 1.0);
+    color
+}
+
+pub(super) fn icon(kind: Icon, size: f32, color: Rgba) -> impl IntoElement {
+    use Icon::*;
+    let path = match kind {
+        Home=>"M3 10 12 3 21 10V21H15V14H9V21H3Z",
+        Cpu=>"M5 5H19V19H5ZM9 9H15V15H9ZM9 2V5M15 2V5M2 9H5M2 15H5M19 9H22M19 15H22M9 19V22M15 19V22",
+        Gpu=>"M2 4V20M2 6H22V17H2M6 17V20H14V17M12 11.5a3 3 0 1 1-6 0 3 3 0 0 1 6 0M16 10H19M16 13H19",
+        Chip=>"M12 2 22 8 12 14 2 8ZM2 12 12 18 22 12M2 16 12 22 22 16",
+        Curve=>"M3 3V21H22M6 17C14 17 9 7 18 7M22 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
+        Fan=>"M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0M12 10C8 2 13 1 17 4L14 10M14 12C22 8 23 13 20 17L14 14M12 14C16 22 11 23 7 20L10 14M10 12C2 16 1 11 4 7L10 10",
+        Keys=>"M2 5H22V19H2ZM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15H16",
+        Display=>"M2 4H22V17H2ZM12 17V21M8 21H16M5 13 9 9 12 12 16 8 19 11",
+        Controls=>"M3 7H6M10 7H21M3 17H14M18 17H21M10 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0M18 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0",
+        Settings=>"M12 2 21 7V17L12 22 3 17V7ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0",
+        Bolt=>"M14 2 4 14H11L10 22 20 10H13Z",
+        Color=>"M12 3a9 9 0 1 0 0 18c3 0 0-5 3-5h2c7 0 5-13-5-13ZM6 12h.4M9 8h.4M14 7h.4M17 11h.4",
+        List=>"M8 6H21M8 12H21M8 18H21M3 6h1M3 12h1M3 18h1",
+        Bell=>"M5 10a7 7 0 0 1 14 0v4l2 4H3l2-4ZM10 21q2 2 4 0M12 2v1",
+        Rocket=>"M7 13C10 6 15 3 21 3 21 9 18 14 11 17ZM8 11H3L7 6 12 7M13 16V21L18 17 17 12M7 17 3 21M17 9a2 2 0 1 1-4 0 2 2 0 0 1 4 0",
+        Balance=>"M12 3V21M7 21H17M4 6H20M5 6 2 14Q5 18 8 14ZM19 6 16 14Q19 18 22 14ZM2 14H8M16 14H22",
+        Leaf=>"M5 17C0 5 13 5 21 3 21 13 19 22 7 19M3 21 15 10",
+        Refresh=>"M20 10a8 8 0 1 0 0 5M20 4V10H14",
+        Pulse=>"M2 13H7L10 4 14 20 17 11 19 13H22",
+        Close=>"M5 5 19 19M5 19 19 5",Min=>"M4 12H20",Max=>"M5 5H19V19H5Z",Restore=>"M4 8H16V20H4ZM8 8V4H20V16H16",
+    };
+    let data = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path d="{path}" stroke="black" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#
+    );
+    svg()
+        .data(data.as_bytes())
+        .size(px(size))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
+impl ControlForgeApp {
+    pub(super) fn border_color(&self) -> Rgba {
+        if self.is_light_theme() {
+            gpui::rgba(0x00000014)
+        } else {
+            gpui::rgba(0xffffff14)
+        }
+    }
+    pub(super) fn chart_secondary_color(&self) -> Rgba {
+        self.muted_text_color()
+    }
+    pub(super) fn tinted(&self) -> Rgba {
+        self.panel_color().blend(Rgba {
+            a: 0.16,
+            ..self.accent_color()
+        })
+    }
+    pub(super) fn on_accent(&self) -> Rgba {
+        let c = self.accent_color();
+        if c.r * 0.299 + c.g * 0.587 + c.b * 0.114 > 0.58 {
+            rgb(0x121212)
+        } else {
+            rgb(0xffffff)
+        }
+    }
+    pub(super) fn heading(&self, title: &str) -> Div {
+        div()
+            .text_base()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(title.to_owned())
+    }
+    pub(super) fn caption(&self, text: impl Into<SharedString>) -> Div {
+        div()
+            .text_xs()
+            .text_color(self.muted_text_color())
+            .child(text.into())
+    }
+    pub(super) fn panel(&self) -> Div {
+        let has_bg = self.has_background_image();
+        div()
+            .min_w_0()
+            .p_4()
+            .rounded(px(16.))
+            .bg(if has_bg {
+                surface_alpha(self.panel_color(), 0.86)
+            } else {
+                self.panel_color()
+            })
+            .when(has_bg, |d| {
+                d.border_1()
+                    .border_color(surface_alpha(self.border_color(), 0.78))
+                    .shadow_sm()
+            })
+            .flex()
+            .flex_col()
+            .gap_4()
+    }
+    pub(super) fn cell(&self) -> Div {
+        let has_bg = self.has_background_image();
+        div()
+            .min_w_0()
+            .rounded(px(12.))
+            .bg(if has_bg {
+                surface_alpha(self.sidebar_color(), 0.78)
+            } else {
+                self.sidebar_color()
+            })
+            .border_1()
+            .border_color(if has_bg {
+                surface_alpha(self.border_color(), 0.72)
+            } else {
+                self.border_color()
+            })
+            .px_4()
+            .py_2()
+    }
+    pub(super) fn page_title(&self, title: &str, subtitle: &str) -> Div {
+        let has_bg = self.has_background_image();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(has_bg, |d| {
+                d.self_start()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(12.))
+                    .bg(surface_alpha(self.background_color(), 0.42))
+            })
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.to_owned()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(if has_bg {
+                        surface_alpha(self.text_color(), 0.85)
+                    } else {
+                        self.muted_text_color()
+                    })
+                    .child(subtitle.to_owned()),
+            )
+    }
+    pub(super) fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        use Icon::*;
+        let has_bg = self.has_background_image();
+        let base = div().h(px(40.)).flex_shrink_0().flex().items_center();
+        let bar = if has_bg {
+            // Horizontal fade matching the sidebar's left alpha so the top-left corner is seamless.
+            base.bg(gpui::linear_gradient(
+                90.0,
+                gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.78), 0.0),
+                gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.14), 1.0),
+            ))
+        } else {
+            base.bg(self.sidebar_color())
+        };
+        bar
+            .child(
+                div()
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex_1()
+                    .h_full()
+                    .pl_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(
+                        img(brand::logo_icon_path())
+                            .w(px(26.))
+                            .h(px(26.))
+                            .flex_shrink_0()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child("JiaoLong Control-Forge"),
+            )
+            .children(
+                [
+                    Min,
+                    if window.is_maximized() { Restore } else { Max },
+                    Close,
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    div()
+                        .id(("window-control", i))
+                        .w(px(48.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|d| {
+                            d.bg(if i == 2 {
+                                rgb(0xb84545)
+                            } else {
+                                self.panel_color()
+                            })
+                        })
+                        .child(icon(k, 16., self.text_color()))
+                        .on_click(cx.listener(move |_, _, window, _| match i {
+                            0 => window.minimize_window(),
+                            1 => toggle_window_maximize(window),
+                            _ => window.remove_window(),
+                        }))
+                }),
+            )
+    }
+    pub(super) fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let compact = width < 100.;
+        let mut nav = div()
+            .id("navigation")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.));
+        let items = [
+            (Page::Dashboard, Icon::Home, "主页"),
+            (Page::Cpu, Icon::Cpu, "中央处理器"),
+            (Page::Gpu, Icon::Gpu, "图形处理器"),
+            (Page::RyzenSmu, Icon::Chip, "Ryzen SMU"),
+            (Page::FanCurve, Icon::Curve, "风扇曲线"),
+            (Page::Fan, Icon::Fan, "风扇"),
+            (Page::Keyboard, Icon::Keys, "键盘"),
+            (Page::Osd, Icon::Display, "OSD"),
+            (Page::General, Icon::Controls, "常规设置"),
+            (Page::Appearance, Icon::Color, "外观"),
+        ];
+        let button = |page: Page, k: Icon, title: &'static str, cx: &mut Context<Self>| {
+            let selected = self.page == page;
+            let label = if compact {
+                match page {
+                    Page::Cpu => "CPU",
+                    Page::Gpu => "GPU",
+                    Page::RyzenSmu => "SMU",
+                    Page::FanCurve => "曲线",
+                    Page::General => "常规",
+                    _ => title,
+                }
+            } else {
+                title
+            };
+            div()
+                .id(format!("nav-{page:?}"))
+                .relative()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_4()
+                .h(px(40.))
+                .px_4()
+                .rounded(px(10.))
+                .cursor_pointer()
+                .when(compact, |d| {
+                    d.h(px(56.))
+                        .px_0()
+                        .flex_col()
+                        .justify_center()
+                        .gap_1()
+                        .text_size(px(11.))
+                })
+                .when(selected, |d| {
+                    d.bg(self.tinted()).font_weight(FontWeight::SEMIBOLD).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .w(px(3.))
+                            .h(px(18.))
+                            .rounded_full()
+                            .bg(self.accent_color()),
+                    )
+                })
+                .when(!selected, |d| d.hover(|h| h.bg(self.panel_color())))
+                .child(icon(
+                    k,
+                    18.,
+                    if selected {
+                        self.accent_color()
+                    } else {
+                        self.muted_text_color()
+                    },
+                ))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.select_page(page, cx)))
+        };
+        for (page, k, title) in items {
+            if self.extreme_performance && page != Page::Dashboard {
+                continue;
+            }
+            if page == Page::General {
+                nav = nav.child(
+                    div()
+                        .mx_4()
+                        .my_2()
+                        .h(px(1.))
+                        .flex_shrink_0()
+                        .bg(self.border_color()),
+                );
+            }
+            nav = nav.child(button(page, k, title, cx));
+        }
+        let has_bg = self.has_background_image();
+        let base = div()
+            .relative()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .p_2()
+            .gap_2();
+        let sidebar = if has_bg {
+            base.bg(gpui::linear_gradient(
+                90.0,
+                gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.78), 0.0),
+                gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.42), 1.0),
+            ))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(-36.))
+                    .w(px(36.))
+                    .bg(gpui::linear_gradient(
+                        90.0,
+                        gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.42), 0.0),
+                        gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.0), 1.0),
+                    )),
+            )
+        } else {
+            base.bg(self.sidebar_color())
+        };
+        sidebar
+            .child(nav)
+            .child(button(Page::Settings, Icon::Settings, "设置", cx))
+    }
+    fn meter(&self, label: &'static str, value: Option<f64>, temperature: bool) -> Div {
+        let accent = self.accent_color();
+        let track = self.border_color();
+        let ratio = (value.unwrap_or_default() / if temperature { 110. } else { 100. })
+            .clamp(0., 1.) as f32;
+        let text = value
+            .map(|v| format!("{v:.0}{}", if temperature { "°C" } else { "%" }))
+            .unwrap_or_else(|| "—".into());
+        self.cell()
+            .px_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .child(
+                div()
+                    .relative()
+                    .size(px(78.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                for (end, color) in [(1., track), (ratio, accent)] {
+                                    if end <= 0. {
+                                        continue;
+                                    }
+                                    let mut arc = PathBuilder::stroke(px(5.));
+                                    for i in 0..=96 {
+                                        let t = std::f32::consts::TAU * end * i as f32 / 96.;
+                                        let pos = point(
+                                            bounds.center().x + px(34. * t.sin()),
+                                            bounds.center().y - px(34. * t.cos()),
+                                        );
+                                        if i == 0 {
+                                            arc.move_to(pos)
+                                        } else {
+                                            arc.line_to(pos)
+                                        }
+                                    }
+                                    if let Ok(path) = arc.build() {
+                                        window.paint_path(path, color);
+                                    }
+                                }
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(text),
+                    ),
+            )
+            .child(self.caption(label))
+    }
+    fn trend(
+        &self,
+        history: &VecDeque<(Option<f64>, Option<f64>)>,
+        scale: f64,
+        temps: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let a = self.accent_color();
+        let b = self.chart_secondary_color();
+        let grid = self.border_color();
+        let first: Vec<_> = history.iter().map(|v| v.0).collect();
+        let second: Vec<_> = history.iter().map(|v| v.1).collect();
+        let handle = ScrollHandle::new();
+        let bounds = handle.clone();
+        let hover = if temps { self.chart_hover } else { None };
+        let last = history.len().saturating_sub(1);
+        let index = hover
+            .map(|r| (r * last as f32).round() as usize)
+            .unwrap_or(last);
+        let (cpu, gpu) = history.get(index).copied().unwrap_or_default();
+        let format = if temps { format_celsius } else { format_rpm };
+        let legend = |label: &str, color, value| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(7.)).rounded_full().bg(color))
+                .child(self.caption(label.to_owned()))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(format(value)))
+        };
+        let graph = div()
+            .id(if temps {
+                "temperature-plot"
+            } else {
+                "fan-plot"
+            })
+            .track_scroll(&handle)
+            .w_full()
+            .h(px(112.))
+            .relative()
+            .when(temps, |d| {
+                d.on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    let rect = bounds.bounds();
+                    let r = ((event.position.x - rect.left()).as_f32()
+                        / rect.size.width.as_f32().max(1.))
+                    .clamp(0., 1.);
+                    if this.chart_hover != Some(r) {
+                        this.chart_hover = Some(r);
+                        cx.notify();
+                    }
+                }))
+                .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                    if !over {
+                        this.chart_hover = None;
+                        cx.notify();
+                    }
+                }))
+            })
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |rect, _, window, _| {
+                        let mut lines = PathBuilder::stroke(px(1.));
+                        for row in 0..=4 {
+                            let y = rect.top() + rect.size.height * (row as f32 / 4.);
+                            lines.move_to(point(rect.left(), y));
+                            lines.line_to(point(rect.right(), y));
+                        }
+                        if let Ok(path) = lines.build() {
+                            window.paint_path(path, grid);
+                        }
+                        paint_sparkline(rect, &second, scale, b, window);
+                        paint_sparkline(rect, &first, scale, a, window);
+                        if hover.is_some() && last > 0 {
+                            let x = rect.left() + rect.size.width * (index as f32 / last as f32);
+                            let mut cursor = PathBuilder::stroke(px(1.));
+                            cursor.move_to(point(x, rect.top()));
+                            cursor.line_to(point(x, rect.bottom()));
+                            if let Ok(path) = cursor.build() {
+                                window.paint_path(path, b);
+                            }
+                        }
+                    },
+                )
+                .size_full(),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(legend("CPU", a, cpu))
+                    .child(legend("GPU", b, gpu)),
+            )
+            .child(graph)
+    }
+    pub(super) fn dashboard(&self, available: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.extreme_performance {
+            return self
+                .page_title("设备总览", "极致性能模式 · 可在设置中恢复普通模式")
+                .into_any_element();
+        }
+        let t = self.telemetry.as_ref();
+        let info = self.system_overview.as_ref();
+        let cpu = t.and_then(|v| v.cpu_temperature_c);
+        let gpu = t.and_then(|v| v.gpu_temperature_c);
+        let mode = t.and_then(|v| v.performance_mode);
+        let noise = t
+            .and_then(|v| {
+                v.cpu_fan_rpm
+                    .into_iter()
+                    .chain(v.gpu_fan_rpm)
+                    .reduce(f64::max)
+            })
+            .map(|rpm| format!("{} dBA", estimated_noise_db(rpm)))
+            .unwrap_or_else(|| "—".into());
+        let hero = self
+            .panel()
+            .p_5()
+            .relative()
+            .overflow_hidden()
+            .rounded(px(20.))
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .h_full()
+                    .w(relative(0.42))
+                    .child(self.wave()),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        img(brand::logo_icon_path())
+                            .w(px(64.))
+                            .h(px(64.))
+                            .flex_shrink_0()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("JiaoLong Control-Forge"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(self.muted_text_color())
+                                    .child(
+                                        div()
+                                            .id("author-link-night")
+                                            .text_color(self.accent_color())
+                                            .cursor_pointer()
+                                            .hover(|d| d.underline())
+                                            .on_click(cx.listener(|_, _, _, _| {
+                                                open_url(AUTHOR_GITHUB_URL)
+                                            }))
+                                            .child("Azurmardraco奈特萨玛"),
+                                    )
+                                    .child("重构+实验性更新，JiaoLongControl 版权所有原作者")
+                                    .child(
+                                        div()
+                                            .id("author-link-upstream")
+                                            .text_color(self.accent_color())
+                                            .cursor_pointer()
+                                            .hover(|d| d.underline())
+                                            .on_click(cx.listener(|_, _, _, _| {
+                                                open_url(UPSTREAM_AUTHOR_GITHUB_URL)
+                                            }))
+                                            .child("GaoXanSheng"),
+                                    ),
+                            ),
+                    ),
+            )
+            .child({
+                let status_label = if self.extreme_performance {
+                    "极致性能模式"
+                } else if self.telemetry_polling {
+                    "实时采样 · 0.5s"
+                } else {
+                    "采样已暂停"
+                };
+                let status_dot = if !self.extreme_performance && self.telemetry_polling {
+                    self.accent_color()
+                } else {
+                    self.muted_text_color()
+                };
+                let pill = |content: Div| {
+                    self.cell()
+                        .rounded_full()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(content)
+                };
+                div()
+                    .relative()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(360.))
+                            .max_w(px(560.))
+                            .grid()
+                            .grid_cols(3)
+                            .gap_2()
+                            .children(
+                                [
+                                    (Icon::Cpu, "CPU 温度", format_celsius(cpu)),
+                                    (Icon::Gpu, "GPU 温度", format_celsius(gpu)),
+                                    (Icon::Pulse, "当前模式", format_performance_mode(mode)),
+                                ]
+                                .into_iter()
+                                .map(|(k, name, value)| {
+                                    self.cell()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(available > 580., |d| {
+                                            d.child(icon(k, 20., self.accent_color()))
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(self.caption(name))
+                                                .child(
+                                                    div()
+                                                        .text_lg()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(value),
+                                                ),
+                                        )
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(pill(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(7.)).rounded_full().bg(status_dot))
+                                    .child(status_label),
+                            ))
+                            .child(pill(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(self.caption("CPU"))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format_mhz(t.and_then(|v| v.cpu_frequency_mhz))),
+                                    ),
+                            ))
+                            .child(pill(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(self.caption("电压"))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format_volts(t.and_then(|v| v.cpu_voltage_v))),
+                                    ),
+                            )),
+                    )
+            });
+        let modes = self.panel().child(self.heading("性能模式")).child(
+            div().grid().grid_cols(3).gap_2().flex_1().children(
+                [
+                    (1, Icon::Rocket, "高性能"),
+                    (0, Icon::Balance, "平衡"),
+                    (2, Icon::Leaf, "静音"),
+                ]
+                .into_iter()
+                .map(|(id, k, title)| {
+                    let selected = mode == Some(id);
+                    self.cell()
+                        .id(format!("mode-{id}"))
+                        .px_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .min_h(px(104.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(self.tinted()))
+                        .when(selected, |d| {
+                            d.bg(self.tinted())
+                                .border_color(self.accent_color())
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .child(icon(
+                            k,
+                            28.,
+                            if selected {
+                                self.accent_color()
+                            } else {
+                                self.muted_text_color()
+                            },
+                        ))
+                        .child(title)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_performance_mode(id, cx)),
+                        )
+                }),
+            ),
+        );
+        let meters = self.panel().child(self.heading("核心监控")).child(
+            div()
+                .grid()
+                .grid_cols(if available < 510. { 2 } else { 4 })
+                .gap_2()
+                .child(self.meter("CPU 使用率", t.and_then(|v| v.cpu_usage_percent), false))
+                .child(self.meter("GPU 使用率", t.and_then(|v| v.gpu_usage_percent), false))
+                .child(self.meter("CPU 温度", cpu, true))
+                .child(self.meter("GPU 温度", gpu, true)),
+        );
+        let system = self
+            .panel()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(self.heading("系统概览"))
+                    .child(
+                        div()
+                            .id("system-info-refresh")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .hover(|d| d.text_color(self.accent_color()))
+                            .child(icon(Icon::Refresh, 16., self.muted_text_color()))
+                            .child(if self.system_info_loading {
+                                "读取中"
+                            } else {
+                                "刷新"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_system_info(cx))),
+                    ),
+            )
+            .children(
+                [
+                    ("CPU", info.map(|v| &v.cpu_name)),
+                    ("GPU", info.map(|v| &v.gpu_name)),
+                    ("内存", info.map(|v| &v.memory_info)),
+                    ("系统", info.map(|v| &v.os_version)),
+                ]
+                .into_iter()
+                .map(|(name, value)| {
+                    self.cell()
+                        .px_2()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(self.caption(name).w(px(36.)).flex_shrink_0())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .child(value.cloned().unwrap_or_else(|| "—".into())),
+                        )
+                }),
+            )
+            .when(info.is_none(), |d| {
+                d.child(self.caption(self.system_info_message.clone()))
+            });
+        let fans = self
+            .panel()
+            .child(self.heading("风扇与噪音"))
+            .child(self.trend(&self.fan_history, 8000., false, cx))
+            .child(self.caption(format!("噪音估算   {noise}")));
+        let temps = self
+            .panel()
+            .child(self.heading("温度曲线"))
+            .child(self.trend(&self.telemetry_history, 110., true, cx))
+            .child(self.caption(if self.chart_hover.is_some() {
+                "图例显示所选采样值"
+            } else {
+                "0 – 110 °C   ·   悬停查看读数"
+            }));
+        let mut root = div().flex().flex_col().gap_4().w_full().child(hero).child(
+            div()
+                .flex()
+                .gap_4()
+                .when(available < 800., |d| d.flex_col())
+                .child(modes.when(available >= 800., |d| d.w(relative(0.40))))
+                .child(meters.when(available >= 800., |d| d.flex_1())),
+        );
+        if available >= 900. {
+            root = root.child(
+                div()
+                    .grid()
+                    .grid_cols(3)
+                    .gap_4()
+                    .child(system)
+                    .child(fans)
+                    .child(temps),
+            );
+        } else {
+            root = root
+                .child(
+                    div()
+                        .grid()
+                        .grid_cols(if available < 640. { 1 } else { 2 })
+                        .gap_4()
+                        .child(fans)
+                        .child(temps),
+                )
+                .child(system);
+        }
+        root.into_any_element()
+    }
+    fn wave(&self) -> impl IntoElement {
+        let color = Rgba {
+            a: 0.24,
+            ..self.accent_color()
+        };
+        canvas(
+            |_, _, _| {},
+            move |r, _, w, _| {
+                let mut lines = PathBuilder::stroke(px(1.));
+                for n in 0..18 {
+                    let y = n as f32 / 18.;
+                    let p = |x: f32, y: f32| {
+                        point(r.left() + r.size.width * x, r.top() + r.size.height * y)
+                    };
+                    lines.move_to(p(0., 1.2));
+                    lines.cubic_bezier_to(
+                        p(1., 0.12 + y * 0.82),
+                        p(0.52, 1.1 - y * 1.55),
+                        p(0.52, 0.1 + y * 1.3),
+                    );
+                }
+                if let Ok(path) = lines.build() {
+                    w.paint_path(path, color);
+                }
+            },
+        )
+        .size_full()
+    }
+    pub(super) fn switch(&self, on: bool) -> Div {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .p(px(3.))
+            .w(px(38.))
+            .h(px(22.))
+            .rounded_full()
+            .bg(if on {
+                self.accent_color()
+            } else {
+                self.muted_text_color()
+            })
+            .when(on, |d| d.justify_end())
+            .child(div().size(px(16.)).rounded_full().bg(if on {
+                self.on_accent()
+            } else {
+                self.sidebar_color()
+            }))
+    }
+    fn cpu_slider(&self, field: CpuField, cx: &mut Context<Self>) -> Div {
+        let p = self.active_cpu_profile();
+        let (title, value, low, high, step, unit) = match field {
+            CpuField::LongPower => ("长期功耗", i32::from(p.long_power_watts), 5, 120, 1, "W"),
+            CpuField::ShortPower => ("短期功耗", i32::from(p.short_power_watts), 5, 150, 1, "W"),
+            CpuField::TemperatureLimit => (
+                "温度上限",
+                i32::from(p.temperature_limit_c),
+                60,
+                105,
+                1,
+                "°C",
+            ),
+            CpuField::MaxFrequency => (
+                "最高频率",
+                p.max_frequency_mhz as i32,
+                2000,
+                6000,
+                100,
+                "MHz",
+            ),
+        };
+        let ratio = ((value - low) as f32 / (high - low) as f32).clamp(0., 1.);
+        let handle = ScrollHandle::new();
+        let hit = handle.clone();
+        let change = move |this: &mut Self, x: gpui::Pixels, cx: &mut Context<Self>| {
+            let b = hit.bounds();
+            let r = ((x - b.left() - px(7.)).as_f32() / (b.size.width.as_f32() - 14.).max(1.))
+                .clamp(0., 1.);
+            let active = this.active_cpu_profile();
+            let current = match field {
+                CpuField::LongPower => i32::from(active.long_power_watts),
+                CpuField::ShortPower => i32::from(active.short_power_watts),
+                CpuField::TemperatureLimit => i32::from(active.temperature_limit_c),
+                CpuField::MaxFrequency => active.max_frequency_mhz as i32,
+            };
+            let delta = (r * ((high - low) / step) as f32).round() as i32 - (current - low) / step;
+            if delta != 0 {
+                this.adjust_cpu(field, delta, cx);
+            }
+        };
+        let down = change.clone();
+        let slider = div()
+            .id(format!("cpu-slider-{title}"))
+            .track_scroll(&handle)
+            .flex_1()
+            .cursor_pointer()
+            .h(px(28.))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.cpu_drag = Some(field);
+                    down(this, event.position.x, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if this.cpu_drag == Some(field) && event.pressed_button == Some(MouseButton::Left) {
+                    change(this, event.position.x, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.cpu_drag = None),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.cpu_drag = None),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .relative()
+                    .rounded_full()
+                    .bg(self.border_color())
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .w(relative(ratio))
+                            .bg(self.accent_color()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(ratio))
+                            .top(px(-5.))
+                            .ml(px(-7.))
+                            .size(px(14.))
+                            .rounded_full()
+                            .bg(self.accent_color())
+                            .border_2()
+                            .border_color(self.panel_color()),
+                    ),
+            );
+        let button = |delta: i32, cx: &mut Context<Self>| {
+            div()
+                .id(format!("cpu-{title}-{delta}"))
+                .size(px(28.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .flex()
+                .justify_center()
+                .items_center()
+                .bg(self.panel_color())
+                .hover(|d| d.bg(self.tinted()))
+                .child(if delta > 0 { "+" } else { "−" })
+                .on_click(cx.listener(move |this, _, _, cx| this.adjust_cpu(field, delta, cx)))
+        };
+        self.cell()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div().flex().justify_between().child(title).child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{value} {unit}")),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(button(-1, cx))
+                    .child(slider)
+                    .child(button(1, cx)),
+            )
+    }
+    pub(super) fn cpu_page(&self, available: f32, cx: &mut Context<Self>) -> Div {
+        let t = self.telemetry.as_ref();
+        let turbo = self.active_cpu_profile().turbo_enabled;
+        let profiles = div().grid().grid_cols(4).gap_2().children(
+            [
+                ("default", "默认", Icon::Balance),
+                ("performance", "性能", Icon::Rocket),
+                ("saving", "节能", Icon::Leaf),
+                ("custom", "自定义", Icon::Controls),
+            ]
+            .into_iter()
+            .map(|(key, title, k)| {
+                let selected = self.cpu_draft.selected_profile == key;
+                self.cell()
+                    .id(format!("cpu-profile-{key}"))
+                    .px_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(self.tinted()))
+                    .when(selected, |d| {
+                        d.bg(self.tinted()).border_color(self.accent_color())
+                    })
+                    .child(icon(
+                        k,
+                        20.,
+                        if selected {
+                            self.accent_color()
+                        } else {
+                            self.muted_text_color()
+                        },
+                    ))
+                    .child(title)
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_cpu_profile(key, cx)))
+            }),
+        );
+        let actions = div()
+            .flex()
+            .gap_2()
+            .child(
+                self.cell()
+                    .id("cpu-reset")
+                    .cursor_pointer()
+                    .hover(|d| d.bg(self.tinted()))
+                    .child("重置")
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_cpu_profile(cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                self.cell()
+                    .id("cpu-cancel")
+                    .cursor_pointer()
+                    .hover(|d| d.bg(self.tinted()))
+                    .child("取消")
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_cpu_edits(cx))),
+            )
+            .child(
+                self.cell()
+                    .id("cpu-apply")
+                    .cursor_pointer()
+                    .bg(self.accent_color())
+                    .text_color(self.on_accent())
+                    .hover(|d| d.opacity(0.85))
+                    .child(if self.cpu_applying {
+                        "应用中…"
+                    } else {
+                        "应用"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.apply_cpu_profile(cx))),
+            );
+        let controls = self
+            .panel()
+            .gap_2()
+            .child(self.heading("性能配置"))
+            .child(profiles)
+            .children(
+                [
+                    CpuField::LongPower,
+                    CpuField::ShortPower,
+                    CpuField::TemperatureLimit,
+                    CpuField::MaxFrequency,
+                ]
+                .into_iter()
+                .map(|f| self.cpu_slider(f, cx)),
+            )
+            .child(
+                self.cell()
+                    .id("cpu-turbo")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(self.tinted()))
+                    .child("睿频加速")
+                    .child(self.switch(turbo))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_cpu_turbo(!turbo, cx))),
+            )
+            .child(self.config_toggle(
+                "cpu-boot-auto-apply",
+                "开机自动应用 CPU 配置",
+                self.config.startup.advanced_cpu,
+                "startup.advanced_cpu",
+                cx,
+            ))
+            .child(actions.mt_2());
+        let info = self.system_overview.as_ref();
+        let right = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .min_w_0()
+            .child(
+                self.panel()
+                    .gap_2()
+                    .child(self.heading("硬件信息"))
+                    .child(
+                        self.cell()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                info.map(|v| v.cpu_name.clone())
+                                    .unwrap_or_else(|| self.system_info_message.clone()),
+                            )
+                            .when_some(info, |d, v| {
+                                d.child(self.caption(format!("{} 核心", v.cpu_core_count)))
+                            }),
+                    )
+                    .child(
+                        self.caption(if self.config.startup.cpu_curve_optimizer_per_core {
+                            format!(
+                                "曲线优化器 · 逐核配置（{} 核）",
+                                self.config.smu.curve_optimizer_per_core.len()
+                            )
+                        } else {
+                            format!(
+                                "曲线优化器 · 全核 {:+}",
+                                self.config.smu.curve_optimizer_all
+                            )
+                        }),
+                    ),
+            )
+            .child(
+                self.panel().child(self.heading("实时数据")).child(
+                    div()
+                        .grid()
+                        .grid_cols(2)
+                        .gap_2()
+                        .child(self.meter("CPU 使用率", t.and_then(|v| v.cpu_usage_percent), false))
+                        .child(self.meter("CPU 温度", t.and_then(|v| v.cpu_temperature_c), true))
+                        .children(
+                            [
+                                ("当前频率", format_mhz(t.and_then(|v| v.cpu_frequency_mhz))),
+                                (
+                                    "封装功耗",
+                                    format_watts(t.and_then(|v| v.cpu_package_power_watts)),
+                                ),
+                                ("核心电压", format_volts(t.and_then(|v| v.cpu_voltage_v))),
+                                ("风扇转速", format_rpm(t.and_then(|v| v.cpu_fan_rpm))),
+                            ]
+                            .into_iter()
+                            .map(|(name, val)| {
+                                self.cell()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(self.caption(name))
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(val),
+                                    )
+                            }),
+                        ),
+                ),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.page_title(
+                "中央处理器",
+                "调整后点「应用」写入设备，点「取消」恢复已保存的参数。",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .when(available < 800., |d| d.flex_col())
+                    .child(controls.when(available >= 800., |d| d.w(relative(0.55))))
+                    .child(right.when(available >= 800., |d| d.flex_1())),
+            )
+    }
+}

@@ -1,0 +1,100 @@
+# JiaoLong Control-Forge Rust + GPUI
+
+这是原 `.NET 8 WPF + Vue/WebView2` 项目的并行 Rust 重构入口。它不会覆盖旧项目，先提供可以独立演进的 GPUI 窗口、配置层和 mVolt 可选模块。
+
+## 运行
+
+需要 Rust stable 和 Windows 构建环境：
+
+```powershell
+cd rust-controlforge
+cargo run
+```
+
+默认启用 mVolt 模块；如果只想编译 GPUI 外壳：
+
+```powershell
+cargo run --no-default-features
+```
+
+极速启动：
+
+```powershell
+cargo run -- --performance
+```
+
+极速模式只初始化核心 GPUI 页面，跳过背景媒体、非核心导航和 mVolt 自动探测。正式版可以把 `"performance_mode": "extreme"` 写入配置文件。
+
+开机自启任务会使用 `--boot` 参数启动；如果同时启用了“开机后最小化”，程序会在后台创建窗口。系统设置页可以管理开机自动启动、CPU/GPU/风扇/SMU 自动应用和键盘渐变。
+
+## 发布给其他用户
+
+在仓库根目录执行：
+
+```powershell
+.\发布-Rust-GPUI.ps1
+```
+
+脚本会生成 `JiaoLongControl-Rust-GPUI-Release` 目录和 Release EXE，复制原版 EC 驱动、mVolt+（如果仓库中已有）以及使用说明。目录可以直接压缩上传；配置始终保存在 EXE 同级的 `config` 目录，换目录不会丢失配置。
+
+Ryzen SMU 仍按原版规则要求用户自行安装 PawnIO。PawnIO 不随发布包捆绑，Rust 程序会按原版顺序查找程序目录、PawnIO 注册表安装目录和 `Program Files\PawnIO`。
+
+## mVolt 接入
+
+mVolt 的 Git 仓库只包含文档和截图，实际调节器是发布页中的 `mVolt+.exe`。适配器按以下顺序查找它：
+
+1. `config/rust-controlforge.json` 的 `mvolt.executable`
+2. `JIAOLONG_MVOLT_EXE` 环境变量
+3. GPUI 程序目录下的 `mVolt+.exe` / `mVolt.exe`
+4. 当前工作目录中的同名文件
+
+配置示例：
+
+```json
+{
+  "mvolt": {
+    "enabled": true,
+    "executable": "C:/Tools/mVolt+/mVolt+.exe",
+    "startup_profile": "Quiet"
+  }
+}
+```
+
+适配器当前使用 mVolt 公开的 CLI：
+
+- `--status`
+- `--list-gpus`
+- `--profile <name>`
+
+软件需要管理员权限时，GPUI 程序也应以管理员身份启动。
+
+OSD 页面提供音量读写、静音、媒体键、位置预设和悬浮预览。主程序会以约 500ms 轮询锁定键、Fn 锁、触摸板锁和性能模式变化，检测到变化后显示预览窗口。
+
+GPU 页面还提供 NVAPI 核心电压提升入口。该入口只在用户点击时执行，实际是否被驱动接受取决于显卡型号、驱动版本和权限。
+
+## 风扇曲线
+
+风扇曲线页支持编辑 CPU/GPU 温度节点和目标转速，并保存到 `config/rust-controlforge.json`。自动控制只会在用户点击“启动自动风扇控制”后加载随原项目提供的 EC 驱动；需要管理员权限，并受 Windows 驱动签名与内存完整性设置影响。退出控制时会释放 EC 手动风扇设置。
+
+## 外观和背景
+
+`config/rust-controlforge.json` 还支持全局换肤：
+
+```json
+{
+  "appearance": {
+    "accent_color": "#38BDF8",
+    "background_color": "#07111C",
+    "sidebar_color": "#0B2033",
+    "panel_color": "#102A43",
+    "text_color": "#F8FAFC",
+    "muted_text_color": "#8AA5BD",
+    "button_text_color": "#FFFFFF",
+    "background_image": "C:/Users/Night/Pictures/jiaolong.png",
+    "background_opacity": 0.42
+  }
+}
+```
+
+颜色会作用于整个 GPUI 外壳和面板。`background_image` 可设置图片或 GIF 文件；视频播放已移除。
+
