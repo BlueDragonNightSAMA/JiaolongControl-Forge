@@ -14,9 +14,7 @@ mod windows_impl {
                 eMultimedia, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator,
                 MMDeviceEnumerator,
             },
-            System::Com::{
-                CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
-            },
+            System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED},
         },
     };
 
@@ -59,8 +57,7 @@ mod windows_impl {
 
     pub fn set_mute(muted: bool) -> Result<(), String> {
         let ep = endpoint_volume()?;
-        unsafe { ep.SetMute(muted, &GUID::zeroed()) }
-            .map_err(|e| format!("设置静音状态失败: {e}"))
+        unsafe { ep.SetMute(muted, &GUID::zeroed()) }.map_err(|e| format!("设置静音状态失败: {e}"))
     }
 }
 

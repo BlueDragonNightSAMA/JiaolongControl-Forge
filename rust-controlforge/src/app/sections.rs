@@ -230,11 +230,11 @@ impl ControlForgeApp {
             }))
             .child(edit_display.unwrap_or_else(|| value.to_string()));
         if let Some(focus) = edit_focus {
-            input_box = input_box
-                .track_focus(&focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            input_box = input_box.track_focus(&focus).on_key_down(cx.listener(
+                |this, event: &KeyDownEvent, _, cx| {
                     this.handle_smu_input_key(event, cx);
-                }));
+                },
+            ));
         }
         div()
             .flex()
@@ -524,47 +524,44 @@ impl ControlForgeApp {
                     .h(px(28.)),
                 )
         };
-        self.panel()
-            .py_2()
-            .gap_2()
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(if available >= 760. {
-                        5
-                    } else if available >= 520. {
-                        3
-                    } else {
-                        2
-                    })
-                    .gap_2()
-                    .child(metric_cell(
-                        "频率",
-                        format_mhz(t.and_then(|v| v.cpu_frequency_mhz)),
-                    ))
-                    .child(metric_cell(
-                        "使用率",
-                        format_percent(t.and_then(|v| v.cpu_usage_percent)),
-                    ))
-                    .child(metric_cell(
-                        "电压",
-                        format_volts(t.and_then(|v| v.cpu_voltage_v)),
-                    ))
-                    .child(spark_cell(
-                        "封装功耗",
-                        format_watts(t.and_then(|v| v.cpu_package_power_watts)),
-                        power_history,
-                        150.,
-                        accent,
-                    ))
-                    .child(spark_cell(
-                        "CPU 温度",
-                        format_celsius(t.and_then(|v| v.cpu_temperature_c)),
-                        temp_history,
-                        110.,
-                        secondary,
-                    )),
-            )
+        self.panel().py_2().gap_2().child(
+            div()
+                .grid()
+                .grid_cols(if available >= 760. {
+                    5
+                } else if available >= 520. {
+                    3
+                } else {
+                    2
+                })
+                .gap_2()
+                .child(metric_cell(
+                    "频率",
+                    format_mhz(t.and_then(|v| v.cpu_frequency_mhz)),
+                ))
+                .child(metric_cell(
+                    "使用率",
+                    format_percent(t.and_then(|v| v.cpu_usage_percent)),
+                ))
+                .child(metric_cell(
+                    "电压",
+                    format_volts(t.and_then(|v| v.cpu_voltage_v)),
+                ))
+                .child(spark_cell(
+                    "封装功耗",
+                    format_watts(t.and_then(|v| v.cpu_package_power_watts)),
+                    power_history,
+                    150.,
+                    accent,
+                ))
+                .child(spark_cell(
+                    "CPU 温度",
+                    format_celsius(t.and_then(|v| v.cpu_temperature_c)),
+                    temp_history,
+                    110.,
+                    secondary,
+                )),
+        )
     }
 
     fn pawnio_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -1061,9 +1058,7 @@ impl ControlForgeApp {
                             .cursor_pointer()
                             .when(self.update_checking, |d| d.opacity(0.5))
                             .hover(|d| d.opacity(0.88))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.check_app_update(true, cx)
-                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.check_app_update(true, cx)))
                             .child(if self.update_checking {
                                 "检查中…"
                             } else {
@@ -1291,7 +1286,30 @@ impl ControlForgeApp {
                         .child(self.switch(self.extreme_performance))
                         .on_click(
                             cx.listener(|this, _, _, cx| this.toggle_extreme_performance(cx)),
-                        ),
+                        ))
+                .child(
+                    self.cell()
+                        .id("toggle-debug-logging")
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .cursor_pointer()
+                        .child(if self.config.debug_logging {
+                            "调试日志：已开启"
+                        } else {
+                            "调试日志：已关闭"
+                        })
+                        .child(self.switch(self.config.debug_logging))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.debug_logging = !this.config.debug_logging;
+                            this.notice = Some(if this.config.debug_logging {
+                                "调试日志已开启，操作记录将写入程序目录".into()
+                            } else {
+                                "调试日志已关闭".into()
+                            });
+                            let _ = this.config.save();
+                            cx.notify();
+                        })),
                 ),
             _ => self
                 .section_stack()

@@ -15,6 +15,7 @@ pub struct AppConfig {
     pub smu: SmuConfig,
     pub osd: OsdConfig,
     pub startup: StartupConfig,
+    pub debug_logging: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,6 +375,7 @@ impl Default for AppConfig {
             smu: SmuConfig::default(),
             osd: OsdConfig::default(),
             startup: StartupConfig::default(),
+            debug_logging: false,
         }
     }
 }
@@ -705,16 +707,12 @@ impl AppConfig {
                 if let Some(value) = yaml_number(smu, key) {
                     let v = value as i32;
                     // Preserve 0 ("keep firmware default") and drop unsafe non-zero values below floor.
-                    *target = if v == 0 || v < min {
-                        0
-                    } else {
-                        v.min(max)
-                    };
+                    *target = if v == 0 || v < min { 0 } else { v.min(max) };
                 }
             }
             if let Some(value) = yaml_number(smu, "OcClk") {
-                config.smu.oc_clk = (value as i32)
-                    .clamp(ryzen_smu::MIN_OC_CLK_MHZ, ryzen_smu::MAX_OC_CLK_MHZ);
+                config.smu.oc_clk =
+                    (value as i32).clamp(ryzen_smu::MIN_OC_CLK_MHZ, ryzen_smu::MAX_OC_CLK_MHZ);
             }
             if let Some(value) = yaml_number(smu, "CurveOptimizerAll") {
                 config.smu.curve_optimizer_all = value.clamp(-100, 100) as i32;

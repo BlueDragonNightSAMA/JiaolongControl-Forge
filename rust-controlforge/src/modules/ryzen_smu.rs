@@ -12,7 +12,8 @@ use std::{
 use std::os::windows::ffi::OsStrExt;
 
 const SCRIPT: &[u8] = include_bytes!("../../../JiaoLongControl/Drivers/PawnIO/RyzenSMU.bin");
-const AMD17_SCRIPT: &[u8] = include_bytes!("../../../JiaoLongControl/Drivers/PawnIO/AMDFamily17.bin");
+const AMD17_SCRIPT: &[u8] =
+    include_bytes!("../../../JiaoLongControl/Drivers/PawnIO/AMDFamily17.bin");
 
 type OpenFn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
 type LoadFn = unsafe extern "system" fn(*mut c_void, *const u8, usize) -> i32;
@@ -61,7 +62,8 @@ fn reg_key_exists(sub_key: &str) -> bool {
     const KEY_READ: u32 = 0x20019;
     let wide: Vec<u16> = sub_key.encode_utf16().chain(Some(0)).collect();
     let mut handle: isize = 0;
-    let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, KEY_READ, &mut handle) };
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, KEY_READ, &mut handle) };
     if status == 0 {
         unsafe { RegCloseKey(handle) };
         true

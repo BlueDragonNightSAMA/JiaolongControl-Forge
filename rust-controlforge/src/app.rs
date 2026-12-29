@@ -3,11 +3,11 @@ mod limits;
 mod logo_vector;
 mod sections;
 mod ui;
-pub(crate) use brand::ensure_brand_assets;
 use crate::config::{AppConfig, CpuConfig, CpuProfile, FanPoint, PerformanceMode};
 use crate::modules::system_info::{
     query_overview, SystemOverview, TelemetrySampler, TelemetrySnapshot,
 };
+pub(crate) use brand::ensure_brand_assets;
 use gpui::{
     canvas, div, img, point, prelude::*, px, rgb, AppContext, Bounds, Context, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -345,10 +345,9 @@ impl Render for OsdOverlay {
                     format!("{percent}%")
                 },
             ),
-            OsdInteraction::Keyboard { level } => (
-                level.min(3) as f32 / 3.0,
-                format!("LV {}/3", level.min(3)),
-            ),
+            OsdInteraction::Keyboard { level } => {
+                (level.min(3) as f32 / 3.0, format!("LV {}/3", level.min(3)))
+            }
             OsdInteraction::Media {
                 playing,
                 position_ms,
@@ -375,27 +374,28 @@ impl Render for OsdOverlay {
             }
             OsdInteraction::None => (state.hold_remaining, "FORGE".to_owned()),
         };
-        let ribbon_path = move |bounds: gpui::Bounds<gpui::Pixels>, inset: f32, stroke: Option<f32>| {
-            let x0 = bounds.origin.x + px(inset);
-            let x1 = bounds.origin.x + bounds.size.width - px(inset);
-            let y0 = bounds.origin.y + px(inset);
-            let y1 = bounds.origin.y + bounds.size.height - px(inset);
-            let ym = (y0 + y1) * 0.5;
-            let max_t = ((bounds.size.width.as_f32() * 0.5) - inset).max(4.0 * scale);
-            let t = px((tip - inset * 0.65).clamp(4.0 * scale, max_t));
-            let mut pb = match stroke {
-                Some(w) => PathBuilder::stroke(px(w)),
-                None => PathBuilder::fill(),
+        let ribbon_path =
+            move |bounds: gpui::Bounds<gpui::Pixels>, inset: f32, stroke: Option<f32>| {
+                let x0 = bounds.origin.x + px(inset);
+                let x1 = bounds.origin.x + bounds.size.width - px(inset);
+                let y0 = bounds.origin.y + px(inset);
+                let y1 = bounds.origin.y + bounds.size.height - px(inset);
+                let ym = (y0 + y1) * 0.5;
+                let max_t = ((bounds.size.width.as_f32() * 0.5) - inset).max(4.0 * scale);
+                let t = px((tip - inset * 0.65).clamp(4.0 * scale, max_t));
+                let mut pb = match stroke {
+                    Some(w) => PathBuilder::stroke(px(w)),
+                    None => PathBuilder::fill(),
+                };
+                pb.move_to(point(x0 + t, y0));
+                pb.line_to(point(x1 - t, y0));
+                pb.line_to(point(x1, ym));
+                pb.line_to(point(x1 - t, y1));
+                pb.line_to(point(x0 + t, y1));
+                pb.line_to(point(x0, ym));
+                pb.close();
+                pb.build().ok()
             };
-            pb.move_to(point(x0 + t, y0));
-            pb.line_to(point(x1 - t, y0));
-            pb.line_to(point(x1, ym));
-            pb.line_to(point(x1 - t, y1));
-            pb.line_to(point(x0 + t, y1));
-            pb.line_to(point(x0, ym));
-            pb.close();
-            pb.build().ok()
-        };
         div()
             .size_full()
             .flex()
@@ -418,7 +418,9 @@ impl Render for OsdOverlay {
                                     window.paint_path(path, gpui::rgba(0x0B0C10EB));
                                 }
                                 // Recessed metallic bronze/steel outer rim
-                                if let Some(path) = ribbon_path(bounds, 2.0 * scale, Some(2.4 * scale)) {
+                                if let Some(path) =
+                                    ribbon_path(bounds, 2.0 * scale, Some(2.4 * scale))
+                                {
                                     window.paint_path(path, gpui::rgba(0x9A8F80FF));
                                 }
                                 // Dark inner bevel background
@@ -426,14 +428,17 @@ impl Render for OsdOverlay {
                                     window.paint_path(path, gpui::rgba(0x111218F5));
                                 }
                                 // Crisp accent inner rim echoing active state
-                                if let Some(path) = ribbon_path(bounds, 6.5 * scale, Some(1.3 * scale)) {
+                                if let Some(path) =
+                                    ribbon_path(bounds, 6.5 * scale, Some(1.3 * scale))
+                                {
                                     let mut rim = accent_color;
                                     rim.a = 0.80;
                                     window.paint_path(path, rim);
                                 }
                                 // Top continuous recessed progress bar (replaces thin split line)
                                 let rail_left = bounds.origin.x + px(tip + 12.0 * scale);
-                                let rail_right = bounds.origin.x + bounds.size.width - px(tip + 12.0 * scale);
+                                let rail_right =
+                                    bounds.origin.x + bounds.size.width - px(tip + 12.0 * scale);
                                 let rail_w = (rail_right - rail_left).as_f32().max(0.0);
                                 if rail_w > 6.0 * scale {
                                     let rail_y = bounds.origin.y + px(12.0 * scale);
@@ -441,21 +446,33 @@ impl Render for OsdOverlay {
                                     // Metallic bar outline
                                     window.paint_quad(gpui::fill(
                                         Bounds::new(
-                                            point(rail_left - px(1.0 * scale), rail_y - px(1.0 * scale)),
-                                            Size::new(px(rail_w + 2.0 * scale), rail_h + px(2.0 * scale)),
+                                            point(
+                                                rail_left - px(1.0 * scale),
+                                                rail_y - px(1.0 * scale),
+                                            ),
+                                            Size::new(
+                                                px(rail_w + 2.0 * scale),
+                                                rail_h + px(2.0 * scale),
+                                            ),
                                         ),
                                         gpui::rgba(0x786F63BB),
                                     ));
                                     // Dark recessed progress track
                                     window.paint_quad(gpui::fill(
-                                        Bounds::new(point(rail_left, rail_y), Size::new(px(rail_w), rail_h)),
+                                        Bounds::new(
+                                            point(rail_left, rail_y),
+                                            Size::new(px(rail_w), rail_h),
+                                        ),
                                         gpui::rgba(0x1C1F29FF),
                                     ));
                                     // Active continuous progress fill with top specular highlight
                                     let fill_w = (rail_w * bar_fill_ratio.clamp(0.0, 1.0)).max(0.0);
                                     if fill_w > 0.5 {
                                         window.paint_quad(gpui::fill(
-                                            Bounds::new(point(rail_left, rail_y), Size::new(px(fill_w), rail_h)),
+                                            Bounds::new(
+                                                point(rail_left, rail_y),
+                                                Size::new(px(fill_w), rail_h),
+                                            ),
                                             accent_color,
                                         ));
                                         window.paint_quad(gpui::fill(
@@ -477,9 +494,13 @@ impl Render for OsdOverlay {
                                         ));
                                     }
                                     // Bottom metallic thin highlight line
-                                    let bot_y = bounds.origin.y + bounds.size.height - px(13.0 * scale);
+                                    let bot_y =
+                                        bounds.origin.y + bounds.size.height - px(13.0 * scale);
                                     window.paint_quad(gpui::fill(
-                                        Bounds::new(point(rail_left, bot_y), Size::new(px(rail_w), px(1.5 * scale))),
+                                        Bounds::new(
+                                            point(rail_left, bot_y),
+                                            Size::new(px(rail_w), px(1.5 * scale)),
+                                        ),
                                         gpui::rgba(0x9A8F8066),
                                     ));
                                 }
@@ -720,6 +741,7 @@ pub struct ControlForgeApp {
     gpu_device_info: Option<String>,
     gpu_devices: Vec<String>,
     gpu_devices_loading: bool,
+    gpu_clock_ranges: crate::modules::system_info::GpuClockRanges,
     gpu_curve_status: Option<crate::modules::nvapi::GpuCurveStatus>,
     gpu_curve_loading: bool,
     gpu_curve_message: String,
@@ -823,6 +845,7 @@ impl ControlForgeApp {
             gpu_device_info: None,
             gpu_devices: Vec::new(),
             gpu_devices_loading: false,
+            gpu_clock_ranges: Default::default(),
             gpu_curve_status: None,
             gpu_curve_loading: false,
             gpu_curve_message: "点击读取显卡 V/F 曲线与当前偏移".into(),
@@ -861,16 +884,21 @@ impl ControlForgeApp {
         // Always apply configured startup options (CPU/GPU/SMU/auto fan curve),
         // including in extreme performance mode — that's its primary purpose.
         app.apply_startup_options(cx);
+        std::thread::spawn(crate::modules::autostart::sync_if_enabled);
         if app.config.startup.keyboard_gradient {
             let _ = crate::modules::keyboard_gradient::start((138, 43, 226));
         }
+        let boot_mode = std::env::args().any(|arg| arg.eq_ignore_ascii_case("--boot"));
+        let start_in_tray = boot_mode && (app.config.startup.boot_minimized || extreme_performance);
         if !extreme_performance {
             app.start_telemetry_polling(cx);
             app.start_osd_polling(cx);
             app.start_media_session_polling(cx);
             app.start_keyboard_hook(cx);
             app.refresh_system_info(cx);
-            app.check_app_update(false, cx);
+            if !start_in_tray {
+                app.check_app_update(false, cx);
+            }
             app.check_pawnio_installed(cx);
         } else {
             app.telemetry_message = "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
@@ -943,15 +971,14 @@ impl ControlForgeApp {
                                 url: Some(release.url),
                                 is_update: true,
                             });
-                            this.update_status = format!("发现新版本 {}（当前 v{APP_VERSION}）", release.tag);
+                            this.update_status =
+                                format!("发现新版本 {}（当前 v{APP_VERSION}）", release.tag);
                             if !this.notification_center_open {
                                 this.unread_notifications =
                                     this.unread_notifications.saturating_add(1);
                             }
-                            this.notice = Some(format!(
-                                "发现新版本 {}，已置顶显示在通知中心",
-                                release.tag
-                            ));
+                            this.notice =
+                                Some(format!("发现新版本 {}，已置顶显示在通知中心", release.tag));
                         } else {
                             this.special_notification = Some(SpecialNotification {
                                 badge: "置顶 · 更新".into(),
@@ -960,8 +987,10 @@ impl ControlForgeApp {
                                 url: Some(release.url),
                                 is_update: false,
                             });
-                            this.update_status =
-                                format!("当前已是最新版本 v{APP_VERSION}（GitHub 最新：{}）", release.tag);
+                            this.update_status = format!(
+                                "当前已是最新版本 v{APP_VERSION}（GitHub 最新：{}）",
+                                release.tag
+                            );
                             if manual {
                                 this.notice = Some(format!("当前已是最新版本 v{APP_VERSION}"));
                             }
@@ -1008,8 +1037,6 @@ impl ControlForgeApp {
         {
             return;
         }
-        self.notice = Some("正在后台应用启动设置…".into());
-        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1146,12 +1173,10 @@ impl ControlForgeApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.notice = Some(if result.is_empty() {
-                    "启动设置已应用".into()
-                } else {
-                    format!("启动设置部分失败：{}", result.join("；"))
-                });
-                cx.notify();
+                if !result.is_empty() {
+                    this.notice = Some(format!("启动设置部分失败：{}", result.join("；")));
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1287,8 +1312,8 @@ impl ControlForgeApp {
                         this.media_session_loading = false;
                         return (false, false);
                     }
-                    let needed =
-                        (this.config.osd.enabled && this.config.osd.show_media) || this.page == Page::Osd;
+                    let needed = (this.config.osd.enabled && this.config.osd.show_media)
+                        || this.page == Page::Osd;
                     (true, needed)
                 }) else {
                     break;
@@ -1565,21 +1590,67 @@ impl ControlForgeApp {
         .detach();
     }
 
+    fn refresh_gpu_clock_ranges(&mut self, index: u32, cx: &mut Context<Self>) {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::system_info::query_gpu_clock_ranges(index));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(ranges) = receiver.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.config.gpu.selected_device_index != index {
+                    return;
+                }
+                this.gpu_clock_ranges = ranges;
+                if ranges.detected {
+                    let mut changed = false;
+                    if this.config.gpu.core_clock_mhz > ranges.core_max_mhz {
+                        this.config.gpu.core_clock_mhz = ranges.core_max_mhz;
+                        changed = true;
+                    }
+                    if this.config.gpu.memory_clock_mhz > ranges.memory_max_mhz {
+                        this.config.gpu.memory_clock_mhz = ranges.memory_max_mhz;
+                        changed = true;
+                    }
+                    if changed {
+                        let _ = this.config.save();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn refresh_gpu_device_info(&mut self, cx: &mut Context<Self>) {
         if self.gpu_devices_loading {
             return;
         }
         self.gpu_devices_loading = true;
+        let selected = self.config.gpu.selected_device_index;
         let (sender, receiver) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let devices = crate::modules::nvidia_control::device_summaries();
-            let gpu_mode = crate::modules::oem::get_oem_value(9).ok().filter(|v| *v <= 1);
-            let _ = sender.send((devices, gpu_mode));
+            let gpu_mode = crate::modules::oem::get_oem_value(9)
+                .ok()
+                .filter(|v| *v <= 1);
+            let driver_date = crate::modules::wmi::query_nvidia_driver_date()
+                .ok()
+                .flatten();
+            let ranges = crate::modules::system_info::query_gpu_clock_ranges(selected);
+            let _ = sender.send((devices, gpu_mode, driver_date, ranges));
         });
         cx.spawn(async move |this, cx| {
-            let (result, gpu_mode) = receiver
-                .await
-                .unwrap_or_else(|_| (Err("GPU 信息查询任务中断".into()), None));
+            let (result, gpu_mode, driver_date, ranges) = receiver.await.unwrap_or_else(|_| {
+                (
+                    Err("GPU 信息查询任务中断".into()),
+                    None,
+                    None,
+                    Default::default(),
+                )
+            });
             let _ = this.update(cx, |this, cx| {
                 this.gpu_devices_loading = false;
                 if gpu_mode.is_some() {
@@ -1587,14 +1658,16 @@ impl ControlForgeApp {
                 }
                 this.notice = Some(match result {
                     Ok(devices) => {
-                        this.gpu_device_info = Some(
-                            devices
-                                .iter()
-                                .enumerate()
-                                .map(|(index, device)| format!("GPU {index}: {device}"))
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        );
+                        let mut info = devices
+                            .iter()
+                            .enumerate()
+                            .map(|(index, device)| format!("GPU {index}: {device}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if let Some(date) = driver_date {
+                            info.push_str(&format!("\nNVIDIA 驱动日期：{date}"));
+                        }
+                        this.gpu_device_info = Some(info);
                         this.gpu_devices = devices;
                         if !this.gpu_devices.is_empty()
                             && this.config.gpu.selected_device_index as usize
@@ -1603,6 +1676,23 @@ impl ControlForgeApp {
                             this.config.gpu.selected_device_index = 0;
                             this.telemetry_sampler.set_gpu_index(0);
                             let _ = this.config.save();
+                            this.refresh_gpu_clock_ranges(0, cx);
+                        } else {
+                            this.gpu_clock_ranges = ranges;
+                            if ranges.detected {
+                                let mut changed = false;
+                                if this.config.gpu.core_clock_mhz > ranges.core_max_mhz {
+                                    this.config.gpu.core_clock_mhz = ranges.core_max_mhz;
+                                    changed = true;
+                                }
+                                if this.config.gpu.memory_clock_mhz > ranges.memory_max_mhz {
+                                    this.config.gpu.memory_clock_mhz = ranges.memory_max_mhz;
+                                    changed = true;
+                                }
+                                if changed {
+                                    let _ = this.config.save();
+                                }
+                            }
                         }
                         "NVIDIA 设备信息已读取".into()
                     }
@@ -2751,12 +2841,7 @@ impl ControlForgeApp {
         cx.notify();
     }
 
-    fn open_fan_node_editor(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_fan_node_editor(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let curve = if self.fan_curve_gpu_selected {
             &self.config.fan.gpu_curve
         } else {
@@ -2909,16 +2994,13 @@ impl ControlForgeApp {
                                 cx.notify();
                             }
                         }))
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if value.is_empty() {
-                                    "0".to_owned()
-                                } else {
-                                    value
-                                }),
-                        )
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
+                            if value.is_empty() {
+                                "0".to_owned()
+                            } else {
+                                value
+                            },
+                        ))
                         .child(self.caption(unit)),
                 )
                 .child(
@@ -3261,48 +3343,57 @@ impl ControlForgeApp {
                                     )
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                            let Some((left, top, width, height)) =
-                                                down_bounds.lock().ok().and_then(|bounds| *bounds)
-                                            else {
-                                                return;
-                                            };
-                                            let points = if this.fan_curve_gpu_selected {
-                                                &this.config.fan.gpu_curve
-                                            } else {
-                                                &this.config.fan.cpu_curve
-                                            };
-                                            let nearest = points
-                                                .iter()
-                                                .enumerate()
-                                                .map(|(index, point)| {
-                                                    let x = left
-                                                        + ((point.temperature_c as f32 - 40.0)
-                                                            / 65.0)
-                                                            * width;
-                                                    let y = top
-                                                        + (1.0 - point.speed_rpm as f32 / 6800.0)
-                                                            * height;
-                                                    (
-                                                        index,
-                                                        (x - event.position.x.as_f32()).powi(2)
-                                                            + (y - event.position.y.as_f32())
-                                                                .powi(2),
-                                                    )
-                                                })
-                                                .min_by(|a, b| a.1.total_cmp(&b.1));
-                                            if let Some((index, _)) = nearest
-                                                .filter(|(_, distance)| *distance <= 28.0 * 28.0)
-                                            {
-                                                if event.click_count >= 2 {
-                                                    this.open_fan_node_editor(index, window, cx);
+                                        cx.listener(
+                                            move |this, event: &MouseDownEvent, window, cx| {
+                                                let Some((left, top, width, height)) = down_bounds
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|bounds| *bounds)
+                                                else {
                                                     return;
+                                                };
+                                                let points = if this.fan_curve_gpu_selected {
+                                                    &this.config.fan.gpu_curve
+                                                } else {
+                                                    &this.config.fan.cpu_curve
+                                                };
+                                                let nearest = points
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(index, point)| {
+                                                        let x = left
+                                                            + ((point.temperature_c as f32 - 40.0)
+                                                                / 65.0)
+                                                                * width;
+                                                        let y = top
+                                                            + (1.0
+                                                                - point.speed_rpm as f32 / 6800.0)
+                                                                * height;
+                                                        (
+                                                            index,
+                                                            (x - event.position.x.as_f32()).powi(2)
+                                                                + (y - event.position.y.as_f32())
+                                                                    .powi(2),
+                                                        )
+                                                    })
+                                                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                                                if let Some((index, _)) =
+                                                    nearest.filter(|(_, distance)| {
+                                                        *distance <= 28.0 * 28.0
+                                                    })
+                                                {
+                                                    if event.click_count >= 2 {
+                                                        this.open_fan_node_editor(
+                                                            index, window, cx,
+                                                        );
+                                                        return;
+                                                    }
+                                                    this.fan_curve_dragging = Some(index);
+                                                    this.selected_node = index;
+                                                    cx.notify();
                                                 }
-                                                this.fan_curve_dragging = Some(index);
-                                                this.selected_node = index;
-                                                cx.notify();
-                                            }
-                                        }),
+                                            },
+                                        ),
                                     )
                                     .on_mouse_move(cx.listener(
                                         move |this, event: &MouseMoveEvent, _, cx| {
@@ -3549,12 +3640,32 @@ impl ControlForgeApp {
             .into_iter()
             .filter(|item| item.4 == advanced)
             .map(|(name, val, step, core, offset)| {
+                let range_hint = if offset {
+                    None
+                } else if core {
+                    Some(format!(
+                        "范围 {}–{} MHz",
+                        self.gpu_clock_ranges.core_min_mhz, self.gpu_clock_ranges.core_max_mhz
+                    ))
+                } else {
+                    Some(format!(
+                        "范围 {}–{} MHz",
+                        self.gpu_clock_ranges.memory_min_mhz, self.gpu_clock_ranges.memory_max_mhz
+                    ))
+                };
                 self.cell()
                     .flex()
                     .items_center()
                     .gap_2()
                     .flex_wrap()
-                    .child(div().flex_1().child(name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(name)
+                            .when_some(range_hint, |d, hint| d.child(self.caption(hint))),
+                    )
                     .child(format!("{val} MHz"))
                     .children([-step, step].into_iter().map(|delta| {
                         let id = format!("gpu-{name}-{delta}");
@@ -3685,6 +3796,7 @@ impl ControlForgeApp {
                                         "已选择 NVIDIA GPU {index}；频率写入将针对该设备"
                                     ));
                                     this.refresh_gpu_curve_status(cx);
+                                    this.refresh_gpu_clock_ranges(index, cx);
                                     cx.notify();
                                 }))
                                 .child(format!("GPU {index}: {device_name}"))
@@ -4076,11 +4188,13 @@ impl ControlForgeApp {
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if core {
+                    let max = this.gpu_clock_ranges.core_max_mhz as i32;
                     this.config.gpu.core_clock_mhz =
-                        (this.config.gpu.core_clock_mhz as i32 + delta).max(0) as u32;
+                        (this.config.gpu.core_clock_mhz as i32 + delta).clamp(0, max) as u32;
                 } else {
+                    let max = this.gpu_clock_ranges.memory_max_mhz as i32;
                     this.config.gpu.memory_clock_mhz =
-                        (this.config.gpu.memory_clock_mhz as i32 + delta).max(0) as u32;
+                        (this.config.gpu.memory_clock_mhz as i32 + delta).clamp(0, max) as u32;
                 }
                 let _ = this.config.save();
                 cx.notify();
@@ -4812,7 +4926,9 @@ impl ControlForgeApp {
     }
 
     fn is_smu_input_active(&self, target: SmuInputTarget) -> bool {
-        self.smu_input.as_ref().is_some_and(|ed| ed.target == target)
+        self.smu_input
+            .as_ref()
+            .is_some_and(|ed| ed.target == target)
     }
 
     fn smu_input_display(&self, target: SmuInputTarget) -> Option<String> {
@@ -4853,7 +4969,8 @@ impl ControlForgeApp {
         };
         match ed.target {
             SmuInputTarget::Limit(index) => {
-                let (applied, note) = limits::apply_limit_value(&mut self.config.smu, index, parsed);
+                let (applied, note) =
+                    limits::apply_limit_value(&mut self.config.smu, index, parsed);
                 if let Err(error) = self.config.save() {
                     self.notice = Some(format!("保存参数失败：{error}"));
                 } else {
@@ -5148,7 +5265,7 @@ impl ControlForgeApp {
         let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
         let filter = "Images and GIF (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp|All files (*.*)|*.*";
         let script = format!(
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='{filter}'; if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write($d.FileName)}}"
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='{filter}'; if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write((-join ([Text.Encoding]::UTF8.GetBytes($d.FileName) | ForEach-Object {{ $_.ToString('X2') }})))}}"
         );
         let (sender, receiver) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
@@ -5163,7 +5280,8 @@ impl ControlForgeApp {
                 this.native_dialog_open = false;
                 match result {
                     Ok(Ok(output)) if output.status.success() => {
-                        let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                        let path = decode_hex_utf8(String::from_utf8_lossy(&output.stdout).trim())
+                            .unwrap_or_default();
                         if !path.is_empty() {
                             let file_path = std::path::PathBuf::from(&path);
                             if file_path.is_file() {
@@ -5308,7 +5426,8 @@ impl ControlForgeApp {
                     self.cpu_power_history.clear();
                     self.fan_history.clear();
                     self.gpu_telemetry_history.clear();
-                    self.telemetry_message = "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
+                    self.telemetry_message =
+                        "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
                     crate::modules::keyboard_hook::set_monitoring(false);
                     crate::modules::keyboard_hook::set_volume_suppression(false);
                 } else {
@@ -5385,7 +5504,12 @@ impl ControlForgeApp {
             .background_image
             .as_ref()
             .map(|path| path.display().to_string())
-            .unwrap_or_else(|| format!("内置默认背景：{}（{}）", active_preset.label, active_preset.bg_file));
+            .unwrap_or_else(|| {
+                format!(
+                    "内置默认背景：{}（{}）",
+                    active_preset.label, active_preset.bg_file
+                )
+            });
         div()
             .flex()
             .flex_col()
@@ -5657,6 +5781,9 @@ impl Render for ControlForgeApp {
             if self.last_notice.as_deref() != Some(message.as_str()) {
                 self.last_notice = Some(message.clone());
                 self.notification_toast = Some(message.clone());
+                if self.config.debug_logging {
+                    append_debug_log(&message);
+                }
                 self.notification_toast_opacity = 1.0;
                 self.notification_generation = self.notification_generation.wrapping_add(1);
                 let generation = self.notification_generation;
@@ -5763,7 +5890,7 @@ impl Render for ControlForgeApp {
             .relative()
             .font(ui_font())
             .text_sm()
-            .bg(self.background_color())
+            .when(!self.has_background_image(), |d| d.bg(self.background_color()))
             .text_color(self.text_color())
             .child(div().absolute().inset_0().child(self.background_layer()))
             .child(self.title_bar(window, cx))
@@ -6199,11 +6326,7 @@ pub(crate) fn apply_window_icon(window: &Window) {
         let Some(hwnd) = win32_hwnd(window) else {
             return;
         };
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
             #[link(name = "user32")]
             unsafe extern "system" {
@@ -6308,8 +6431,8 @@ fn strip_osd_window_chrome(window: &Window) {
                 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
                 let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                let clean = (style & !(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME))
-                    | WS_POPUP;
+                let clean =
+                    (style & !(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME)) | WS_POPUP;
                 SetWindowLongPtrW(hwnd, GWL_STYLE, clean);
                 let border_none = DWMWA_COLOR_NONE;
                 DwmSetWindowAttribute(
@@ -6469,6 +6592,13 @@ fn notification_history_path() -> std::path::PathBuf {
     AppConfig::path().with_file_name("notifications.json")
 }
 
+fn is_suppressed_notification(message: &str) -> bool {
+    matches!(
+        message.trim(),
+        "正在后台应用启动设置…" | "正在后台应用启动设置..." | "启动设置已应用"
+    )
+}
+
 fn load_notification_history() -> VecDeque<(u64, String)> {
     let Ok(text) = std::fs::read_to_string(notification_history_path()) else {
         return VecDeque::with_capacity(50);
@@ -6476,10 +6606,17 @@ fn load_notification_history() -> VecDeque<(u64, String)> {
     let Ok(mut entries) = serde_json::from_str::<Vec<(u64, String)>>(&text) else {
         return VecDeque::with_capacity(50);
     };
+    let before = entries.len();
+    entries.retain(|(_, message)| !is_suppressed_notification(message));
+    let cleaned = entries.len() != before;
     if entries.len() > 50 {
         entries.drain(..entries.len() - 50);
     }
-    entries.into()
+    let history: VecDeque<(u64, String)> = entries.into();
+    if cleaned {
+        save_notification_history(&history);
+    }
+    history
 }
 
 fn save_notification_history(history: &VecDeque<(u64, String)>) {
@@ -6491,6 +6628,43 @@ fn save_notification_history(history: &VecDeque<(u64, String)>) {
     if let Ok(text) = serde_json::to_string_pretty(&entries) {
         let _ = std::fs::write(path, text);
     }
+}
+
+fn append_debug_log(message: &str) {
+    use std::io::Write;
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.parent()
+                .map(|parent| parent.join("JiaoLongControl-Forge-debug.log"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("JiaoLongControl-Forge-debug.log"));
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(
+            file,
+            "[{}] {}",
+            unix_timestamp(),
+            message.replace(['\r', '\n'], " ")
+        );
+    }
+}
+
+fn decode_hex_utf8(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        decoded.push(((high << 4) | low) as u8);
+    }
+    String::from_utf8(decoded).ok()
 }
 
 fn estimated_noise_db(rpm: f64) -> u8 {
@@ -6781,6 +6955,14 @@ mod osd_tests {
             super::live_media_position(Some(60_000), Some(120_000), false, None).unwrap();
         assert_eq!(dur, 120_000);
         assert!((ratio - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn suppresses_legacy_startup_notifications() {
+        assert!(super::is_suppressed_notification("正在后台应用启动设置…"));
+        assert!(super::is_suppressed_notification("正在后台应用启动设置..."));
+        assert!(super::is_suppressed_notification("启动设置已应用"));
+        assert!(!super::is_suppressed_notification("启动设置部分失败：SMU 驱动未安装"));
     }
 }
 

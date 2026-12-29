@@ -40,6 +40,58 @@ pub struct TelemetrySnapshot {
     pub system_theme_light: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuClockRanges {
+    pub core_min_mhz: u32,
+    pub core_max_mhz: u32,
+    pub memory_min_mhz: u32,
+    pub memory_max_mhz: u32,
+    pub detected: bool,
+}
+
+impl Default for GpuClockRanges {
+    fn default() -> Self {
+        Self {
+            core_min_mhz: 0,
+            core_max_mhz: 3500,
+            memory_min_mhz: 0,
+            memory_max_mhz: 10000,
+            detected: false,
+        }
+    }
+}
+
+impl GpuClockRanges {
+    fn from_max_clocks(core_max: Option<u32>, mem_max: Option<u32>) -> Self {
+        let core_max_mhz = core_max.filter(|v| *v > 0).unwrap_or(3500);
+        let memory_max_mhz = mem_max.filter(|v| *v > 0).unwrap_or(10000);
+        let memory_min_mhz = if mem_max.is_some_and(|v| v > 0) {
+            memory_max_mhz.saturating_sub(2000)
+        } else {
+            0
+        };
+        Self {
+            core_min_mhz: 0,
+            core_max_mhz,
+            memory_min_mhz,
+            memory_max_mhz,
+            detected: core_max.is_some_and(|v| v > 0) || mem_max.is_some_and(|v| v > 0),
+        }
+    }
+}
+
+pub fn query_gpu_clock_ranges(gpu_index: u32) -> GpuClockRanges {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(nvml) = native_nvml::NvmlClient::load() {
+            let (sm_max, mem_max) = nvml.max_clocks(gpu_index);
+            return GpuClockRanges::from_max_clocks(sm_max, mem_max);
+        }
+    }
+    let _ = gpu_index;
+    GpuClockRanges::default()
+}
+
 enum SamplerCommand {
     Start(u32),
     Stop,
@@ -128,10 +180,7 @@ pub fn system_prefers_light_theme() -> bool {
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    let val: Vec<u16> = "AppsUseLightTheme"
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    let val: Vec<u16> = "AppsUseLightTheme".encode_utf16().chain(Some(0)).collect();
     let mut data: u32 = 0;
     let mut size: u32 = std::mem::size_of::<u32>() as u32;
     let status = unsafe {
@@ -181,11 +230,7 @@ mod native_cpu {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetSystemTimes(
-            idle: *mut FileTime,
-            kernel: *mut FileTime,
-            user: *mut FileTime,
-        ) -> i32;
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     }
 
     #[link(name = "powrprof")]
@@ -310,6 +355,7 @@ mod native_nvml {
         utilization: Option<UtilizationFn>,
         temperature: Option<TemperatureFn>,
         clock_info: Option<ClockInfoFn>,
+        max_clock_info: Option<ClockInfoFn>,
         power_usage: Option<PowerUsageFn>,
         fan_speed: Option<FanSpeedFn>,
     }
@@ -334,11 +380,7 @@ mod native_nvml {
                 if !path.is_file() {
                     continue;
                 }
-                let wide: Vec<u16> = path
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(Some(0))
-                    .collect();
+                let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
                 let module = unsafe { LoadLibraryW(wide.as_ptr()) };
                 if module.is_null() {
                     continue;
@@ -360,6 +402,7 @@ mod native_nvml {
                         utilization: proc_opt(module, "nvmlDeviceGetUtilizationRates"),
                         temperature: proc_opt(module, "nvmlDeviceGetTemperature"),
                         clock_info: proc_opt(module, "nvmlDeviceGetClockInfo"),
+                        max_clock_info: proc_opt(module, "nvmlDeviceGetMaxClockInfo"),
                         power_usage: proc_opt(module, "nvmlDeviceGetPowerUsage"),
                         fan_speed: proc_opt(module, "nvmlDeviceGetFanSpeed"),
                     });
@@ -416,6 +459,22 @@ mod native_nvml {
                 }
             }
             out
+        }
+
+        /// Query max SM (`NVML_CLOCK_SM = 1`) and memory (`NVML_CLOCK_MEM = 2`) clocks in MHz.
+        pub fn max_clocks(&self, gpu_index: u32) -> (Option<u32>, Option<u32>) {
+            let Some(f) = self.max_clock_info else {
+                return (None, None);
+            };
+            let mut device: *mut c_void = std::ptr::null_mut();
+            if unsafe { (self.device_by_index)(gpu_index, &mut device) } != 0 || device.is_null() {
+                return (None, None);
+            }
+            let mut sm = 0u32;
+            let sm_max = (unsafe { f(device, 1, &mut sm) } == 0 && sm > 0).then_some(sm);
+            let mut mem = 0u32;
+            let mem_max = (unsafe { f(device, 2, &mut mem) } == 0 && mem > 0).then_some(mem);
+            (sm_max, mem_max)
         }
     }
 
@@ -513,7 +572,8 @@ fn sampler_worker(
                 Some(client) => {
                     let mut sample = client.sample(gpu_index);
                     if sample.temperature_c.is_none() {
-                        sample.temperature_c = crate::modules::nvapi::read_gpu_temperature_c(gpu_index);
+                        sample.temperature_c =
+                            crate::modules::nvapi::read_gpu_temperature_c(gpu_index);
                     }
                     sample
                 }
@@ -593,4 +653,34 @@ fn unknown_memory() -> String {
 
 pub fn query_overview() -> Result<SystemOverview, String> {
     crate::modules::wmi::query_system_overview()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_ranges_apply_upstream_fallbacks() {
+        let fallback = GpuClockRanges::from_max_clocks(None, None);
+        assert!(!fallback.detected);
+        assert_eq!(fallback.core_min_mhz, 0);
+        assert_eq!(fallback.core_max_mhz, 3500);
+        assert_eq!(fallback.memory_min_mhz, 0);
+        assert_eq!(fallback.memory_max_mhz, 10000);
+
+        let rtx = GpuClockRanges::from_max_clocks(Some(2175), Some(8001));
+        assert!(rtx.detected);
+        assert_eq!(rtx.core_max_mhz, 2175);
+        assert_eq!(rtx.memory_min_mhz, 6001);
+        assert_eq!(rtx.memory_max_mhz, 8001);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn nvml_reads_clock_ranges_when_available() {
+        let ranges = query_gpu_clock_ranges(0);
+        assert!(ranges.core_max_mhz > 0);
+        assert!(ranges.memory_max_mhz > 0);
+        assert!(ranges.memory_min_mhz <= ranges.memory_max_mhz);
+    }
 }

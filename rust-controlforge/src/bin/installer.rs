@@ -214,7 +214,8 @@ fn detect_running_install_dir() -> Option<PathBuf> {
                 if proc_handle != 0 {
                     let mut buf = vec![0u16; 1024];
                     let mut len = buf.len() as u32;
-                    let got = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
+                    let got =
+                        QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
                     CloseHandle(proc_handle);
                     if got != 0 && len > 0 {
                         let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
@@ -310,7 +311,8 @@ fn detect_running_targets() -> (Vec<String>, Vec<String>) {
     for svc in TARGET_SERVICES {
         if let Ok(output) = bg_cmd("sc").args(["query", svc]).output() {
             let text = String::from_utf8_lossy(&output.stdout).to_ascii_uppercase();
-            if output.status.success() && (text.contains("RUNNING") || text.contains("STOP_PENDING"))
+            if output.status.success()
+                && (text.contains("RUNNING") || text.contains("STOP_PENDING"))
             {
                 services.push((*svc).to_owned());
             }
@@ -370,11 +372,7 @@ fn apply_window_icon(window: &Window, ico_path: &Path) {
         let Some(hwnd) = win32_hwnd(window) else {
             return;
         };
-        let wide: Vec<u16> = ico_path
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
+        let wide: Vec<u16> = ico_path.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
             #[link(name = "user32")]
             unsafe extern "system" {
@@ -541,8 +539,9 @@ if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]:
                 if stop_running && (!procs.is_empty() || !services.is_empty()) {
                     stop_targets(&procs, &services);
                 }
-                fs::create_dir_all(&target_dir)
-                    .map_err(|e| format!("无法创建安装目录：{e}（如安装在 Program Files 请以管理员运行）"))?;
+                fs::create_dir_all(&target_dir).map_err(|e| {
+                    format!("无法创建安装目录：{e}（如安装在 Program Files 请以管理员运行）")
+                })?;
 
                 let temp_zip = asset_dir().join("payload.zip");
                 fs::write(&temp_zip, PAYLOAD_ZIP)
@@ -594,9 +593,7 @@ if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]:
         });
 
         cx.spawn(async move |this, cx| {
-            let res = rx
-                .await
-                .unwrap_or_else(|_| Err("安装任务意外中断".into()));
+            let res = rx.await.unwrap_or_else(|_| Err("安装任务意外中断".into()));
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(exe) => {
@@ -673,15 +670,12 @@ impl Render for InstallerApp {
             .text_sm()
             // Pure black katana wallpaper background
             .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(
-                        img(self.bg_path.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Cover)
-                            .opacity(0.68),
-                    ),
+                div().absolute().inset_0().child(
+                    img(self.bg_path.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .opacity(0.68),
+                ),
             )
             // Soft dark scrim for crisp button & text visibility
             .child(div().absolute().inset_0().bg(rgba(0x05060A7A)))
@@ -711,9 +705,9 @@ impl Render for InstallerApp {
                                     .gap_2()
                                     .child(logo_vector::dragon_logo(28.))
                                     .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!("JiaoLong Control-Forge v{APP_VERSION}")),
+                                        div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                                            "JiaoLong Control-Forge v{APP_VERSION}"
+                                        )),
                                     ),
                             )
                             .child(
@@ -823,9 +817,11 @@ impl Render for InstallerApp {
                                                     .cursor_pointer()
                                                     .hover(|d| d.border_color(accent))
                                                     .when(is_installing, |d| d.opacity(0.5))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.rescan(cx)
-                                                    }))
+                                                    .on_click(
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.rescan(cx)
+                                                        }),
+                                                    )
                                                     .child("重检"),
                                             ),
                                     )
@@ -979,7 +975,9 @@ impl Render for InstallerApp {
                                                             !this.create_shortcuts;
                                                         cx.notify();
                                                     }))
-                                                    .child(self.toggle_switch(self.create_shortcuts))
+                                                    .child(
+                                                        self.toggle_switch(self.create_shortcuts),
+                                                    )
                                                     .child("创建桌面与开始菜单快捷方式"),
                                             )
                                             .child(
@@ -1055,7 +1053,8 @@ mod tests {
 
     #[test]
     fn extracts_install_dir_from_quoted_and_unquoted_autostart_commands() {
-        let quoted = r#""C:\Program Files\JiaoLong Control-Forge\JiaoLongControl-Forge.exe" --boot"#;
+        let quoted =
+            r#""C:\Program Files\JiaoLong Control-Forge\JiaoLongControl-Forge.exe" --boot"#;
         assert_eq!(
             extract_exe_parent_from_command(quoted),
             Some(PathBuf::from(r"C:\Program Files\JiaoLong Control-Forge"))

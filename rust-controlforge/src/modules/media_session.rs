@@ -116,7 +116,10 @@ fn read_timeline(
     if dur_ticks <= 0 {
         return (None, None);
     }
-    let pos_ticks = pos.Duration.saturating_sub(start.Duration).clamp(0, dur_ticks);
+    let pos_ticks = pos
+        .Duration
+        .saturating_sub(start.Duration)
+        .clamp(0, dur_ticks);
     (
         Some((pos_ticks / 10_000) as u64),
         Some((dur_ticks / 10_000) as u64),
@@ -212,8 +215,8 @@ fn watcher_loop(tx: Sender<MediaUpdate>, rx_stop: Receiver<()>) {
         // Only cross-process fetch media properties when source changes, or periodically while
         // playing (to catch track changes), with a strict cooldown + timeout so rapid headset
         // play/pause presses never storm the media player's COM server.
-        let should_fetch_props =
-            source_changed || (prop_cooldown_ok && (state_changed || playing || cached_snapshot.is_none()));
+        let should_fetch_props = source_changed
+            || (prop_cooldown_ok && (state_changed || playing || cached_snapshot.is_none()));
 
         if should_fetch_props {
             last_prop_fetch = Some(Instant::now());

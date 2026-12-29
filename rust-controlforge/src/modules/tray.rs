@@ -150,14 +150,7 @@ unsafe extern "system" {
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn PostQuitMessage(code: i32);
     fn RegisterWindowMessageW(name: *const u16) -> u32;
-    fn LoadImageW(
-        hinst: isize,
-        name: *const u16,
-        kind: u32,
-        cx: i32,
-        cy: i32,
-        load: u32,
-    ) -> isize;
+    fn LoadImageW(hinst: isize, name: *const u16, kind: u32, cx: i32, cy: i32, load: u32) -> isize;
     fn LoadIconW(hinst: isize, name: *const u16) -> isize;
     fn DestroyIcon(hicon: isize) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
@@ -297,11 +290,7 @@ fn load_tray_icon() -> (isize, bool) {
     unsafe {
         if let Some(path) = ICON_PATH.get() {
             if path.is_file() {
-                let wide: Vec<u16> = path
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(Some(0))
-                    .collect();
+                let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
                 let icon = LoadImageW(0, wide.as_ptr(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE);
                 if icon != 0 {
                     return (icon, true);
@@ -452,7 +441,10 @@ fn run_tray_loop() {
             return;
         }
         let taskbar_msg = wide_null("TaskbarCreated");
-        TASKBAR_CREATED_MSG.store(RegisterWindowMessageW(taskbar_msg.as_ptr()) as isize, Ordering::Relaxed);
+        TASKBAR_CREATED_MSG.store(
+            RegisterWindowMessageW(taskbar_msg.as_ptr()) as isize,
+            Ordering::Relaxed,
+        );
         TRAY_HWND.store(tray_hwnd, Ordering::SeqCst);
         let (h_icon, owned_icon) = add_tray_icon(tray_hwnd);
 

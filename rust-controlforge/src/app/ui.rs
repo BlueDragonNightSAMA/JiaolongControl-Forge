@@ -196,56 +196,55 @@ impl ControlForgeApp {
         } else {
             base.bg(self.sidebar_color())
         };
-        bar
-            .child(
+        bar.child(
+            div()
+                .window_control_area(WindowControlArea::Drag)
+                .flex_1()
+                .h_full()
+                .pl_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(logo_vector::dragon_logo(26.))
+                .child("JiaoLong Control-Forge"),
+        )
+        .children(
+            [
+                Min,
+                if window.is_maximized() { Restore } else { Max },
+                Close,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| {
                 div()
-                    .window_control_area(WindowControlArea::Drag)
-                    .flex_1()
+                    .id(("window-control", i))
+                    .w(px(48.))
                     .h_full()
-                    .pl_3()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(logo_vector::dragon_logo(26.))
-                    .child("JiaoLong Control-Forge"),
-            )
-            .children(
-                [
-                    Min,
-                    if window.is_maximized() { Restore } else { Max },
-                    Close,
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, k)| {
-                    div()
-                        .id(("window-control", i))
-                        .w(px(48.))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|d| {
-                            d.bg(if i == 2 {
-                                rgb(0xb84545)
-                            } else {
-                                self.panel_color()
-                            })
+                    .justify_center()
+                    .hover(|d| {
+                        d.bg(if i == 2 {
+                            rgb(0xb84545)
+                        } else {
+                            self.panel_color()
                         })
-                        .child(icon(k, 16., self.text_color()))
-                        .on_click(cx.listener(move |_, _, window, _| match i {
-                            0 => window.minimize_window(),
-                            1 => toggle_window_maximize(window),
-                            _ => {
-                                if !crate::modules::tray::hide_main_window() {
-                                    window.remove_window();
-                                }
+                    })
+                    .child(icon(k, 16., self.text_color()))
+                    .on_click(cx.listener(move |_, _, window, _| match i {
+                        0 => window.minimize_window(),
+                        1 => toggle_window_maximize(window),
+                        _ => {
+                            if !crate::modules::tray::hide_main_window() {
+                                window.remove_window();
                             }
-                        }))
-                }),
-            )
+                        }
+                    }))
+            }),
+        )
     }
     pub(super) fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let compact = width < 100.;
@@ -559,182 +558,180 @@ impl ControlForgeApp {
             })
             .map(|rpm| format!("{} dBA", estimated_noise_db(rpm)))
             .unwrap_or_else(|| "—".into());
-        let hero = self
-            .panel()
-            .p_5()
-            .relative()
-            .overflow_hidden()
-            .rounded(px(20.))
-            .child(
-                div()
-                    .absolute()
-                    .right_0()
-                    .top_0()
-                    .h_full()
-                    .w(relative(0.42))
-                    .child(self.wave()),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(logo_vector::dragon_logo(64.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("JiaoLong Control-Forge"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_xs()
-                                    .text_color(self.muted_text_color())
-                                    .child(
-                                        div()
-                                            .id("author-link-night")
-                                            .text_color(self.accent_color())
-                                            .cursor_pointer()
-                                            .hover(|d| d.underline())
-                                            .on_click(cx.listener(|_, _, _, _| {
-                                                open_url(AUTHOR_GITHUB_URL)
-                                            }))
-                                            .child("Azurmardraco奈特萨玛"),
-                                    )
-                                    .child("重构+实验性更新，JiaoLongControl 版权所有原作者")
-                                    .child(
-                                        div()
-                                            .id("author-link-upstream")
-                                            .text_color(self.accent_color())
-                                            .cursor_pointer()
-                                            .hover(|d| d.underline())
-                                            .on_click(cx.listener(|_, _, _, _| {
-                                                open_url(UPSTREAM_AUTHOR_GITHUB_URL)
-                                            }))
-                                            .child("GaoXanSheng"),
-                                    ),
-                            ),
-                    ),
-            )
-            .child({
-                let status_label = if self.extreme_performance {
-                    "极致性能模式"
-                } else if self.telemetry_polling {
-                    "实时采样 · 0.5s"
-                } else {
-                    "采样已暂停"
-                };
-                let status_dot = if !self.extreme_performance && self.telemetry_polling {
-                    self.accent_color()
-                } else {
-                    self.muted_text_color()
-                };
-                let pill = |content: Div| {
-                    self.cell()
-                        .rounded_full()
-                        .px_3()
-                        .py_1()
+        let hero =
+            self.panel()
+                .p_5()
+                .relative()
+                .overflow_hidden()
+                .rounded(px(20.))
+                .child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .h_full()
+                        .w(relative(0.42))
+                        .child(self.wave()),
+                )
+                .child(
+                    div()
+                        .relative()
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .child(content)
-                };
-                div()
-                    .relative()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(360.))
-                            .max_w(px(560.))
-                            .grid()
-                            .grid_cols(3)
-                            .gap_2()
-                            .children(
-                                [
-                                    (Icon::Cpu, "CPU 温度", format_celsius(cpu)),
-                                    (Icon::Gpu, "GPU 温度", format_celsius(gpu)),
-                                    (Icon::Pulse, "当前模式", format_performance_mode(mode)),
-                                ]
-                                .into_iter()
-                                .map(|(k, name, value)| {
-                                    self.cell()
+                        .gap_3()
+                        .child(logo_vector::dragon_logo(64.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_2xl()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("JiaoLong Control-Forge"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(self.muted_text_color())
+                                        .child(
+                                            div()
+                                                .id("author-link-night")
+                                                .text_color(self.accent_color())
+                                                .cursor_pointer()
+                                                .hover(|d| d.underline())
+                                                .on_click(cx.listener(|_, _, _, _| {
+                                                    open_url(AUTHOR_GITHUB_URL)
+                                                }))
+                                                .child("Azurmardraco奈特萨玛"),
+                                        )
+                                        .child("重构+实验性更新，JiaoLongControl 版权所有原作者")
+                                        .child(
+                                            div()
+                                                .id("author-link-upstream")
+                                                .text_color(self.accent_color())
+                                                .cursor_pointer()
+                                                .hover(|d| d.underline())
+                                                .on_click(cx.listener(|_, _, _, _| {
+                                                    open_url(UPSTREAM_AUTHOR_GITHUB_URL)
+                                                }))
+                                                .child("GaoXanSheng"),
+                                        ),
+                                ),
+                        ),
+                )
+                .child({
+                    let status_label = if self.extreme_performance {
+                        "极致性能模式"
+                    } else if self.telemetry_polling {
+                        "实时采样 · 0.5s"
+                    } else {
+                        "采样已暂停"
+                    };
+                    let status_dot = if !self.extreme_performance && self.telemetry_polling {
+                        self.accent_color()
+                    } else {
+                        self.muted_text_color()
+                    };
+                    let pill = |content: Div| {
+                        self.cell()
+                            .rounded_full()
+                            .px_3()
+                            .py_1()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .child(content)
+                    };
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(360.))
+                                .max_w(px(560.))
+                                .grid()
+                                .grid_cols(3)
+                                .gap_2()
+                                .children(
+                                    [
+                                        (Icon::Cpu, "CPU 温度", format_celsius(cpu)),
+                                        (Icon::Gpu, "GPU 温度", format_celsius(gpu)),
+                                        (Icon::Pulse, "当前模式", format_performance_mode(mode)),
+                                    ]
+                                    .into_iter()
+                                    .map(|(k, name, value)| {
+                                        self.cell()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when(available > 580., |d| {
+                                                d.child(icon(k, 20., self.accent_color()))
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(self.caption(name))
+                                                    .child(
+                                                        div()
+                                                            .text_lg()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(value),
+                                                    ),
+                                            )
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(pill(
+                                    div()
                                         .flex()
                                         .items_center()
                                         .gap_2()
-                                        .when(available > 580., |d| {
-                                            d.child(icon(k, 20., self.accent_color()))
-                                        })
+                                        .child(div().size(px(7.)).rounded_full().bg(status_dot))
+                                        .child(status_label),
+                                ))
+                                .child(pill(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(self.caption("CPU"))
+                                        .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                            format_mhz(t.and_then(|v| v.cpu_frequency_mhz)),
+                                        )),
+                                ))
+                                .child(pill(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(self.caption("电压"))
                                         .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .child(self.caption(name))
-                                                .child(
-                                                    div()
-                                                        .text_lg()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .child(value),
-                                                ),
-                                        )
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(pill(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().size(px(7.)).rounded_full().bg(status_dot))
-                                    .child(status_label),
-                            ))
-                            .child(pill(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(self.caption("CPU"))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format_mhz(t.and_then(|v| v.cpu_frequency_mhz))),
-                                    ),
-                            ))
-                            .child(pill(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(self.caption("电压"))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format_volts(t.and_then(|v| v.cpu_voltage_v))),
-                                    ),
-                            )),
-                    )
-            });
+                                            div().font_weight(FontWeight::SEMIBOLD).child(
+                                                format_volts(t.and_then(|v| v.cpu_voltage_v)),
+                                            ),
+                                        ),
+                                )),
+                        )
+                });
         let modes = self.panel().child(self.heading("性能模式")).child(
             div().grid().grid_cols(3).gap_2().flex_1().children(
                 [

@@ -61,8 +61,18 @@ mod windows_impl {
             unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|e| format!("创建 WbemLocator 失败: {e}"))?;
         let ns = BSTR::from(namespace);
-        let services = unsafe { locator.ConnectServer(&ns, &BSTR::new(), &BSTR::new(), &BSTR::new(), 0, &BSTR::new(), None) }
-            .map_err(|e| format!("连接 WMI 命名空间 {namespace} 失败: {e}"))?;
+        let services = unsafe {
+            locator.ConnectServer(
+                &ns,
+                &BSTR::new(),
+                &BSTR::new(),
+                &BSTR::new(),
+                0,
+                &BSTR::new(),
+                None,
+            )
+        }
+        .map_err(|e| format!("连接 WMI 命名空间 {namespace} 失败: {e}"))?;
         unsafe {
             CoSetProxyBlanket(
                 &services,
@@ -299,7 +309,10 @@ mod windows_impl {
     fn get_string(obj: &IWbemClassObject, name: &str) -> Option<String> {
         unsafe {
             let mut var = VARIANT::default();
-            if obj.Get(&HSTRING::from(name), 0, &mut var, None, None).is_err() {
+            if obj
+                .Get(&HSTRING::from(name), 0, &mut var, None, None)
+                .is_err()
+            {
                 return None;
             }
             variant_to_string(&var).map(|s| s.trim().to_owned())
@@ -309,7 +322,10 @@ mod windows_impl {
     fn get_u64(obj: &IWbemClassObject, name: &str) -> Option<u64> {
         unsafe {
             let mut var = VARIANT::default();
-            if obj.Get(&HSTRING::from(name), 0, &mut var, None, None).is_err() {
+            if obj
+                .Get(&HSTRING::from(name), 0, &mut var, None, None)
+                .is_err()
+            {
                 return None;
             }
             variant_to_u64(&var)
@@ -337,12 +353,42 @@ mod windows_impl {
     }
 
     pub fn query_cpu_clock_mhz() -> Option<f64> {
-        let objects =
-            query_objects(r"root\CIMV2", "SELECT CurrentClockSpeed FROM Win32_Processor").ok()?;
+        let objects = query_objects(
+            r"root\CIMV2",
+            "SELECT CurrentClockSpeed FROM Win32_Processor",
+        )
+        .ok()?;
         let obj = objects.first()?;
         get_u64(obj, "CurrentClockSpeed")
             .filter(|v| *v > 0)
             .map(|v| v as f64)
+    }
+
+    pub fn query_nvidia_driver_date() -> Result<Option<String>, String> {
+        let objects = query_objects(
+            r"root\CIMV2",
+            "SELECT Name, DriverDate FROM Win32_VideoController",
+        )?;
+        for obj in objects {
+            let Some(name) = get_string(&obj, "Name") else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().contains("nvidia") {
+                continue;
+            }
+            let Some(raw) = get_string(&obj, "DriverDate") else {
+                continue;
+            };
+            if raw.len() >= 8 {
+                return Ok(Some(format!(
+                    "{}-{}-{}",
+                    &raw[0..4],
+                    &raw[4..6],
+                    &raw[6..8]
+                )));
+            }
+        }
+        Ok(None)
     }
 
     pub fn query_system_overview() -> Result<crate::modules::system_info::SystemOverview, String> {
@@ -421,7 +467,7 @@ mod windows_impl {
 #[cfg(target_os = "windows")]
 pub use windows_impl::{
     mi_read, mi_read_fans, mi_write, query_acpi_thermal_c, query_cpu_clock_mhz,
-    query_system_overview,
+    query_nvidia_driver_date, query_system_overview,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -449,6 +495,10 @@ pub fn query_cpu_clock_mhz() -> Option<f64> {
     None
 }
 #[cfg(not(target_os = "windows"))]
+pub fn query_nvidia_driver_date() -> Result<Option<String>, String> {
+    Err("WMI 仅支持 Windows".into())
+}
+#[cfg(not(target_os = "windows"))]
 pub fn query_system_overview() -> Result<crate::modules::system_info::SystemOverview, String> {
     Err("WMI 仅支持 Windows".into())
 }
@@ -465,6 +515,9 @@ mod tests {
         assert!(overview.cpu_core_count > 0);
         let temp = mi_read(22);
         let fans = mi_read_fans();
-        eprintln!("COM WMI CPU={} | temp={:?} | fans={:?}", overview.cpu_name, temp, fans);
+        eprintln!(
+            "COM WMI CPU={} | temp={:?} | fans={:?}",
+            overview.cpu_name, temp, fans
+        );
     }
 }

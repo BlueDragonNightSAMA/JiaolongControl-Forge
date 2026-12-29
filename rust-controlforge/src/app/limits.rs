@@ -75,7 +75,10 @@ impl Limit {
             );
         }
         *slot = raw;
-        (raw, Some(format!("{}：已更新为 {} {}", self.label, raw, self.unit)))
+        (
+            raw,
+            Some(format!("{}：已更新为 {} {}", self.label, raw, self.unit)),
+        )
     }
 }
 
@@ -427,23 +430,21 @@ impl ControlForgeApp {
                 this.open_smu_input(target, value, window, cx);
             }));
         if let Some(focus) = edit_focus {
-            input_box = input_box
-                .track_focus(&focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            input_box = input_box.track_focus(&focus).on_key_down(cx.listener(
+                |this, event: &KeyDownEvent, _, cx| {
                     this.handle_smu_input_key(event, cx);
-                }));
+                },
+            ));
         }
-        input_box = input_box.child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(if let Some(text) = edit_display {
-                    format!("{text} {}", item.unit)
-                } else if value == 0 {
-                    "保持默认".to_owned()
-                } else {
-                    format!("{value} {}", item.unit)
-                }),
-        );
+        input_box = input_box.child(div().font_weight(FontWeight::SEMIBOLD).child(
+            if let Some(text) = edit_display {
+                format!("{text} {}", item.unit)
+            } else if value == 0 {
+                "保持默认".to_owned()
+            } else {
+                format!("{value} {}", item.unit)
+            },
+        ));
         let controls = div()
             .flex()
             .gap_2()

@@ -115,9 +115,8 @@ pub fn read_gpu_temperature_c(gpu_index: u32) -> Option<f64> {
         let mut bytes = vec![0u8; THERMAL_SETTINGS_SIZE];
         let version = (THERMAL_SETTINGS_SIZE as u32) | (2 << 16);
         bytes[..4].copy_from_slice(&version.to_le_bytes());
-        let status = unsafe {
-            get_thermal(gpu, NVAPI_THERMAL_TARGET_ALL, bytes.as_mut_ptr().cast())
-        };
+        let status =
+            unsafe { get_thermal(gpu, NVAPI_THERMAL_TARGET_ALL, bytes.as_mut_ptr().cast()) };
         check_status(status, "NvAPI_GPU_GetThermalSettings")?;
         let count = read_u32(&bytes, 4)?.min(3) as usize;
         let mut fallback = None;
