@@ -52,5 +52,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\发布-Rust-GPUI.ps1" -Ve
 
 - **Azurmardraco奈特萨玛**（Forge 重构）：[GitHub](https://github.com/BlueDragonNightSAMA) · [Bilibili](https://space.bilibili.com/168162766) · [QQ 群](https://qm.qq.com/q/4ase4LoAJi)
 - **GaoXanSheng（高旭生）**（原作者）：[GitHub](https://github.com/GaoXanSheng) · [原仓库](https://github.com/GaoXanSheng/JiaolongControl) · [QQ 群](https://qm.qq.com/q/4ase4LoAJi)
+- **Zcodeoooo**（蛟龙 16 Pro 电池阈值方案参考）：[GitHub](https://github.com/Zcodeoooo) · [JiaoLong16Pro-Battery-threshold](https://github.com/Zcodeoooo/JiaoLong16Pro-Battery-threshold)
 
 [MIT](LICENSE.md) · 非官方工具，与机械革命 / 清华同方无关联。
