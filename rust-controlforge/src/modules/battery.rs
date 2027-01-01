@@ -2,8 +2,11 @@
 //!
 //! 协议与安全流程移植自 MIT 许可项目
 //! <https://github.com/Zcodeoooo/JiaoLong16Pro-Battery-threshold>
-//! (Copyright (c) 2026 xiaozhu)，仅保留 BM5235 已验证的 EC 版本
-//! （00.28 / 00.24 / 00.23 / 00.1F）与原生阈值邮箱命令。
+//! (Copyright (c) 2026 xiaozhu)，仅保留 BM5235 已核对的 EC 版本
+//! （00.28 / 00.24 / 00.23 / 00.21 / 00.1F）与原生阈值邮箱命令。
+//! 00.21 的加入依据：实机只读快照显示 0x83C0=0x48（原生模式）、
+//! 0x8370=0x32（已稳定）、0x83A1=0x50 / 0x83A2=0x3C（60/80 阈值），
+//! 且参考项目当前实现已取消硬编码版本门禁，以邮箱状态与回读校验为准。
 //!
 //! 安全约束：
 //! - 读取状态只发送 `0x92` 读事务，不写 EC RAM。
@@ -416,7 +419,7 @@ fn snapshot(ec: &mut Ec<'_>) -> Result<EcSnapshot, String> {
 fn version_supported(version: &[u8; 4]) -> bool {
     matches!(
         (version[0], version[1]),
-        (0x00, 0x28) | (0x00, 0x24) | (0x00, 0x23) | (0x00, 0x1F)
+        (0x00, 0x28) | (0x00, 0x24) | (0x00, 0x23) | (0x00, 0x21) | (0x00, 0x1F)
     )
 }
 
@@ -638,7 +641,7 @@ pub fn enable_native(
         let mut snap = snapshot(ec)?;
         if !version_supported(&snap.version) {
             return Err(format!(
-                "EC 版本 {:02X}.{:02X}（原始字节 {}）不在已验证列表（00.28/00.24/00.23/00.1F）；未发送写入",
+                "EC 版本 {:02X}.{:02X}（原始字节 {}）不在已验证列表（00.28/00.24/00.23/00.21/00.1F）；未发送写入",
                 snap.version[0],
                 snap.version[1],
                 snap.version
@@ -698,7 +701,10 @@ pub fn enable_native(
 fn flag_version_writable(version: &[u8; 4]) -> bool {
     matches!(
         (version[0], version[1], version[2], version[3]),
-        (0x00, 0x1F, 0, 0) | (0x00, 0x23, 0, 0) | (0x00, 0x28, 0, 0)
+        (0x00, 0x1F, 0, 0)
+            | (0x00, 0x21, 0, 0)
+            | (0x00, 0x23, 0, 0)
+            | (0x00, 0x28, 0, 0)
     )
 }
 
@@ -726,8 +732,8 @@ pub fn read_power_flag() -> Result<PowerFlagStatus, String> {
 }
 
 /// Set or clear the EC wake-on-LAN flag through the firmware F0/03 (set) and
-/// F0/04 (clear) mailbox commands; F0/03 and F0/04 are verified only on EC
-/// 00.1F / 00.23 / 00.28. No whole-byte XDATA write is used.
+/// F0/04 (clear) mailbox commands; F0/03 and F0/04 are verified on EC
+/// 00.1F / 00.21 / 00.23 / 00.28. No whole-byte XDATA write is used.
 pub fn set_power_flag(enable: bool) -> Result<PowerFlagStatus, String> {
     with_ec("set_power_flag", |ec| {
         let before = flag_snapshot(ec)?;
@@ -789,6 +795,7 @@ mod tests {
         assert!(version_supported(&[0x00, 0x28, 0, 0]));
         assert!(version_supported(&[0x00, 0x24, 0, 0]));
         assert!(version_supported(&[0x00, 0x23, 0, 0]));
+        assert!(version_supported(&[0x00, 0x21, 0, 0]));
         assert!(version_supported(&[0x00, 0x1F, 0, 0]));
         assert!(!version_supported(&[0x00, 0x29, 0, 0]));
         assert!(!version_supported(&[0x01, 0x28, 0, 0]));
@@ -861,6 +868,7 @@ mod tests {
     #[test]
     fn flag_write_whitelist_matches_verified_firmware() {
         assert!(flag_version_writable(&[0x00, 0x1F, 0, 0]));
+        assert!(flag_version_writable(&[0x00, 0x21, 0, 0]));
         assert!(flag_version_writable(&[0x00, 0x23, 0, 0]));
         assert!(flag_version_writable(&[0x00, 0x28, 0, 0]));
         assert!(!flag_version_writable(&[0x00, 0x24, 0, 0]));

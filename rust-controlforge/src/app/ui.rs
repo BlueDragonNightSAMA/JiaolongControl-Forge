@@ -893,7 +893,7 @@ impl ControlForgeApp {
             .gap_4()
             .child(self.page_title(
                 "电池充电阈值",
-                "宝龙达 BM5235 / IT5570（EC 00.28/00.24/00.23/00.1F）。读取仅使用 0x92 只读事务；写入 EC 需管理员权限、接通电源并由你手动确认。",
+                "宝龙达 BM5235 / IT5570（EC 00.28/00.24/00.23/00.21/00.1F）。读取仅使用 0x92 只读事务；写入 EC 需管理员权限、接通电源并由你手动确认。",
             ))
             .child(self.battery_panel(cx))
             .child(self.power_flag_panel(cx))
@@ -1181,7 +1181,9 @@ impl ControlForgeApp {
 
     pub(super) fn power_flag_panel(&self, cx: &mut Context<Self>) -> Div {
         let status = self.power_flag.as_ref();
-        let writable = status.is_some_and(|value| value.writable_version) && !self.battery_busy;
+        // 与电池阈值按钮一致：只防重入，不再按旧快照置灰。
+        // 后端每次写入前都会重新读取版本、核对邮箱并回读确认，未核对版本会直接拒绝且不发送写入。
+        let writable = !self.battery_busy;
         let read_enabled = !self.battery_busy;
         let status_line = match status {
             Some(flag) => format!(

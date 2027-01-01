@@ -27,6 +27,13 @@ pub struct TrayConfig {
     /// 未列出的条目不会出现在菜单中；显示主窗口、设备信息与退出始终保留。
     /// 旧配置里的 `autostart` 仍按 `extreme_mode` 处理。
     pub menu_items: Vec<String>,
+    /// 从托盘恢复控制台窗口时自动关闭极致性能模式并恢复完整遥测（默认开启）。
+    #[serde(default = "default_disable_extreme_on_show")]
+    pub disable_extreme_on_show: bool,
+}
+
+fn default_disable_extreme_on_show() -> bool {
+    true
 }
 
 impl Default for TrayConfig {
@@ -36,6 +43,7 @@ impl Default for TrayConfig {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            disable_extreme_on_show: default_disable_extreme_on_show(),
         }
     }
 }

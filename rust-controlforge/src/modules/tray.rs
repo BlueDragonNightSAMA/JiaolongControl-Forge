@@ -219,6 +219,17 @@ static OPT_EXTREME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// 托盘请求切换极致性能模式的通道：-1 无请求，0 关闭，1 开启。
 /// 实际切换由主程序低频轮询（700ms）后在界面线程执行，避免跨线程操作 GPUI 状态。
 static PENDING_EXTREME: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+/// 托盘恢复主窗口（左键/双击/显示主窗口）的通知，主程序轮询后按需关闭极致性能模式。
+static PENDING_WINDOW_RESTORE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_window_restore() {
+    PENDING_WINDOW_RESTORE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn take_window_restore_request() -> bool {
+    PENDING_WINDOW_RESTORE.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
 
 pub fn request_extreme_toggle(target: bool) {
     PENDING_EXTREME.store(i8::from(target), std::sync::atomic::Ordering::SeqCst);
@@ -412,6 +423,7 @@ pub fn hide_main_window() -> bool {
 
 /// Restore and focus the main window from the system tray.
 pub fn restore_main_window() {
+    request_window_restore();
     #[cfg(target_os = "windows")]
     {
         let hwnd = MAIN_HWND.load(Ordering::SeqCst);
@@ -845,5 +857,10 @@ mod tests {
         request_extreme_toggle(true);
         assert_eq!(take_extreme_toggle_request(), Some(true));
         assert_eq!(take_extreme_toggle_request(), None);
+
+        assert!(!take_window_restore_request());
+        request_window_restore();
+        assert!(take_window_restore_request());
+        assert!(!take_window_restore_request());
     }
 }

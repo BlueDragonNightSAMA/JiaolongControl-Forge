@@ -1296,6 +1296,33 @@ impl ControlForgeApp {
                         .on_click(
                             cx.listener(|this, _, _, cx| this.toggle_extreme_performance(cx)),
                         ))
+                .child(self.caption(
+                    "开启后从托盘恢复控制台窗口时会自动关闭极致性能模式并恢复完整遥测；关闭该选项则允许在保持极致模式的情况下查看控制台。",
+                ))
+                .child(
+                    self.cell()
+                        .id("toggle-close-extreme-on-window-show")
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .cursor_pointer()
+                        .child(if self.config.tray.disable_extreme_on_show {
+                            "打开控制台窗口时自动关闭极致性能模式：已开启"
+                        } else {
+                            "打开控制台窗口时自动关闭极致性能模式：已关闭"
+                        })
+                        .child(self.switch(self.config.tray.disable_extreme_on_show))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.tray.disable_extreme_on_show =
+                                !this.config.tray.disable_extreme_on_show;
+                            this.notice = Some(if this.config.tray.disable_extreme_on_show {
+                                "打开控制台窗口时自动关闭极致性能模式已开启".into()
+                            } else {
+                                "打开控制台窗口将保持极致性能模式".into()
+                            });
+                            let _ = this.config.save();
+                            cx.notify();
+                        })))
                 .child(
                     self.cell()
                         .id("toggle-debug-logging")

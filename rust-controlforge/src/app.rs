@@ -984,12 +984,27 @@ impl ControlForgeApp {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(700))
                 .await;
-            let Some(target) = crate::modules::tray::take_extreme_toggle_request() else {
+            let pending_extreme = crate::modules::tray::take_extreme_toggle_request();
+            let pending_restore = crate::modules::tray::take_window_restore_request();
+            if pending_extreme.is_none() && !pending_restore {
                 continue;
-            };
+            }
             let _ = this.update(cx, |this, cx| {
-                if this.extreme_performance != target {
+                if let Some(target) = pending_extreme {
+                    if this.extreme_performance != target {
+                        this.toggle_extreme_performance(cx);
+                    }
+                }
+                if pending_restore
+                    && this.extreme_performance
+                    && this.config.tray.disable_extreme_on_show
+                {
+                    crate::modules::diag::log_line(
+                        "tray",
+                        "从托盘恢复控制台窗口，按设置自动关闭极致性能模式",
+                    );
                     this.toggle_extreme_performance(cx);
+                    this.notice = Some("已打开控制台并自动关闭极致性能模式".into());
                 }
             });
         })
