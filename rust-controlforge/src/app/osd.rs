@@ -579,6 +579,7 @@ impl OsdOverlay {
         }
         cx.notify();
     }
+}
 
 /// Remove the 1px DWM top line/border Windows 11 draws on popup windows.
 pub(super) fn strip_osd_window_chrome(window: &Window) {

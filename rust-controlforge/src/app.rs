@@ -99,9 +99,6 @@ enum CpuField {
     MaxFrequency,
 }
 
-#[derive(Clone, Copy)]
-}
-
 pub struct ControlForgeApp {
     page: Page,
     cpu_drag: Option<CpuField>,
