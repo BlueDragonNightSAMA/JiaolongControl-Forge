@@ -16,7 +16,7 @@ pub(super) struct ThemePreset {
 
 pub(super) const DEFAULT_PRESET_KEY: &str = "minimal";
 
-pub(super) const THEME_PRESETS: [ThemePreset; 4] = [
+pub(super) const THEME_PRESETS: [ThemePreset; 5] = [
     ThemePreset {
         key: "minimal",
         label: "极简玄黑",
@@ -64,6 +64,20 @@ pub(super) const THEME_PRESETS: [ThemePreset; 4] = [
         muted: "#8F949E",
         opacity: 0.85,
         bg_file: "bg_minimal.jpg",
+    },
+    // Windows 11 Fluent 风格：无壁纸（bg_file 为空 => 不渲染背景图层），
+    // 浅色卡片 + 发丝描边 + Mica 云母，观感对齐系统原生设置页。
+    ThemePreset {
+        key: "win11",
+        label: "Windows 11 原生",
+        accent: "#0067C0",
+        background: "#F3F3F3",
+        sidebar: "#EBEBEB",
+        panel: "#FFFFFF",
+        text: "#1A1A1A",
+        muted: "#616161",
+        opacity: 1.0,
+        bg_file: "",
     },
 ];
 

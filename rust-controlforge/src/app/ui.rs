@@ -124,11 +124,15 @@ impl ControlForgeApp {
             } else {
                 self.panel_color()
             })
-            .when(has_bg, |d| {
-                d.border_1()
-                    .border_color(surface_alpha(self.border_color(), 0.78))
-                    .shadow_sm()
+            // Fluent 分层卡片：常驻发丝描边，浅色/壁纸模式再加轻投影，
+            // 让白卡在浅灰底上有 Win11 原生设置页的轮廓感。
+            .border_1()
+            .border_color(if has_bg {
+                surface_alpha(self.border_color(), 0.78)
+            } else {
+                self.border_color()
             })
+            .when(has_bg || self.is_light_theme(), |d| d.shadow_sm())
             .flex()
             .flex_col()
             .gap_4()
@@ -853,7 +857,116 @@ impl ControlForgeApp {
             } else {
                 "0 – 110 °C   ·   悬停查看读数"
             }));
-        let mut root = div().flex().flex_col().gap_4().w_full().child(hero).child(
+        // Argus 风格的彩色迷你曲线卡：每个指标独立配色，60 秒滚动窗口。
+        let cpu_temp_history = self
+            .telemetry_history
+            .iter()
+            .map(|entry| entry.0)
+            .collect::<Vec<_>>();
+        let gpu_temp_history = self
+            .telemetry_history
+            .iter()
+            .map(|entry| entry.1)
+            .collect::<Vec<_>>();
+        let cpu_power_points = self.cpu_power_history.iter().copied().collect::<Vec<_>>();
+        let fan_points = self
+            .fan_history
+            .iter()
+            .map(|(cpu, gpu)| match (cpu, gpu) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            })
+            .collect::<Vec<_>>();
+        let gpu_usage_points = self
+            .gpu_telemetry_history
+            .iter()
+            .map(|entry| entry[0])
+            .collect::<Vec<_>>();
+        let fan_now = t.and_then(|v| {
+            v.cpu_fan_rpm
+                .into_iter()
+                .chain(v.gpu_fan_rpm)
+                .reduce(f64::max)
+        });
+        let spark_card = |label: &'static str,
+                          value: String,
+                          history: Vec<Option<f64>>,
+                          limit: f64,
+                          color: gpui::Rgba| {
+            self.cell()
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_h(px(92.))
+                .child(self.caption(label))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(value),
+                )
+                .child(
+                    canvas(
+                        move |_, _, _| {},
+                        move |rect, _, window, _| {
+                            paint_sparkline(rect, &history, limit, color, window)
+                        },
+                    )
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(18.)),
+                )
+        };
+        let spark_row = div()
+            .grid()
+            .grid_cols(if available >= 900. {
+                5
+            } else if available >= 560. {
+                3
+            } else {
+                2
+            })
+            .gap_2()
+            .child(spark_card(
+                "CPU 温度",
+                format_celsius(cpu),
+                cpu_temp_history,
+                110.,
+                gpui::rgba(0x3B82F6FF),
+            ))
+            .child(spark_card(
+                "GPU 温度",
+                format_celsius(gpu),
+                gpu_temp_history,
+                110.,
+                gpui::rgba(0x8B5CF6FF),
+            ))
+            .child(spark_card(
+                "CPU 功率",
+                format_watts(t.and_then(|v| v.cpu_package_power_watts)),
+                cpu_power_points,
+                150.,
+                gpui::rgba(0xF59E0BFF),
+            ))
+            .child(spark_card(
+                "风扇转速",
+                fan_now
+                    .map(|rpm| format!("{rpm:.0} RPM"))
+                    .unwrap_or_else(|| "—".into()),
+                fan_points,
+                6800.,
+                gpui::rgba(0x10B981FF),
+            ))
+            .child(spark_card(
+                "GPU 占用",
+                format_percent(t.and_then(|v| v.gpu_usage_percent)),
+                gpu_usage_points,
+                100.,
+                gpui::rgba(0xEC4899FF),
+            ));
+        let mut root = div().flex().flex_col().gap_4().w_full().child(hero).child(spark_row).child(
             div()
                 .flex()
                 .gap_4()

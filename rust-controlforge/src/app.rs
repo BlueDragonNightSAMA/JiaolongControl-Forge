@@ -4457,7 +4457,13 @@ impl ControlForgeApp {
     fn apply_theme_preset(&mut self, key: &'static str, cx: &mut Context<Self>) {
         let preset = brand::preset_by_key(key);
         let appearance = &mut self.config.appearance;
-        appearance.theme = "custom".into();
+        // Windows 11 原生预设走内置浅色盘 + Mica；其余预设走深色自定义分支。
+        let theme: &str = if preset.key == "win11" {
+            "light"
+        } else {
+            "custom"
+        };
+        appearance.theme = theme.into();
         appearance.preset = preset.key.into();
         appearance.accent_color = preset.accent.into();
         appearance.background_color = preset.background.into();
@@ -4466,9 +4472,14 @@ impl ControlForgeApp {
         appearance.text_color = preset.text.into();
         appearance.muted_text_color = preset.muted.into();
         appearance.background_opacity = preset.opacity;
+        appearance.mica_backdrop = preset.key == "win11";
         // Selecting a built-in preset restores its paired built-in background.
         appearance.background_image = None;
         self.save_appearance(cx);
+        if preset.key == "win11" {
+            self.notice =
+                Some("Windows 11 原生风已应用：浅色卡片 + 无壁纸；Mica 云母背景需重启生效（Win11 22H2+ 可见）".into());
+        }
     }
 
     fn apply_custom_theme(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -5354,10 +5365,14 @@ impl ControlForgeApp {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| {
-                format!(
-                    "内置默认背景：{}（{}）",
-                    active_preset.label, active_preset.bg_file
-                )
+                if active_preset.bg_file.is_empty() {
+                    format!("内置默认背景：无（{}：纯色 + Mica 云母）", active_preset.label)
+                } else {
+                    format!(
+                        "内置默认背景：{}（{}）",
+                        active_preset.label, active_preset.bg_file
+                    )
+                }
             });
         div()
             .flex()
@@ -5384,7 +5399,13 @@ impl ControlForgeApp {
                     .child(
                         div()
                             .grid()
-                            .grid_cols(if available >= 720. { 4 } else { 2 })
+                            .grid_cols(if available >= 900. {
+                                5
+                            } else if available >= 720. {
+                                4
+                            } else {
+                                2
+                            })
                             .gap_2()
                             .children(brand::THEME_PRESETS.iter().map(|preset| {
                                 let selected = !is_custom_theme
@@ -5421,6 +5442,8 @@ impl ControlForgeApp {
                                             .child(div().font_weight(FontWeight::SEMIBOLD).child(preset.label))
                                             .child(self.caption(if key == brand::DEFAULT_PRESET_KEY {
                                                 "默认 · 纯黑极简"
+                                            } else if preset.key == "win11" {
+                                                "浅色卡片 · 云母 · 无壁纸"
                                             } else if preset.bg_file == "bg_watermark.jpg" {
                                                 "暗纹水印背景"
                                             } else {
@@ -5653,9 +5676,13 @@ impl ControlForgeApp {
                 .into_any_element();
         }
 
+        // With Mica the base comes from the system backdrop; keep this layer
+        // transparent instead of painting an opaque fill over it.
         div()
             .size_full()
-            .bg(self.background_color())
+            .when(!self.config.appearance.mica_backdrop, |d| {
+                d.bg(self.background_color())
+            })
             .into_any_element()
     }
 
