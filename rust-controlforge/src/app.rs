@@ -46,7 +46,6 @@ enum Page {
     Cpu,
     Gpu,
     RyzenSmu,
-    FanCurve,
     Fan,
     Battery,
     Keyboard,
@@ -2629,20 +2628,7 @@ impl ControlForgeApp {
                             ),
                     ),
             )
-            .child(
-                self.panel()
-                    .flex_row()
-                    .flex_wrap()
-                    .justify_between()
-                    .items_center()
-                    .child(self.section_label(Icon::Curve, "自动风扇控制"))
-                    .child(self.step_button(
-                        "open-curve",
-                        "编辑风扇曲线",
-                        |this, cx| this.select_page(Page::FanCurve, cx),
-                        cx,
-                    )),
-            )
+            .child(self.fan_curve_section(available, cx))
     }
 
     fn run_hardware_action<F>(&mut self, label: &str, action: F, cx: &mut Context<Self>)
@@ -3227,7 +3213,7 @@ impl ControlForgeApp {
             )
     }
 
-    fn fan_curve_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn fan_curve_section(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let curve = if self.fan_curve_gpu_selected {
             self.config.fan.gpu_curve.clone()
         } else {
@@ -3256,10 +3242,14 @@ impl ControlForgeApp {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.page_title(
-                "风扇曲线编辑器",
-                "拖动圆点调整，双击圆点精确修改温度和转速。保存后用于自动风扇控制。",
-            ))
+            .child(
+                self.panel()
+                    .gap_2()
+                    .child(self.section_label(Icon::Curve, "风扇曲线"))
+                    .child(self.caption(
+                        "拖动圆点调整，双击圆点精确修改温度和转速。保存后用于自动风扇控制。",
+                    )),
+            )
             .child(
                 div()
                     .flex()
@@ -6283,7 +6273,6 @@ impl Render for ControlForgeApp {
             Page::Cpu => self.cpu_page(available, cx).into_any_element(),
             Page::Gpu => self.gpu_page(available, cx).into_any_element(),
             Page::RyzenSmu => self.ryzen_smu_page(available, cx).into_any_element(),
-            Page::FanCurve => self.fan_curve_page(available, cx).into_any_element(),
             Page::Fan => self.fan_page(available, cx).into_any_element(),
             Page::Battery => self.battery_page(available, cx).into_any_element(),
             Page::Keyboard => self.keyboard_page(available, cx).into_any_element(),

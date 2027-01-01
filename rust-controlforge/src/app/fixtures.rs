@@ -70,7 +70,6 @@ pub async fn render_fixtures(cx: &mut gpui::AsyncApp) {
             Page::Cpu,
             Page::Gpu,
             Page::Appearance,
-            Page::FanCurve,
             Page::Fan,
             Page::Keyboard,
             Page::Osd,
