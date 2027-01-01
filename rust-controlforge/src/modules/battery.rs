@@ -25,9 +25,9 @@ const NATIVE_STATE: u8 = 0x32;
 const NORMAL_STATES: [u8; 8] = [0x01, 0x02, 0x04, 0x05, 0x10, 0x11, 0x12, 0x20];
 
 /// EC XRAM addresses used by the analyzed BM5235 profile.
-const READ_ADDRESSES: [u16; 20] = [
+const READ_ADDRESSES: [u16; 21] = [
     0x8150, 0x8151, 0x8152, 0x8153, 0x8154, 0x8370, 0x837C, 0x837D, 0x8394, 0x8395, 0x83A0, 0x83A1,
-    0x83A2, 0x83C0, 0x8410, 0x8411, 0x8412, 0x8413, 0x8460, 0x847C,
+    0x83A2, 0x83C0, 0x83C1, 0x8410, 0x8411, 0x8412, 0x8413, 0x8460, 0x847C,
 ];
 
 static PORTS: Mutex<Option<crate::modules::fan_control::RawPortSession>> = Mutex::new(None);
@@ -86,6 +86,30 @@ impl BatteryStatus {
         } else {
             format!("未知模式 0x{:02X}", self.mode)
         }
+    }
+}
+
+/// 网络唤醒开关状态（EC 0x83C1 bit 4）。
+#[derive(Clone, Debug, Default)]
+pub struct PowerFlagStatus {
+    pub version: [u8; 4],
+    pub raw: u8,
+    pub bit4: bool,
+    pub mailbox_command: u8,
+    pub writable_version: bool,
+}
+
+impl PowerFlagStatus {
+    pub fn version_text(&self) -> String {
+        format!("{:02X}.{:02X}", self.version[0], self.version[1])
+    }
+
+    pub fn raw_hex(&self) -> String {
+        format!("{:02X}", self.raw)
+    }
+
+    pub fn bit4_value(&self) -> u8 {
+        u8::from(self.bit4)
     }
 }
 
@@ -267,6 +291,19 @@ impl<'a> Ec<'a> {
         self.transact(0x93, &[(address >> 8) as u8, address as u8, value], false)
             .map(|_| ())
     }
+
+    /// 网络唤醒标志专用写入白名单：F0/03 置位、F0/04 清位、0xF0 触发。
+    fn mailbox_write_flag(&mut self, address: u16, value: u8) -> Result<(), String> {
+        let fixed = matches!(
+            (address, value),
+            (0x8151, 0x03) | (0x8151, 0x04) | (0x8150, 0xF0)
+        );
+        if !fixed {
+            return Err("网络唤醒标志写入不在已分析的白名单内，已拒绝".into());
+        }
+        self.transact(0x93, &[(address >> 8) as u8, address as u8, value], false)
+            .map(|_| ())
+    }
 }
 
 fn with_ec<T>(operation: impl FnOnce(&mut Ec<'_>) -> Result<T, String>) -> Result<T, String> {
@@ -384,14 +421,19 @@ fn validate(
     Ok(())
 }
 
-fn guard_start(snapshot: &EcSnapshot, os: &OsPower, high: u8) -> Result<(), String> {
+fn guard_start(
+    snapshot: &EcSnapshot,
+    os: &OsPower,
+    high: u8,
+    allow_initial_discharge: bool,
+) -> Result<(), String> {
     validate(snapshot, os, true, &[0, 2, NATIVE_MODE])?;
     let os_soc = os
         .soc
         .ok_or_else(|| "系统电量读数未知".to_owned())?;
-    if snapshot.soc >= high || os_soc >= high {
+    if !allow_initial_discharge && (snapshot.soc >= high || os_soc >= high) {
         return Err(format!(
-            "初始化时电量需低于上限 {high}%（当前 EC {}% / 系统 {os_soc}%），以避免固件执行初始放电；未发送启用命令",
+            "默认要求电量低于上限 {high}%（当前 EC {}% / 系统 {os_soc}%），以避免固件执行初始放电；如确需高电量初始化，请勾选「允许高电量初始化放电」后重试。未发送启用命令",
             snapshot.soc
         ));
     }
@@ -539,8 +581,14 @@ pub fn disable_native() -> Result<BatteryStatus, String> {
 }
 
 /// Enable the firmware-native charge thresholds (explicit user action only).
-/// Requires supported EC version, AC power and SOC strictly below `high`.
-pub fn enable_native(low: u8, high: u8) -> Result<BatteryStatus, String> {
+/// Requires supported EC version and AC power. When `allow_initial_discharge`
+/// is false (default), SOC must be strictly below `high` to avoid the firmware's
+/// initial discharge phase; enabling it is an explicit opt-in from the UI.
+pub fn enable_native(
+    low: u8,
+    high: u8,
+    allow_initial_discharge: bool,
+) -> Result<BatteryStatus, String> {
     if !thresholds_valid(low, high) {
         return Err("阈值需满足 0 < 低阈值 < 高阈值 <= 100".into());
     }
@@ -569,16 +617,16 @@ pub fn enable_native(low: u8, high: u8) -> Result<BatteryStatus, String> {
         {
             return Ok(status_from(&snap, Some(os)));
         }
-        guard_start(&snap, &os, high)?;
+        guard_start(&snap, &os, high, allow_initial_discharge)?;
         if snap.mode != 0 {
             snap = disable_native_inner(ec)?;
             validate(&snap, &os, true, &[0, 2, NATIVE_MODE])?;
         } else {
             snap = wait_normal(ec, false)?;
         }
-        guard_start(&snap, &os, high)?;
+        guard_start(&snap, &os, high, allow_initial_discharge)?;
         snap = prepare_native_state(ec, snap)?;
-        guard_start(&snap, &os, high)?;
+        guard_start(&snap, &os, high, allow_initial_discharge)?;
 
         // Data first, subcommand second, main trigger command last.
         check_mailbox(ec, 0)?;
@@ -593,7 +641,7 @@ pub fn enable_native(low: u8, high: u8) -> Result<BatteryStatus, String> {
         ec.mailbox_write(0x8151, 0x0D)?;
         // Recheck SOC after parameter preparation before allowing initialization.
         let latest = snapshot(ec)?;
-        guard_start(&latest, &os, high)?;
+        guard_start(&latest, &os, high, allow_initial_discharge)?;
         check_mailbox(ec, 0)?;
         ec.mailbox_write(0x8150, 0x10)?;
         let after = finish_command(ec, NATIVE_MODE)?;
@@ -602,6 +650,91 @@ pub fn enable_native(low: u8, high: u8) -> Result<BatteryStatus, String> {
             return Err("原生阈值未读回预期值；请在进一步操作前重新读取状态".into());
         }
         Ok(status_from(&after, Some(os)))
+    })
+}
+
+fn flag_version_writable(version: &[u8; 4]) -> bool {
+    matches!(
+        (version[0], version[1], version[2], version[3]),
+        (0x00, 0x1F, 0, 0) | (0x00, 0x23, 0, 0) | (0x00, 0x28, 0, 0)
+    )
+}
+
+fn flag_snapshot(ec: &mut Ec<'_>) -> Result<PowerFlagStatus, String> {
+    let version = [
+        ec.read(0x8410)?,
+        ec.read(0x8411)?,
+        ec.read(0x8412)?,
+        ec.read(0x8413)?,
+    ];
+    let raw = ec.read(0x83C1)?;
+    let mailbox_command = ec.read(0x8150)?;
+    Ok(PowerFlagStatus {
+        version,
+        raw,
+        bit4: raw & 0x10 != 0,
+        mailbox_command,
+        writable_version: flag_version_writable(&version),
+    })
+}
+
+/// Read the EC wake-on-LAN flag (0x83C1 bit 4) using only 0x92 read transactions.
+pub fn read_power_flag() -> Result<PowerFlagStatus, String> {
+    with_ec(|ec| flag_snapshot(ec))
+}
+
+/// Set or clear the EC wake-on-LAN flag through the firmware F0/03 (set) and
+/// F0/04 (clear) mailbox commands; F0/03 and F0/04 are verified only on EC
+/// 00.1F / 00.23 / 00.28. No whole-byte XDATA write is used.
+pub fn set_power_flag(enable: bool) -> Result<PowerFlagStatus, String> {
+    with_ec(|ec| {
+        let before = flag_snapshot(ec)?;
+        if !before.writable_version {
+            return Err(format!(
+                "EC 版本 {}（原始字节 {}）尚未核对该标志命令，仅允许读取",
+                before.version_text(),
+                before
+                    .version
+                    .iter()
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        if before.mailbox_command != 0 {
+            return Err("固件邮箱正忙；未提交网络唤醒标志命令".into());
+        }
+        if before.bit4 == enable {
+            // 与参考实现一致：用一次新鲜读取确认，而不是仅信任界面上的旧值。
+            let after = flag_snapshot(ec)?;
+            if after.bit4 == enable {
+                return Ok(after);
+            }
+        }
+        let subcommand = if enable { 0x03 } else { 0x04 };
+        ec.mailbox_write_flag(0x8151, subcommand)?;
+        if ec.read(0x8150)? != 0 || ec.read(0x8151)? != subcommand {
+            return Err("标志邮箱在提交前发生变化；未发送触发命令".into());
+        }
+        ec.mailbox_write_flag(0x8150, 0xF0)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while ec.read(0x8150)? != 0 {
+            if Instant::now() >= deadline {
+                ec.poisoned = true;
+                return Err("网络唤醒标志邮箱超时；不会自动重试，请重启程序".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if ec.read(0x8152)? != 0x55 {
+            ec.poisoned = true;
+            return Err("网络唤醒标志邮箱结果不匹配；再次写入前请先读取状态".into());
+        }
+        let after = flag_snapshot(ec)?;
+        if after.bit4 != enable {
+            ec.poisoned = true;
+            return Err("网络唤醒标志回读不一致；不会自动重试".into());
+        }
+        Ok(after)
     })
 }
 
@@ -681,5 +814,54 @@ mod tests {
         };
         assert!(!residual.native_state_clean());
         assert!(residual.normal_policy_active());
+    }
+
+    #[test]
+    fn flag_write_whitelist_matches_verified_firmware() {
+        assert!(flag_version_writable(&[0x00, 0x1F, 0, 0]));
+        assert!(flag_version_writable(&[0x00, 0x23, 0, 0]));
+        assert!(flag_version_writable(&[0x00, 0x28, 0, 0]));
+        assert!(!flag_version_writable(&[0x00, 0x24, 0, 0]));
+        assert!(!flag_version_writable(&[0x00, 0x28, 1, 0]));
+    }
+
+    #[test]
+    fn high_soc_requires_explicit_initial_discharge_opt_in() {
+        let snapshot = EcSnapshot {
+            version: [0, 0x28, 0, 0],
+            soc: 90,
+            ac: true,
+            battery_present: true,
+            charging: true,
+            discharging: false,
+            mode: 0,
+            state: 0x02,
+            mailbox_command: 0,
+            mailbox_result: 0,
+            requested_current_zero: false,
+            native_substate: 0,
+            native_high: 0,
+            native_low: 0,
+            raw_8394: 0,
+            raw_8395: 0,
+        };
+        let os = OsPower {
+            ac: true,
+            soc: Some(90),
+            battery_present: true,
+        };
+        assert!(guard_start(&snapshot, &os, 80, true).is_ok());
+        let error = guard_start(&snapshot, &os, 80, false).unwrap_err();
+        assert!(error.contains("允许高电量初始化放电"));
+        // 低电量时默认分支仍允许。
+        let low = EcSnapshot {
+            soc: 60,
+            ..snapshot.clone()
+        };
+        let low_os = OsPower {
+            soc: Some(60),
+            ..os
+        };
+        assert!(guard_start(&low, &low_os, 80, false).is_ok());
     }
 }

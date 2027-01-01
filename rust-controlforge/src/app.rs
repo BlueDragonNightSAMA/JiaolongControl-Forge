@@ -48,6 +48,7 @@ enum Page {
     RyzenSmu,
     FanCurve,
     Fan,
+    Battery,
     Keyboard,
     Osd,
     General,
@@ -755,8 +756,11 @@ pub struct ControlForgeApp {
     battery: Option<crate::modules::battery::BatteryStatus>,
     battery_low: u8,
     battery_high: u8,
+    battery_allow_initial_discharge: bool,
     battery_message: String,
     battery_busy: bool,
+    power_flag: Option<crate::modules::battery::PowerFlagStatus>,
+    flag_message: String,
 }
 
 impl Drop for ControlForgeApp {
@@ -868,8 +872,11 @@ impl ControlForgeApp {
             battery: None,
             battery_low: 60,
             battery_high: 80,
+            battery_allow_initial_discharge: false,
             battery_message: "尚未读取 EC 电池状态；点击「读取 EC 状态」仅执行只读事务。".into(),
             battery_busy: false,
+            power_flag: None,
+            flag_message: "bit 4 尚未读取；点击「读取当前值」查询 EC 0x83C1。".into(),
         };
         app.cpu_draft = app.config.cpu.clone();
         if app.config.smu.curve_optimizer_per_core.len() < app.smu_core_count {
@@ -5549,17 +5556,26 @@ impl ControlForgeApp {
         }
         let low = self.battery_low;
         let high = self.battery_high;
+        let allow_initial_discharge = self.battery_allow_initial_discharge;
         if low == 0 || low >= high || high > 100 {
             self.battery_message = "阈值需满足 0 < 低阈值 < 高阈值 <= 100".into();
             cx.notify();
             return;
         }
         self.battery_busy = true;
-        self.battery_message = format!("正在写入原生充电阈值 {low}-{high}%…");
+        self.battery_message = if allow_initial_discharge {
+            format!("正在写入原生充电阈值 {low}-{high}%（允许高电量初始化放电）…")
+        } else {
+            format!("正在写入原生充电阈值 {low}-{high}%…")
+        };
         cx.notify();
         let (sender, receiver) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(crate::modules::battery::enable_native(low, high));
+            let _ = sender.send(crate::modules::battery::enable_native(
+                low,
+                high,
+                allow_initial_discharge,
+            ));
         });
         cx.spawn(async move |this, cx| {
             let result = receiver
@@ -5611,6 +5627,88 @@ impl ControlForgeApp {
                         this.battery = Some(status);
                     }
                     Err(error) => this.battery_message = format!("恢复失败：{error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn read_power_flag(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.flag_message = "正在读取 EC 0x83C1（只读 0x92 事务）…".into();
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::battery::read_power_flag());
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("网络唤醒标志读取任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match result {
+                    Ok(status) => {
+                        this.flag_message = format!(
+                            "读取 EC 0x83C1 = 0x{}，bit 4 = {}（EC {}）",
+                            status.raw_hex(),
+                            status.bit4_value(),
+                            status.version_text()
+                        );
+                        this.power_flag = Some(status);
+                    }
+                    Err(error) => {
+                        this.power_flag = None;
+                        this.flag_message = format!("读取失败：{error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_power_flag(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.flag_message = format!(
+            "正在{}网络唤醒（只修改 0x83C1 bit 4 并回读确认）…",
+            if enable { "开启" } else { "关闭" }
+        );
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::battery::set_power_flag(enable));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("网络唤醒标志写入任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match result {
+                    Ok(status) => {
+                        this.flag_message = format!(
+                            "EC bit 4 已设为 {}，并回读确认（0x83C1 = 0x{}）",
+                            status.bit4_value(),
+                            status.raw_hex()
+                        );
+                        this.power_flag = Some(status);
+                    }
+                    Err(error) => {
+                        // 与参考实现一致：失败后旧快照不能证明当前状态，要求重新读取。
+                        this.power_flag = None;
+                        this.flag_message = format!(
+                            "{}失败：{error}；请点击「读取当前值」核对实际标志",
+                            if enable { "开启网络唤醒" } else { "关闭网络唤醒" }
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -6187,6 +6285,7 @@ impl Render for ControlForgeApp {
             Page::RyzenSmu => self.ryzen_smu_page(available, cx).into_any_element(),
             Page::FanCurve => self.fan_curve_page(available, cx).into_any_element(),
             Page::Fan => self.fan_page(available, cx).into_any_element(),
+            Page::Battery => self.battery_page(available, cx).into_any_element(),
             Page::Keyboard => self.keyboard_page(available, cx).into_any_element(),
             Page::Osd => self.osd_page(available, cx).into_any_element(),
             Page::General => self.general_page(available, cx).into_any_element(),

@@ -263,6 +263,7 @@ impl ControlForgeApp {
             (Page::RyzenSmu, Icon::Chip, "Ryzen SMU"),
             (Page::FanCurve, Icon::Curve, "风扇曲线"),
             (Page::Fan, Icon::Fan, "风扇"),
+            (Page::Battery, Icon::Bolt, "电池阈值"),
             (Page::Keyboard, Icon::Keys, "键盘"),
             (Page::Osd, Icon::Display, "OSD"),
             (Page::General, Icon::Controls, "常规设置"),
@@ -276,6 +277,7 @@ impl ControlForgeApp {
                     Page::Gpu => "GPU",
                     Page::RyzenSmu => "SMU",
                     Page::FanCurve => "曲线",
+                    Page::Battery => "电池",
                     Page::General => "常规",
                     _ => title,
                 }
@@ -882,14 +884,28 @@ impl ControlForgeApp {
                 )
                 .child(system);
         }
-        root = root.child(self.battery_panel(cx));
         root.into_any_element()
+    }
+
+    pub(super) fn battery_page(&mut self, _available: f32, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.page_title(
+                "电池充电阈值",
+                "宝龙达 BM5235 / IT5570（EC 00.28/00.24/00.23/00.1F）。读取仅使用 0x92 只读事务；写入 EC 需管理员权限、接通电源并由你手动确认。",
+            ))
+            .child(self.battery_panel(cx))
+            .child(self.power_flag_panel(cx))
+            .child(self.caption("就绪。阈值提交并回读确认后即可关闭窗口；原生阈值由 EC 固件维持，退出程序后仍生效。"))
     }
 
     pub(super) fn battery_panel(&self, cx: &mut Context<Self>) -> Div {
         let status = self.battery.as_ref();
         let supported = status.is_some_and(|value| value.supported);
         let ready = supported && !self.battery_busy;
+        let allow_discharge = self.battery_allow_initial_discharge;
         let status_body = match status {
             Some(value) => {
                 let items = vec![
@@ -974,9 +990,53 @@ impl ControlForgeApp {
                     ),
             )
             .child(self.caption(
-                "仅适用于宝龙达 BM5235 / IT5570（EC 00.28/00.24/00.23/00.1F）。原生阈值会写入 EC 邮箱，启用后由 EC 固件维持且退出程序仍生效；请接通电源并在电量低于上限时操作。",
+                "原生阈值会写入 EC 邮箱，启用后由 EC 固件维持且退出程序仍生效；请接通电源并在电量低于上限时操作。",
             ))
             .child(status_body)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.caption("预设"))
+                    .child(self.step_button(
+                        "battery-preset-60-80",
+                        "日常 60 / 80",
+                        |this, cx| {
+                            if !this.battery_busy {
+                                this.battery_low = 60;
+                                this.battery_high = 80;
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.step_button(
+                        "battery-preset-50-70",
+                        "长期插电 50 / 70",
+                        |this, cx| {
+                            if !this.battery_busy {
+                                this.battery_low = 50;
+                                this.battery_high = 70;
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.step_button(
+                        "battery-preset-40-95",
+                        "出行 40 / 95",
+                        |this, cx| {
+                            if !this.battery_busy {
+                                this.battery_low = 40;
+                                this.battery_high = 95;
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    )),
+            )
             .child(
                 div()
                     .flex()
@@ -1010,6 +1070,52 @@ impl ControlForgeApp {
                         cx,
                     )),
             )
+            .child(
+                div()
+                    .id("battery-allow-initial-discharge")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(!self.battery_busy, |d| {
+                        d.cursor_pointer().hover(|d| d.opacity(0.86))
+                    })
+                    .when(self.battery_busy, |d| d.opacity(0.55))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.battery_busy {
+                            return;
+                        }
+                        this.battery_allow_initial_discharge =
+                            !this.battery_allow_initial_discharge;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(if allow_discharge {
+                                self.accent_color()
+                            } else {
+                                self.sidebar_color()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(self.on_accent())
+                            .text_xs()
+                            .child(if allow_discharge { "✓" } else { "" }),
+                    )
+                    .child(div().child("允许高电量初始化放电（默认关闭）"))
+                    .child(
+                        div()
+                            .text_color(self.accent_color())
+                            .child(if allow_discharge { "已允许" } else { "关闭" }),
+                    ),
+            )
+            .child(self.caption(
+                "注意需在低负载下开启，高负载下可能欠电关机；开启后插电时会先消耗电池。默认要求当前电量低于高阈值。",
+            ))
             .child(
                 div()
                     .flex()
@@ -1057,6 +1163,105 @@ impl ControlForgeApp {
                     ),
             )
             .child(self.caption(self.battery_message.clone()))
+    }
+
+    pub(super) fn power_flag_panel(&self, cx: &mut Context<Self>) -> Div {
+        let status = self.power_flag.as_ref();
+        let writable = status.is_some_and(|value| value.writable_version) && !self.battery_busy;
+        let read_enabled = !self.battery_busy;
+        let status_line = match status {
+            Some(flag) => format!(
+                "bit 4 = {}  ·  0x83C1 = 0x{}",
+                flag.bit4_value(),
+                flag.raw_hex()
+            ),
+            None => "bit 4 尚未读取".into(),
+        };
+        let detail = match status {
+            Some(flag) => format!(
+                "EC {} · {} · 显示为最近快照",
+                flag.version_text(),
+                if flag.writable_version {
+                    "已核对 F0/03 与 F0/04 写入命令"
+                } else {
+                    "未核对该版本写入命令，仅允许读取"
+                }
+            ),
+            None => "开启后永久生效，不需要请关闭".into(),
+        };
+        let action_button = |id: &'static str,
+                             label: &'static str,
+                             enabled: bool,
+                             enabled_bg: bool,
+                             cx: &mut Context<Self>,
+                             handler: fn(&mut ControlForgeApp, &mut Context<ControlForgeApp>)| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded(px(9.))
+                .when(enabled_bg, |d| {
+                    d.bg(self.accent_color()).text_color(self.on_accent())
+                })
+                .when(!enabled_bg, |d| {
+                    d.bg(self.sidebar_color())
+                        .border_1()
+                        .border_color(self.border_color())
+                })
+                .when(enabled, |d| {
+                    d.cursor_pointer().hover(|d| d.opacity(0.88))
+                })
+                .when(!enabled, |d| d.opacity(0.45))
+                .when(enabled, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
+                })
+                .child(label)
+        };
+        self.panel()
+            .gap_3()
+            .child(self.section_label(Icon::Bolt, "网络唤醒开关"))
+            .child(
+                div()
+                    .text_color(self.accent_color())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(status_line),
+            )
+            .child(self.caption(detail))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(action_button(
+                        "flag-read",
+                        "读取当前值",
+                        read_enabled,
+                        false,
+                        cx,
+                        |this, cx| this.read_power_flag(cx),
+                    ))
+                    .child(action_button(
+                        "flag-off",
+                        "关闭网络唤醒",
+                        writable,
+                        false,
+                        cx,
+                        |this, cx| this.apply_power_flag(false, cx),
+                    ))
+                    .child(action_button(
+                        "flag-on",
+                        "开启网络唤醒",
+                        writable,
+                        false,
+                        cx,
+                        |this, cx| this.apply_power_flag(true, cx),
+                    )),
+            )
+            .child(self.caption(
+                "执行该关机清位分支。只修改 bit 4，设置后回读确认；bit4=1 代表已开启网络唤醒，bit4=0 代表未开启网络唤醒。",
+            ))
+            .child(self.caption(self.flag_message.clone()))
     }
 
     fn wave(&self) -> impl IntoElement {
