@@ -1410,6 +1410,41 @@ impl ControlForgeApp {
                                     }),
                                 ),
                         )
+                        // 一键应用 Windows 11 原生风：浅色卡片 + 无壁纸 + Mica。
+                        .child(
+                            self.cell()
+                                .id("apply-win11-fluent")
+                                .cursor_pointer()
+                                .hover(|d| d.bg(self.tinted()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_theme_preset("win11", cx)
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div().size(px(8.)).rounded_full().bg(rgb(0x0067C0)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child("Windows 11 原生风（一键应用）"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(self.muted_text_color())
+                                                        .child("浅色卡片 + 发丝描边 + Mica 云母背景；云母需重启生效（Win11 22H2+）"),
+                                                ),
+                                        ),
+                                ),
+                        )
                         .child(
                             div()
                                 .grid()
