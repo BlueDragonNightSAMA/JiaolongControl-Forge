@@ -15,7 +15,28 @@ pub struct AppConfig {
     pub smu: SmuConfig,
     pub osd: OsdConfig,
     pub startup: StartupConfig,
+    #[serde(default)]
+    pub tray: TrayConfig,
     pub debug_logging: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrayConfig {
+    /// 托盘右键菜单启用的可选条目：performance_mode / max_fan / autostart。
+    /// 未列出的条目不会出现在菜单中；显示主窗口、设备信息与退出始终保留。
+    pub menu_items: Vec<String>,
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self {
+            menu_items: ["performance_mode", "max_fan", "autostart"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,6 +396,7 @@ impl Default for AppConfig {
             smu: SmuConfig::default(),
             osd: OsdConfig::default(),
             startup: StartupConfig::default(),
+            tray: TrayConfig::default(),
             debug_logging: false,
         }
     }

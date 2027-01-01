@@ -2,6 +2,7 @@ mod brand;
 mod limits;
 mod logo_vector;
 mod sections;
+mod theme;
 mod ui;
 use crate::config::{AppConfig, CpuConfig, CpuProfile, FanPoint, PerformanceMode};
 use crate::modules::system_info::{
@@ -683,6 +684,7 @@ pub struct ControlForgeApp {
     chart_hover: Option<f32>,
     window_bounds_subscription: Option<Subscription>,
     config: AppConfig,
+    theme_packs: Vec<theme::ThemePack>,
     cpu_draft: CpuConfig,
     extreme_performance: bool,
     notice: Option<String>,
@@ -765,6 +767,9 @@ impl ControlForgeApp {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>, mode_override: Option<bool>) -> Self {
         let mut config = AppConfig::load();
         config.startup.auto_start = crate::modules::autostart::is_enabled();
+        crate::modules::tray::set_menu_options(&config.tray.menu_items);
+        theme::ensure_theme_template();
+        let theme_packs = theme::load_theme_packs();
         let extreme_performance =
             mode_override.unwrap_or(config.performance_mode == PerformanceMode::Extreme);
         let gpu_device_index = config.gpu.selected_device_index;
@@ -783,6 +788,7 @@ impl ControlForgeApp {
             chart_hover: None,
             window_bounds_subscription: None,
             config,
+            theme_packs,
             cpu_draft: CpuConfig::default(),
             extreme_performance,
             notice: None,
@@ -2115,6 +2121,11 @@ impl ControlForgeApp {
                                 this.telemetry = Some(telemetry);
                                 this.telemetry_message =
                                     "实时采样中 · 温度曲线约每 0.5 秒记录一次".into();
+                                crate::modules::tray::update_snapshot(tray_snapshot_from(
+                                    this.telemetry.as_ref(),
+                                    this.extreme_performance,
+                                    this.config.startup.auto_start,
+                                ));
                             }
                             Err(error) => this.telemetry_message = error,
                         }
@@ -4900,6 +4911,33 @@ impl ControlForgeApp {
         self.save_appearance(cx);
     }
 
+    fn apply_custom_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(pack) = self.theme_packs.iter().find(|pack| pack.id == id).cloned() else {
+            self.notice = Some(format!("未找到主题包：{id}"));
+            cx.notify();
+            return;
+        };
+        let appearance = &mut self.config.appearance;
+        appearance.theme = "custom".into();
+        appearance.preset = format!("custom:{}", pack.id);
+        appearance.accent_color = pack.accent_color;
+        appearance.background_color = pack.background_color;
+        appearance.sidebar_color = pack.sidebar_color;
+        appearance.panel_color = pack.panel_color;
+        appearance.text_color = pack.text_color;
+        appearance.muted_text_color = pack.muted_text_color;
+        appearance.background_opacity = pack.background_opacity;
+        appearance.background_image = pack.background_image;
+        self.save_appearance(cx);
+    }
+
+    fn reload_theme_packs(&mut self, cx: &mut Context<Self>) {
+        theme::ensure_theme_template();
+        self.theme_packs = theme::load_theme_packs();
+        self.notice = Some(format!("已加载 {} 个自定义主题包", self.theme_packs.len()));
+        cx.notify();
+    }
+
     fn open_smu_input(
         &mut self,
         target: SmuInputTarget,
@@ -5428,6 +5466,12 @@ impl ControlForgeApp {
                     self.gpu_telemetry_history.clear();
                     self.telemetry_message =
                         "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
+                    crate::modules::tray::update_snapshot(crate::modules::tray::TraySnapshot {
+                        online: false,
+                        extreme: true,
+                        autostart_enabled: self.config.startup.auto_start,
+                        ..Default::default()
+                    });
                     crate::modules::keyboard_hook::set_monitoring(false);
                     crate::modules::keyboard_hook::set_volume_suppression(false);
                 } else {
@@ -5499,7 +5543,9 @@ impl ControlForgeApp {
     fn appearance_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let appearance = &self.config.appearance;
         let active_preset = brand::preset_by_key(&appearance.preset);
+        let theme_packs = self.theme_packs.clone();
         let is_custom_bg = appearance.background_image.is_some();
+        let is_custom_theme = appearance.preset.starts_with("custom:");
         let image = appearance
             .background_image
             .as_ref()
@@ -5538,7 +5584,9 @@ impl ControlForgeApp {
                             .grid_cols(if available >= 720. { 4 } else { 2 })
                             .gap_2()
                             .children(brand::THEME_PRESETS.iter().map(|preset| {
-                                let selected = active_preset.key == preset.key && !is_custom_bg;
+                                let selected = !is_custom_theme
+                                    && active_preset.key == preset.key
+                                    && !is_custom_bg;
                                 let key = preset.key;
                                 let swatch = parse_hex(preset.accent);
                                 div()
@@ -5598,6 +5646,89 @@ impl ControlForgeApp {
                             .child(self.color_button("面板色", 3, cx))
                             .child(self.color_button("文字色", 4, cx)),
                     ),
+            )
+            .child(
+                self.panel()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(self.section_label(Icon::Color, "自定义主题包"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(self.step_button(
+                                        "appearance-theme-pack-open",
+                                        "打开主题文件夹",
+                                        |_this, _cx| theme::open_themes_dir(),
+                                        cx,
+                                    ))
+                                    .child(self.step_button(
+                                        "appearance-theme-pack-refresh",
+                                        "刷新主题包",
+                                        |this, cx| this.reload_theme_packs(cx),
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(if theme_packs.is_empty() {
+                        self.caption(format!(
+                            "未找到主题包：在 {} 下新建 <id>/theme.json 后点击刷新。",
+                            theme::themes_dir_display()
+                        ))
+                    } else {
+                        div()
+                            .grid()
+                            .grid_cols(if available >= 720. { 4 } else { 2 })
+                            .gap_2()
+                            .children(theme_packs.into_iter().map(|pack| {
+                                let selected = appearance.preset
+                                    == format!("custom:{}", pack.id)
+                                    && !is_custom_bg;
+                                let swatch = parse_hex(&pack.accent_color);
+                                let pack_id = pack.id.clone();
+                                div()
+                                    .id(format!("appearance-theme-pack-{}", pack.id))
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .border_1()
+                                    .border_color(if selected {
+                                        swatch
+                                    } else {
+                                        self.border_color()
+                                    })
+                                    .bg(if selected {
+                                        self.tinted()
+                                    } else {
+                                        self.sidebar_color()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(self.tinted()))
+                                    .child(div().size(px(14.)).rounded_full().bg(swatch))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(pack.name.clone()),
+                                            )
+                                            .child(self.caption(format!("自定义主题包 · {}", pack.id))),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_custom_theme(&pack_id, cx)
+                                    }))
+                            }))
+                    }),
             )
             .child(
                 self.panel()
@@ -6906,6 +7037,32 @@ fn format_performance_mode(value: Option<u8>) -> String {
         Some(2) => "静音".into(),
         Some(_) => "未知".into(),
         None => "—".into(),
+    }
+}
+
+fn tray_snapshot_from(
+    telemetry: Option<&TelemetrySnapshot>,
+    extreme: bool,
+    autostart_enabled: bool,
+) -> crate::modules::tray::TraySnapshot {
+    let Some(telemetry) = telemetry else {
+        return crate::modules::tray::TraySnapshot {
+            extreme,
+            autostart_enabled,
+            ..Default::default()
+        };
+    };
+    crate::modules::tray::TraySnapshot {
+        online: true,
+        extreme,
+        performance_mode: telemetry.performance_mode,
+        cpu_temp_c: telemetry.cpu_temperature_c,
+        cpu_power_w: telemetry.cpu_package_power_watts,
+        gpu_temp_c: telemetry.gpu_temperature_c,
+        gpu_power_w: telemetry.gpu_power_watts,
+        fan_rpm: telemetry.cpu_fan_rpm.or(telemetry.gpu_fan_rpm),
+        max_fan_enabled: telemetry.max_fan_enabled,
+        autostart_enabled,
     }
 }
 
