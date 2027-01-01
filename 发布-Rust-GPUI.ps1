@@ -48,7 +48,7 @@ $themesSrc = Join-Path $PSScriptRoot "themes"
 if (Test-Path -LiteralPath $themesSrc) {
     $themesOut = Join-Path $Output "config\themes"
     New-Item -ItemType Directory -Path $themesOut | Out-Null
-    Copy-Item -LiteralPath $themesSrc -Destination $themesOut -Recurse -Force
+    Copy-Item -Path (Join-Path $themesSrc "*") -Destination $themesOut -Recurse -Force
 }
 
 $usage = @(
