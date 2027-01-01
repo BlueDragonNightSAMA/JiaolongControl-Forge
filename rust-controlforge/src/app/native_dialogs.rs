@@ -6,7 +6,12 @@
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::c_void;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, SetForegroundWindow, SetWindowPos, ShowWindow, GA_ROOT, HWND_NOTOPMOST,
+        HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW,
+    };
 
     // 严格的 Win32 x64 结构体布局；单测断言 size_of 与关键字段偏移，
     // 避免类似 GetBLDPortVal 缓冲越界的问题。
@@ -60,11 +65,49 @@ mod windows_impl {
 
     const CC_RGBINIT: u32 = 0x0000_0001;
     const CC_FULLOPEN: u32 = 0x0000_0002;
+    const CC_ENABLEHOOK: u32 = 0x0000_0010;
     const OFN_HIDEREADONLY: u32 = 0x0000_0004;
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_EXPLORER: u32 = 0x0008_0000;
+    const OFN_ENABLEHOOK: u32 = 0x0000_0020;
     const OFN_ENABLESIZING: u32 = 0x0080_0000;
+    const WM_INITDIALOG: u32 = 0x0110;
+
+    /// 对话框运行在后台线程，而 owner 属于 GPUI 主线程；跨线程模态下
+    /// 系统不会自动把对话框带到前台，主窗口又被禁用，用户会看到“卡死”。
+    /// 在 WM_INITDIALOG 里把对话框顶层窗口强制带到前台解决该问题。
+    unsafe extern "system" fn foreground_hook(
+        hdlg: HWND,
+        msg: u32,
+        _wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> BOOL {
+        if msg == WM_INITDIALOG {
+            let root = GetAncestor(hdlg, GA_ROOT);
+            let _ = ShowWindow(root, SW_SHOW);
+            let _ = SetWindowPos(
+                root,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = SetWindowPos(
+                root,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = SetForegroundWindow(root);
+        }
+        BOOL(0)
+    }
 
     struct ComApartment(bool);
 
@@ -116,9 +159,9 @@ mod windows_impl {
             h_instance: 0,
             rgb_result: rgb,
             lp_cust_colors: custom.as_mut_ptr(),
-            flags: CC_RGBINIT | CC_FULLOPEN,
+            flags: CC_RGBINIT | CC_FULLOPEN | CC_ENABLEHOOK,
             l_cust_data: 0,
-            lpfn_hook: 0,
+            lpfn_hook: foreground_hook as usize as isize,
             lp_template_name: std::ptr::null(),
         };
         let ok = unsafe { ChooseColorW(&mut dialog) != 0 };
@@ -140,6 +183,7 @@ mod windows_impl {
              *.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0\
              All files (*.*)\0*.*\0\0",
         );
+        let title = wide("选择背景图片或 GIF");
         let mut file = vec![0u16; 32_768];
         let mut dialog = OpenFileNameW {
             l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
@@ -154,9 +198,10 @@ mod windows_impl {
             lpstr_file_title: std::ptr::null_mut(),
             n_max_file_title: 0,
             lpstr_initial_dir: std::ptr::null(),
-            lpstr_title: std::ptr::null(),
+            lpstr_title: title.as_ptr(),
             flags: OFN_EXPLORER
                 | OFN_ENABLESIZING
+                | OFN_ENABLEHOOK
                 | OFN_HIDEREADONLY
                 | OFN_PATHMUSTEXIST
                 | OFN_FILEMUSTEXIST,
@@ -164,7 +209,7 @@ mod windows_impl {
             n_file_extension: 0,
             lpstr_def_ext: std::ptr::null(),
             l_cust_data: 0,
-            lpfn_hook: 0,
+            lpfn_hook: foreground_hook as usize as isize,
             lp_template_name: std::ptr::null(),
             pv_reserved: std::ptr::null_mut(),
             dw_reserved: 0,
