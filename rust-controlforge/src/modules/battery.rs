@@ -445,18 +445,18 @@ fn wait_normal(ec: &mut Ec<'_>, require_clean: bool) -> Result<EcSnapshot, Strin
     }
 }
 
-fn prepare_native_state(ec: &mut Ec<'_>, snapshot: EcSnapshot) -> Result<EcSnapshot, String> {
-    if snapshot.native_state_clean() {
-        return Ok(snapshot);
+fn prepare_native_state(ec: &mut Ec<'_>, current: EcSnapshot) -> Result<EcSnapshot, String> {
+    if current.native_state_clean() {
+        return Ok(current);
     }
-    if !snapshot.normal_policy_active() || !matches!(snapshot.native_substate, 0 | 1 | 2 | 3) {
+    if !current.normal_policy_active() || !matches!(current.native_substate, 0 | 1 | 2 | 3) {
         return Err(format!(
             "无法识别的残留原生状态（{}）；未发送准备命令",
-            snapshot.detail()
+            current.detail()
         ));
     }
     let os = windows_power()?;
-    validate(&snapshot, &os, true, &[0, 2, NATIVE_MODE])?;
+    validate(&current, &os, true, &[0, 2, NATIVE_MODE])?;
     check_mailbox(ec, 0)?;
     ec.mailbox_write(0x8151, 0x0E)?;
     check_mailbox(ec, 0)?;
