@@ -1,0 +1,12 @@
+{
+  "id": "wanwo-ink",
+  "name": "万我·墨金",
+  "accent_color": "#C99A5B",
+  "background_color": "#0C0B0A",
+  "sidebar_color": "#141210",
+  "panel_color": "#1D1A16",
+  "text_color": "#F2ECE2",
+  "muted_text_color": "#A89C8E",
+  "background_opacity": 0.60,
+  "background_image": "wallpaper.jpg"
+}
