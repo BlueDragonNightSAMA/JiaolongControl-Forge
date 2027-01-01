@@ -2077,7 +2077,7 @@ impl ControlForgeApp {
         duration_ms: u32,
         cx: &mut Context<Self>,
     ) {
-        let scale = self.config.osd.scale.clamp(100, 200) as f32 / 100.0;
+        let scale = self.config.osd.scale.clamp(60, 200) as f32 / 100.0;
         let window_size = Size::new(px(492.0 * scale), px(108.0 * scale));
         let bounds = cx
             .primary_display()
@@ -4940,7 +4940,7 @@ impl ControlForgeApp {
                     (self.config.osd.opacity as i32 + delta).clamp(30, 100) as u8
             }
             "scale" => {
-                self.config.osd.scale = (self.config.osd.scale as i32 + delta).clamp(100, 200) as u8
+                self.config.osd.scale = (self.config.osd.scale as i32 + delta).clamp(60, 200) as u8
             }
             _ => return,
         }
@@ -6363,7 +6363,13 @@ impl Render for ControlForgeApp {
             .relative()
             .font(ui_font())
             .text_sm()
-            .when(!self.has_background_image(), |d| d.bg(self.background_color()))
+            .when(!self.has_background_image(), |d| {
+                d.bg(if self.config.appearance.mica_backdrop {
+                    ui::surface_alpha(self.background_color(), 0.72)
+                } else {
+                    self.background_color()
+                })
+            })
             .text_color(self.text_color())
             .child(div().absolute().inset_0().child(self.background_layer()))
             .child(self.title_bar(window, cx))

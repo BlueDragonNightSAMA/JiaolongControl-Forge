@@ -37,7 +37,7 @@ pub(super) enum Icon {
     Max,
     Restore,
 }
-fn surface_alpha(mut color: Rgba, alpha: f32) -> Rgba {
+pub(super) fn surface_alpha(mut color: Rgba, alpha: f32) -> Rgba {
     color.a = alpha.clamp(0.0, 1.0);
     color
 }

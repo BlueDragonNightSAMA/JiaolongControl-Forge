@@ -3,7 +3,10 @@ mod app;
 mod config;
 mod modules;
 
-use gpui::{px, App, AppContext, Bounds, Size, TaskExt as _, WindowBounds, WindowOptions};
+use gpui::{
+    px, App, AppContext, Bounds, Size, TaskExt as _, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions,
+};
 use gpui_platform::application;
 use std::env;
 use std::time::Duration;
@@ -63,6 +66,11 @@ fn main() {
                 is_resizable: true,
                 is_minimizable: true,
                 window_min_size: Some(Size::new(px(900.0), px(600.0))),
+                window_background: if saved_config.appearance.mica_backdrop {
+                    WindowBackgroundAppearance::MicaBackdrop
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                },
                 inactive_frame_interval: Some(Duration::from_millis(if is_extreme {
                     500
                 } else {

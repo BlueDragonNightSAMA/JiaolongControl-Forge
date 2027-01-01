@@ -377,6 +377,9 @@ pub struct AppearanceConfig {
     pub preset: String,
     pub ui_scale: u8,
     pub theme: String,
+    /// Windows 11 Mica 云母背景（需重启生效，纯 GPUI 原生能力，无额外依赖）。
+    #[serde(default)]
+    pub mica_backdrop: bool,
     pub window_width: u32,
     pub window_height: u32,
 }
@@ -426,6 +429,7 @@ impl Default for AppearanceConfig {
             preset: "minimal".into(),
             ui_scale: 100,
             theme: "custom".into(),
+            mica_backdrop: false,
             window_width: 1180,
             window_height: 760,
         }
@@ -442,6 +446,7 @@ impl AppConfig {
         };
         config.migrate_builtin_palette();
         config.sanitize_smu_limits();
+        config.osd.scale = config.osd.scale.clamp(60, 200);
         config
     }
 

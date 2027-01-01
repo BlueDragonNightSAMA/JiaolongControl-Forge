@@ -1468,6 +1468,31 @@ impl ControlForgeApp {
                                 ),
                         )
                         .child(
+                            self.cell()
+                                .id("toggle-mica-backdrop")
+                                .flex()
+                                .justify_between()
+                                .items_center()
+                                .cursor_pointer()
+                                .child(if a.mica_backdrop {
+                                    "Windows 11 Mica 云母背景：已开启（重启生效）"
+                                } else {
+                                    "Windows 11 Mica 云母背景：已关闭"
+                                })
+                                .child(self.switch(a.mica_backdrop))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.appearance.mica_backdrop =
+                                        !this.config.appearance.mica_backdrop;
+                                    this.notice = Some(if this.config.appearance.mica_backdrop {
+                                        "Mica 云母背景已开启，重启程序后生效（仅 Windows 11 22H2+ 可见）".into()
+                                    } else {
+                                        "Mica 云母背景已关闭，重启程序后恢复纯色背景".into()
+                                    });
+                                    let _ = this.config.save();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
                             div()
                                 .flex()
                                 .flex_wrap()
