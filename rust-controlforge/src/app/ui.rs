@@ -872,7 +872,7 @@ impl ControlForgeApp {
         let fan_points = self
             .fan_history
             .iter()
-            .map(|(cpu, gpu)| match (cpu, gpu) {
+            .map(|(cpu, gpu)| match (*cpu, *gpu) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             })
