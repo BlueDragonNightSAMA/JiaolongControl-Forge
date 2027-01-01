@@ -215,6 +215,7 @@ static OPT_PERFORMANCE_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 static OPT_MAX_FAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static OPT_EXTREME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static SHOW_ICON_DATA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// 托盘请求切换极致性能模式的通道：-1 无请求，0 关闭，1 开启。
 /// 实际切换由主程序低频轮询（700ms）后在界面线程执行，避免跨线程操作 GPUI 状态。
@@ -255,8 +256,38 @@ pub fn set_menu_options(items: &[String]) {
     );
 }
 
+pub fn icon_data_enabled() -> bool {
+    SHOW_ICON_DATA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 开关托盘图标悬浮提示与右键菜单的数据显示。
+/// 关闭时仅保留菜单勾选所需状态位，并立即把托盘提示恢复为静态文本；
+/// 重新开启时清空提示缓存，下次快照即可刷新动态数据。
+pub fn set_icon_data_enabled(enabled: bool) {
+    SHOW_ICON_DATA.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut last) = LAST_TIP.lock() {
+        last.clear();
+    }
+    refresh_tooltip();
+}
+
+/// 关闭数据显示时，只保留右键菜单勾选状态，不缓存任何遥测数值。
+fn effective_snapshot(snapshot: TraySnapshot, show_data: bool) -> TraySnapshot {
+    if show_data {
+        snapshot
+    } else {
+        TraySnapshot {
+            extreme: snapshot.extreme,
+            performance_mode: snapshot.performance_mode,
+            max_fan_enabled: snapshot.max_fan_enabled,
+            ..Default::default()
+        }
+    }
+}
+
 /// 主程序写入最新遥测快照；只有内容变化时才刷新托盘提示。
 pub fn update_snapshot(snapshot: TraySnapshot) {
+    let snapshot = effective_snapshot(snapshot, icon_data_enabled());
     let changed = {
         let Ok(mut current) = SNAPSHOT.lock() else {
             return;
@@ -325,14 +356,25 @@ fn tooltip_text(snapshot: &TraySnapshot) -> String {
     )
 }
 
-fn current_tooltip() -> String {
-    match SNAPSHOT.lock().ok().and_then(|snapshot| *snapshot) {
+fn current_tooltip_with(snapshot: Option<TraySnapshot>, show_data: bool) -> String {
+    if !show_data {
+        return "JiaoLong Control-Forge".into();
+    }
+    match snapshot {
         Some(snapshot) if snapshot.online || snapshot.extreme => tooltip_text(&snapshot),
         _ => "JiaoLong Control-Forge".into(),
     }
 }
 
-fn menu_info_lines(snapshot: &TraySnapshot) -> Vec<String> {
+fn current_tooltip() -> String {
+    let snapshot = SNAPSHOT.lock().ok().and_then(|snapshot| *snapshot);
+    current_tooltip_with(snapshot, icon_data_enabled())
+}
+
+fn menu_info_lines_with(snapshot: &TraySnapshot, show_data: bool) -> Vec<String> {
+    if !show_data {
+        return Vec::new();
+    }
     vec![
         format!("CPU温度: {}", format_temp(snapshot.cpu_temp_c)),
         format!("GPU温度: {}", format_temp(snapshot.gpu_temp_c)),
@@ -340,6 +382,10 @@ fn menu_info_lines(snapshot: &TraySnapshot) -> Vec<String> {
         format!("GPU功耗: {}", format_power(snapshot.gpu_power_w)),
         format!("风扇转速: {}", format_fan(snapshot.fan_rpm)),
     ]
+}
+
+fn menu_info_lines(snapshot: &TraySnapshot) -> Vec<String> {
+    menu_info_lines_with(snapshot, icon_data_enabled())
 }
 
 #[cfg(target_os = "windows")]
@@ -535,16 +581,19 @@ fn show_context_menu(tray_hwnd: isize) {
         AppendMenuW(menu, MF_STRING, IDM_SHOW, show_label.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
 
-        for line in menu_info_lines(&snapshot) {
-            let label = wide_null(&line);
-            AppendMenuW(
-                menu,
-                MF_STRING | MF_DISABLED | MF_GRAYED,
-                0,
-                label.as_ptr(),
-            );
+        let info_lines = menu_info_lines(&snapshot);
+        if !info_lines.is_empty() {
+            for line in info_lines {
+                let label = wide_null(&line);
+                AppendMenuW(
+                    menu,
+                    MF_STRING | MF_DISABLED | MF_GRAYED,
+                    0,
+                    label.as_ptr(),
+                );
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
 
         if OPT_PERFORMANCE_MODE.load(Ordering::Relaxed) {
             let submenu = CreatePopupMenu();
@@ -832,6 +881,34 @@ mod tests {
                 "风扇转速: 1300 RPM",
             ]
         );
+    }
+
+    #[test]
+    fn disabling_icon_data_keeps_menu_state_and_suppresses_values() {
+        let full = TraySnapshot {
+            online: true,
+            extreme: true,
+            performance_mode: Some(1),
+            max_fan_enabled: Some(true),
+            cpu_temp_c: Some(70.0),
+            cpu_power_w: Some(40.0),
+            gpu_temp_c: Some(55.0),
+            gpu_power_w: Some(25.0),
+            fan_rpm: Some(3200.0),
+        };
+        let minimal = effective_snapshot(full, false);
+        assert!(minimal.extreme);
+        assert_eq!(minimal.performance_mode, Some(1));
+        assert_eq!(minimal.max_fan_enabled, Some(true));
+        assert_eq!(minimal.cpu_temp_c, None);
+        assert_eq!(minimal.fan_rpm, None);
+
+        assert_eq!(
+            current_tooltip_with(Some(full), false),
+            "JiaoLong Control-Forge"
+        );
+        assert!(menu_info_lines_with(&full, false).is_empty());
+        assert_eq!(menu_info_lines_with(&full, true).len(), 5);
     }
 
     #[test]

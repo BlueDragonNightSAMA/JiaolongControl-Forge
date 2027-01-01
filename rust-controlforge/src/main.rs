@@ -36,6 +36,7 @@ fn main() {
             return;
         }
         let saved_config = config::AppConfig::load();
+        modules::tray::set_icon_data_enabled(saved_config.tray.show_icon_data);
         let appearance = saved_config.appearance;
         let bounds = Bounds::centered(
             None,

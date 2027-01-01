@@ -30,9 +30,18 @@ pub struct TrayConfig {
     /// 从托盘恢复控制台窗口时自动关闭极致性能模式并恢复完整遥测（默认开启）。
     #[serde(default = "default_disable_extreme_on_show")]
     pub disable_extreme_on_show: bool,
+    /// 托盘图标悬浮提示与右键菜单显示温度/功耗/风扇数据（默认开启）。
+    /// 关闭后不再格式化托盘数据、不再调用 NIM_MODIFY 刷新提示，
+    /// 并停止极致性能模式下的托盘低频硬件采样；菜单操作项保持可用。
+    #[serde(default = "default_show_icon_data")]
+    pub show_icon_data: bool,
 }
 
 fn default_disable_extreme_on_show() -> bool {
+    true
+}
+
+fn default_show_icon_data() -> bool {
     true
 }
 
@@ -44,6 +53,7 @@ impl Default for TrayConfig {
                 .map(str::to_owned)
                 .collect(),
             disable_extreme_on_show: default_disable_extreme_on_show(),
+            show_icon_data: default_show_icon_data(),
         }
     }
 }

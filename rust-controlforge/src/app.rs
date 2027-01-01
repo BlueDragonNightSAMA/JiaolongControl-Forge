@@ -212,6 +212,7 @@ impl ControlForgeApp {
         let mut config = AppConfig::load();
         config.startup.auto_start = crate::modules::autostart::is_enabled();
         crate::modules::tray::set_menu_options(&config.tray.menu_items);
+        crate::modules::tray::set_icon_data_enabled(config.tray.show_icon_data);
         theme::ensure_theme_template();
         let theme_packs = theme::load_theme_packs();
         let extreme_performance =
@@ -380,13 +381,24 @@ impl ControlForgeApp {
     }
 
     /// 极致性能模式下保留托盘所需的低频采样（每 2 秒一次，仅温度/功耗/风扇/模式）。
+    /// 托盘数据显示关闭或退出极致模式时，采样线程会真正退出，不留下常驻轮询。
     fn start_extreme_tray_telemetry(&self) {
         use std::sync::atomic::Ordering;
-        static THREAD_STARTED: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-        EXTREME_TRAY_TELEMETRY_ACTIVE.store(true, Ordering::SeqCst);
-        if THREAD_STARTED.swap(true, Ordering::SeqCst) {
+        static THREAD_RUNNING: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let wants_samples = self.config.tray.show_icon_data
+            && crate::modules::tray::icon_data_enabled();
+        EXTREME_TRAY_TELEMETRY_ACTIVE.store(wants_samples, Ordering::SeqCst);
+        if !wants_samples {
             return;
+        }
+        {
+            let Ok(mut running) = THREAD_RUNNING.lock() else {
+                return;
+            };
+            if *running {
+                return;
+            }
+            *running = true;
         }
         let gpu_index = self.config.gpu.selected_device_index;
         let _ = std::thread::Builder::new()
@@ -396,25 +408,54 @@ impl ControlForgeApp {
                 let mut sampler =
                     crate::modules::system_info::TrayTelemetrySampler::new(gpu_index);
                 loop {
-                    if EXTREME_TRAY_TELEMETRY_ACTIVE.load(Ordering::SeqCst) {
+                    while EXTREME_TRAY_TELEMETRY_ACTIVE.load(Ordering::SeqCst)
+                        && crate::modules::tray::icon_data_enabled()
+                    {
                         let snapshot = sampler.sample();
                         crate::modules::tray::update_snapshot(tray_snapshot_from(
                             Some(&snapshot),
                             true,
                         ));
-                        // 2 秒一次低频采样；关闭极致模式时尽快让出。
+                        // 2 秒一次低频采样；关闭极致模式或托盘数据显示时尽快让出。
                         for _ in 0..20 {
-                            if !EXTREME_TRAY_TELEMETRY_ACTIVE.load(Ordering::SeqCst) {
+                            if !EXTREME_TRAY_TELEMETRY_ACTIVE.load(Ordering::SeqCst)
+                                || !crate::modules::tray::icon_data_enabled()
+                            {
                                 break;
                             }
                             std::thread::sleep(std::time::Duration::from_millis(100));
                         }
-                    } else {
-                        // 常驻待命，避免反复启停线程产生竞态；不执行任何硬件查询。
-                        std::thread::sleep(std::time::Duration::from_millis(300));
                     }
+                    // 在锁内确认是否需要退出，避免与新的启动请求发生竞态。
+                    let Ok(mut running) = THREAD_RUNNING.lock() else {
+                        break;
+                    };
+                    if EXTREME_TRAY_TELEMETRY_ACTIVE.load(Ordering::SeqCst)
+                        && crate::modules::tray::icon_data_enabled()
+                    {
+                        continue;
+                    }
+                    *running = false;
+                    EXTREME_TRAY_TELEMETRY_ACTIVE.store(false, Ordering::SeqCst);
+                    break;
                 }
+                crate::modules::diag::log_line("tray", "极致性能模式托盘采样线程已退出");
             });
+    }
+
+    /// 应用「托盘图标数据显示」开关：同步托盘状态、按需启停极致模式采样线程。
+    fn apply_tray_icon_data_setting(&mut self) {
+        crate::modules::tray::set_icon_data_enabled(self.config.tray.show_icon_data);
+        if !self.config.tray.show_icon_data {
+            EXTREME_TRAY_TELEMETRY_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else if self.extreme_performance {
+            self.start_extreme_tray_telemetry();
+        } else if let Some(telemetry) = self.telemetry.as_ref() {
+            crate::modules::tray::update_snapshot(tray_snapshot_from(
+                Some(telemetry),
+                self.extreme_performance,
+            ));
+        }
     }
 
     /// 低频检查托盘“极致性能模式”开关请求（约 700ms 一次，仅读取一个原子变量）。

@@ -1323,6 +1323,33 @@ impl ControlForgeApp {
                             let _ = this.config.save();
                             cx.notify();
                         })))
+                .child(self.caption(
+                    "关闭后托盘悬浮提示与右键菜单不再显示温度/功耗/风扇数据，也不再刷新托盘图标文字；极致性能模式下的托盘低频硬件采样将完全停止，托盘菜单操作仍可正常使用。",
+                ))
+                .child(
+                    self.cell()
+                        .id("toggle-tray-icon-data")
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .cursor_pointer()
+                        .child(if self.config.tray.show_icon_data {
+                            "托盘图标数据显示：已开启"
+                        } else {
+                            "托盘图标数据显示：已关闭（最低开销）"
+                        })
+                        .child(self.switch(self.config.tray.show_icon_data))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.tray.show_icon_data = !this.config.tray.show_icon_data;
+                            this.notice = Some(if this.config.tray.show_icon_data {
+                                "托盘图标数据显示已开启".into()
+                            } else {
+                                "托盘图标数据显示已关闭：停止托盘数据刷新与低频采样".into()
+                            });
+                            let _ = this.config.save();
+                            this.apply_tray_icon_data_setting();
+                            cx.notify();
+                        })))
                 .child(
                     self.cell()
                         .id("toggle-debug-logging")
