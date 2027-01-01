@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod autostart;
+pub mod battery;
 pub mod fan_control;
 pub mod keyboard_gradient;
 pub mod keyboard_hook;

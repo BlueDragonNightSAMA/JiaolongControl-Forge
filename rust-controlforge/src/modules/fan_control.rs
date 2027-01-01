@@ -112,6 +112,14 @@ unsafe impl Send for EcDriver {}
 
 impl EcDriver {
     fn load() -> Result<Self, String> {
+        Self::load_with_init(true)
+    }
+
+    /// Load the bundled Blding driver. `init_ec` keeps the legacy IT5570 EC-init
+    /// write (0x1060) for fan control; other callers (battery EC protocol, which
+    /// only performs standard 0x62/0x66 ACPI EC port reads) can skip it so a
+    /// read-only session does not write EC RAM.
+    fn load_with_init(init_ec: bool) -> Result<Self, String> {
         if !cfg!(target_os = "windows") {
             return Err("手动风扇控制仅支持 Windows".into());
         }
@@ -167,7 +175,7 @@ impl EcDriver {
             service_created_here,
             io_lock: Mutex::new(()),
         };
-        if driver.ec_read(0x2000).ok() == Some(0x55) {
+        if init_ec && driver.ec_read(0x2000).ok() == Some(0x55) {
             let value = driver.ec_read(0x1060)? | 0x80;
             driver.ec_write(0x1060, value)?;
         }
@@ -225,6 +233,30 @@ impl PortIo for EcDriver {
             Err(format!("写入 EC 端口 0x{address:04X} 失败"))
         }
     }
+}
+
+/// Shared raw I/O-port session for modules that need the bundled Blding driver
+/// directly (e.g. the standard ACPI EC ports 0x62/0x66 used by the battery
+/// threshold module). The fan-control worker keeps its own session; callers
+/// must serialize access to this handle.
+pub(crate) struct RawPortSession {
+    driver: EcDriver,
+}
+
+impl RawPortSession {
+    pub(crate) fn read_port(&self, port: u16) -> Result<u8, String> {
+        PortIo::read_port(&self.driver, port)
+    }
+
+    pub(crate) fn write_port(&self, port: u16, value: u8) -> Result<(), String> {
+        PortIo::write_port(&self.driver, port, value)
+    }
+}
+
+pub(crate) fn open_raw_port_session() -> Result<RawPortSession, String> {
+    Ok(RawPortSession {
+        driver: EcDriver::load_with_init(false)?,
+    })
 }
 
 impl Drop for EcDriver {

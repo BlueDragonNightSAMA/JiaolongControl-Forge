@@ -752,6 +752,11 @@ pub struct ControlForgeApp {
     fan_node_editor: Option<FanNodeEditor>,
     smu_input: Option<SmuNumberEditor>,
     smu_core_count: usize,
+    battery: Option<crate::modules::battery::BatteryStatus>,
+    battery_low: u8,
+    battery_high: u8,
+    battery_message: String,
+    battery_busy: bool,
 }
 
 impl Drop for ControlForgeApp {
@@ -860,6 +865,11 @@ impl ControlForgeApp {
             fan_node_editor: None,
             smu_input: None,
             smu_core_count: crate::modules::ryzen_smu::detect_core_count(),
+            battery: None,
+            battery_low: 60,
+            battery_high: 80,
+            battery_message: "尚未读取 EC 电池状态；点击「读取 EC 状态」仅执行只读事务。".into(),
+            battery_busy: false,
         };
         app.cpu_draft = app.config.cpu.clone();
         if app.config.smu.curve_optimizer_per_core.len() < app.smu_core_count {
@@ -5444,6 +5454,150 @@ impl ControlForgeApp {
         self.config.appearance.ui_scale =
             (self.config.appearance.ui_scale as i16 + delta as i16).clamp(80, 160) as u8;
         self.save_appearance(cx);
+    }
+
+    fn adjust_battery_low(&mut self, delta: i8, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        let max_low = i16::from(self.battery_high).saturating_sub(1).max(1);
+        self.battery_low =
+            (i16::from(self.battery_low) + i16::from(delta)).clamp(1, max_low) as u8;
+        cx.notify();
+    }
+
+    fn adjust_battery_high(&mut self, delta: i8, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        let min_high = i16::from(self.battery_low).saturating_add(1).min(100);
+        self.battery_high =
+            (i16::from(self.battery_high) + i16::from(delta)).clamp(min_high, 100) as u8;
+        cx.notify();
+    }
+
+    fn read_battery_status(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = "正在读取 EC 电池状态（只读 0x92 事务）…".into();
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::battery::read_status());
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("电池状态读取任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match result {
+                    Ok(status) => {
+                        if status.native_low >= 1
+                            && status.native_high > status.native_low
+                            && status.native_high <= 100
+                        {
+                            this.battery_low = status.native_low;
+                            this.battery_high = status.native_high;
+                        }
+                        this.battery_message = if status.supported {
+                            format!(
+                                "只读状态已更新：EC {}，电量 {}%",
+                                status.version_text(),
+                                status.soc
+                            )
+                        } else {
+                            format!(
+                                "EC 版本 {}（原始字节 {}）不在已验证列表，仅显示只读状态，不允许写入",
+                                status.version_text(),
+                                status.version_raw()
+                            )
+                        };
+                        this.battery = Some(status);
+                    }
+                    Err(error) => this.battery_message = format!("读取失败：{error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_battery_threshold(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        let low = self.battery_low;
+        let high = self.battery_high;
+        if low == 0 || low >= high || high > 100 {
+            self.battery_message = "阈值需满足 0 < 低阈值 < 高阈值 <= 100".into();
+            cx.notify();
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = format!("正在写入原生充电阈值 {low}-{high}%…");
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::battery::enable_native(low, high));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("电池阈值写入任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match result {
+                    Ok(status) => {
+                        this.battery_message = format!(
+                            "已启用原生阈值 {low}-{high}%（{}，电量 {}%）",
+                            status.mode_text(),
+                            status.soc
+                        );
+                        this.battery = Some(status);
+                    }
+                    Err(error) => this.battery_message = format!("启用失败：{error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restore_battery_default(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = "正在恢复默认充电策略…".into();
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::battery::disable_native());
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("恢复默认充电任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match result {
+                    Ok(status) => {
+                        this.battery_message = format!(
+                            "已恢复默认充电策略（{}，电量 {}%）",
+                            status.mode_text(),
+                            status.soc
+                        );
+                        this.battery = Some(status);
+                    }
+                    Err(error) => this.battery_message = format!("恢复失败：{error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle_extreme_performance(&mut self, cx: &mut Context<Self>) {

@@ -882,8 +882,183 @@ impl ControlForgeApp {
                 )
                 .child(system);
         }
+        root = root.child(self.battery_panel(cx));
         root.into_any_element()
     }
+
+    pub(super) fn battery_panel(&self, cx: &mut Context<Self>) -> Div {
+        let status = self.battery.as_ref();
+        let supported = status.is_some_and(|value| value.supported);
+        let ready = supported && !self.battery_busy;
+        let status_body = match status {
+            Some(value) => {
+                let items = vec![
+                    (
+                        "EC 版本",
+                        format!(
+                            "{}（{}）",
+                            value.version_text(),
+                            if value.supported {
+                                "已验证列表"
+                            } else {
+                                "未验证 · 禁止写入"
+                            }
+                        ),
+                    ),
+                    (
+                        "电量 / 电源",
+                        format!(
+                            "{}%{}",
+                            value.soc,
+                            if value.ac {
+                                " · 已接电源"
+                            } else {
+                                " · 未接电源"
+                            }
+                        ),
+                    ),
+                    (
+                        "充电状态",
+                        if value.charging {
+                            "充电中".to_owned()
+                        } else if value.discharging {
+                            "放电中".to_owned()
+                        } else {
+                            "未充电".to_owned()
+                        },
+                    ),
+                    ("EC 策略", value.mode_text()),
+                ];
+                div()
+                    .grid()
+                    .grid_cols(2)
+                    .gap_2()
+                    .children(items.into_iter().map(|(name, value)| {
+                        self.cell()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(self.caption(name))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
+                    }))
+            }
+            None => div().child(self.caption(
+                "尚未读取：点击「读取 EC 状态」仅执行 0x92 只读事务，不写入 EC。",
+            )),
+        };
+        self.panel()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(self.section_label(Icon::Bolt, "电池充电阈值（BM5235 · 实验性）"))
+                    .child(
+                        div()
+                            .id("battery-read")
+                            .px_3()
+                            .py_1()
+                            .rounded(px(9.))
+                            .bg(self.sidebar_color())
+                            .border_1()
+                            .border_color(self.border_color())
+                            .when(self.battery_busy, |d| d.opacity(0.45))
+                            .when(!self.battery_busy, |d| {
+                                d.cursor_pointer().hover(|d| d.bg(self.tinted()))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.read_battery_status(cx)))
+                            .child("读取 EC 状态（只读）"),
+                    ),
+            )
+            .child(self.caption(
+                "仅适用于宝龙达 BM5235 / IT5570（EC 00.28/00.24/00.23/00.1F）。原生阈值会写入 EC 邮箱，启用后由 EC 固件维持且退出程序仍生效；请接通电源并在电量低于上限时操作。",
+            ))
+            .child(status_body)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.caption(format!("低阈值 {}%", self.battery_low)))
+                    .child(self.step_button(
+                        "battery-low-minus",
+                        "-5",
+                        |this, cx| this.adjust_battery_low(-5, cx),
+                        cx,
+                    ))
+                    .child(self.step_button(
+                        "battery-low-plus",
+                        "+5",
+                        |this, cx| this.adjust_battery_low(5, cx),
+                        cx,
+                    ))
+                    .child(self.caption(format!("高阈值 {}%", self.battery_high)))
+                    .child(self.step_button(
+                        "battery-high-minus",
+                        "-5",
+                        |this, cx| this.adjust_battery_high(-5, cx),
+                        cx,
+                    ))
+                    .child(self.step_button(
+                        "battery-high-plus",
+                        "+5",
+                        |this, cx| this.adjust_battery_high(5, cx),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("battery-apply")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .bg(self.accent_color())
+                            .text_color(self.on_accent())
+                            .when(ready, |d| d.cursor_pointer().hover(|d| d.opacity(0.88)))
+                            .when(!ready, |d| d.opacity(0.45))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let can_write = this.battery.as_ref().is_some_and(|s| s.supported)
+                                    && !this.battery_busy;
+                                if can_write {
+                                    this.apply_battery_threshold(cx);
+                                }
+                            }))
+                            .child("启用 / 更新原生阈值"),
+                    )
+                    .child(
+                        div()
+                            .id("battery-restore")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .bg(self.sidebar_color())
+                            .border_1()
+                            .border_color(self.border_color())
+                            .when(ready, |d| d.cursor_pointer().hover(|d| d.bg(self.tinted())))
+                            .when(!ready, |d| d.opacity(0.45))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let can_write = this.battery.as_ref().is_some_and(|s| s.supported)
+                                    && !this.battery_busy;
+                                if can_write {
+                                    this.restore_battery_default(cx);
+                                }
+                            }))
+                            .child("恢复默认充电"),
+                    ),
+            )
+            .child(self.caption(self.battery_message.clone()))
+    }
+
     fn wave(&self) -> impl IntoElement {
         let color = Rgba {
             a: 0.24,
