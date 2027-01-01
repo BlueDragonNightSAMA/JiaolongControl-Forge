@@ -214,7 +214,7 @@ fn windows_power() -> Result<OsPower, String> {
 }
 
 struct Ec<'a> {
-    ports: &'a crate::modules::fan_control::RawPortSession,
+    bus: crate::modules::fan_control::RawPortBus<'a>,
     timeout: Duration,
     poisoned: bool,
 }
@@ -223,7 +223,7 @@ impl<'a> Ec<'a> {
     fn wait(&self, mask: u8, expected: u8) -> Result<(), String> {
         let deadline = Instant::now() + self.timeout;
         loop {
-            let status = self.ports.read_port(CMD_PORT)?;
+            let status = self.bus.read_port(CMD_PORT)?;
             if status == 0xFF {
                 return Err("EC 状态为 0xFF：控制器/传输不可用".into());
             }
@@ -250,21 +250,21 @@ impl<'a> Ec<'a> {
 
     fn transact_inner(&self, command: u8, data: &[u8], output: bool) -> Result<Option<u8>, String> {
         // Do not consume another client's output or a pending SCI notification.
-        let status = self.ports.read_port(CMD_PORT)?;
+        let status = self.bus.read_port(CMD_PORT)?;
         if status == 0xFF || status & 0x23 != 0 {
             return Err(format!(
                 "EC 忙或存在待处理 SCI（0x{status:02X}）；未发送命令"
             ));
         }
-        self.ports.write_port(CMD_PORT, command)?;
+        self.bus.write_port(CMD_PORT, command)?;
         for value in data {
             self.wait(0x02, 0x00)?;
-            self.ports.write_port(DATA_PORT, *value)?;
+            self.bus.write_port(DATA_PORT, *value)?;
         }
         self.wait(0x02, 0x00)?;
         if output {
             self.wait(0x01, 0x01)?;
-            let value = self.ports.read_port(DATA_PORT)?;
+            let value = self.bus.read_port(DATA_PORT)?;
             Ok(Some(value))
         } else {
             Ok(None)
@@ -357,8 +357,15 @@ fn with_ec<T>(
     let ports = guard
         .as_ref()
         .ok_or_else(|| "电池端口会话未初始化".to_owned())?;
+    let bus = match ports.lock_bus() {
+        Ok(bus) => bus,
+        Err(error) => {
+            crate::modules::diag::log_line("battery", &format!("{name} 获取 EC 总线失败：{error}"));
+            return Err(error);
+        }
+    };
     let mut ec = Ec {
-        ports,
+        bus,
         timeout: Duration::from_millis(250),
         poisoned: false,
     };
@@ -601,6 +608,21 @@ pub fn read_status() -> Result<BatteryStatus, String> {
         let snapshot = snapshot(ec)?;
         let os = windows_power().ok();
         Ok(status_from(&snapshot, os))
+    })
+}
+
+/// 导出已验证白名单地址的只读证据快照（仅 0x92 读事务，无任何写入），
+/// 用于核对新 EC 版本行为；失败时同样触发 poison 锁定，不自动重试。
+pub fn readonly_snapshot_text() -> Result<String, String> {
+    with_ec("readonly_snapshot", |ec| {
+        let mut lines = vec![format!(
+            "EC 只读证据快照（0x92 事务，白名单 {} 项，无任何写入）",
+            READ_ADDRESSES.len()
+        )];
+        for &address in &READ_ADDRESSES {
+            lines.push(format!("0x{address:04X} = 0x{:02X}", ec.read(address)?));
+        }
+        Ok(lines.join("\n"))
     })
 }
 

@@ -982,6 +982,12 @@ impl ControlForgeApp {
                             .items_center()
                             .gap_2()
                             .child(self.step_button(
+                                "battery-export-snapshot",
+                                "导出 EC 只读快照",
+                                |this, cx| this.export_ec_snapshot(cx),
+                                cx,
+                            ))
+                            .child(self.step_button(
                                 "battery-open-logs",
                                 "打开日志文件夹",
                                 |_this, _cx| crate::modules::diag::open_log_dir(),

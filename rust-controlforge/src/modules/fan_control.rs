@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -26,6 +26,11 @@ const GPU_FAN_ENABLE_BIT: u8 = 0x08;
 const MAX_FAN_BYTE: u8 = 68;
 const RPM_UNIT: u16 = 100;
 const OEM_MAX_FAN_METHOD_ID: u8 = 20;
+
+/// 全局 EC 总线互斥：串行化所有经 Blding 驱动的 I2EC (0x4E/0x4F) 与
+/// ACPI EC (0x62/0x66) 事务，避免风扇工作线程、电池阈值模块和诊断快照
+/// 各自持锁导致端口选择/邮箱状态交错。
+pub(crate) static EC_BUS: Mutex<()> = Mutex::new(());
 
 trait PortIo {
     fn read_port(&self, address: u16) -> Result<u8, String>;
@@ -104,10 +109,9 @@ struct EcDriver {
     shutdown: ShutdownFn,
     service_started_here: bool,
     service_created_here: bool,
-    io_lock: Mutex<()>,
 }
 
-// The EC driver API is serialized through io_lock and used by one service thread.
+// The EC driver API is serialized through the global EC_BUS mutex.
 unsafe impl Send for EcDriver {}
 
 impl EcDriver {
@@ -192,7 +196,6 @@ impl EcDriver {
             shutdown,
             service_started_here,
             service_created_here,
-            io_lock: Mutex::new(()),
         };
         if init_ec && driver.ec_read(0x2000).ok() == Some(0x55) {
             let value = driver.ec_read(0x1060)? | 0x80;
@@ -202,35 +205,23 @@ impl EcDriver {
     }
 
     fn ec_read(&self, address: u16) -> Result<u8, String> {
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| "EC 控制锁异常".to_owned())?;
+        let _guard = EC_BUS.lock().map_err(|_| "EC 总线锁异常".to_owned())?;
         ec_ram_read(self, address)
     }
 
     fn ec_write(&self, address: u16, value: u8) -> Result<(), String> {
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| "EC 控制锁异常".to_owned())?;
+        let _guard = EC_BUS.lock().map_err(|_| "EC 总线锁异常".to_owned())?;
         ec_ram_write(self, address, value)
     }
 
     fn set_fans(&self, cpu: u8, gpu: u8) -> Result<(), String> {
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| "EC 控制锁异常".to_owned())?;
+        let _guard = EC_BUS.lock().map_err(|_| "EC 总线锁异常".to_owned())?;
         apply_gpu_fan_speed(self, gpu)?;
         apply_cpu_fan_speed(self, cpu)
     }
 
     fn release_fans(&self) -> Result<(), String> {
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| "EC 控制锁异常".to_owned())?;
+        let _guard = EC_BUS.lock().map_err(|_| "EC 总线锁异常".to_owned())?;
         release_fan_control(self)
     }
 }
@@ -266,19 +257,37 @@ impl PortIo for EcDriver {
 
 /// Shared raw I/O-port session for modules that need the bundled Blding driver
 /// directly (e.g. the standard ACPI EC ports 0x62/0x66 used by the battery
-/// threshold module). The fan-control worker keeps its own session; callers
-/// must serialize access to this handle.
+/// threshold module). Acquire [`RawPortSession::lock_bus`] for the whole
+/// transaction so no other EC client can interleave port-select/mailbox steps.
 pub(crate) struct RawPortSession {
     driver: EcDriver,
 }
 
-impl RawPortSession {
+/// An exclusive EC bus lease. The bus lock stays held for the lifetime of this
+/// value, so multi-step 0x92 / 0x93 mailbox transactions are atomic with
+/// respect to the fan worker's 0x4E/0x4F I2EC transactions.
+pub(crate) struct RawPortBus<'a> {
+    session: &'a RawPortSession,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl RawPortBus<'_> {
     pub(crate) fn read_port(&self, port: u16) -> Result<u8, String> {
-        PortIo::read_port(&self.driver, port)
+        PortIo::read_port(&self.session.driver, port)
     }
 
     pub(crate) fn write_port(&self, port: u16, value: u8) -> Result<(), String> {
-        PortIo::write_port(&self.driver, port, value)
+        PortIo::write_port(&self.session.driver, port, value)
+    }
+}
+
+impl RawPortSession {
+    pub(crate) fn lock_bus(&self) -> Result<RawPortBus<'_>, String> {
+        let guard = EC_BUS.lock().map_err(|_| "EC 总线锁异常".to_owned())?;
+        Ok(RawPortBus {
+            session: self,
+            _guard: guard,
+        })
     }
 }
 

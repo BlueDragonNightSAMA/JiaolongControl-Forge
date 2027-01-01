@@ -68,7 +68,7 @@ pub fn install_panic_hook() {
             .unwrap_or_else(|| "unknown location".to_owned());
         let backtrace = std::backtrace::Backtrace::force_capture();
         let text = format!(
-            "[{}] PANIC {}\n  at {}\n  backtrace:/n{}/n/n",
+            "[{}] PANIC {}\n  at {}\n  backtrace:\n{}\n\n",
             timestamp(),
             payload.replace(['\r', '\n'], " "),
             location,
@@ -78,6 +78,17 @@ pub fn install_panic_hook() {
         append_text(&logs_dir().join("panic.log"), &text);
         default_hook(info);
     }));
+}
+
+/// 导出白名单 EC 只读证据快照到 `logs/ec-snapshot.txt`（只追加，不覆盖历史）。
+/// 仅复用电池模块的 0x92 只读事务，不触发任何 EC 写入。
+pub fn export_ec_readonly_snapshot() -> Result<PathBuf, String> {
+    let text = crate::modules::battery::readonly_snapshot_text()?;
+    let path = logs_dir().join("ec-snapshot.txt");
+    let entry = format!("[{}] EC 只读证据快照\n{}\n\n", timestamp(), text);
+    append_text(&path, &entry);
+    log_line("diag", &format!("已导出 EC 只读快照：{}", path.display()));
+    Ok(path)
 }
 
 pub fn open_log_dir() {
