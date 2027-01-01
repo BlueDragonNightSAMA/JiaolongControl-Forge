@@ -66,7 +66,7 @@ fn main() {
                 is_resizable: true,
                 is_minimizable: true,
                 window_min_size: Some(Size::new(px(900.0), px(600.0))),
-                window_background: if saved_config.appearance.mica_backdrop {
+                window_background: if appearance.mica_backdrop {
                     WindowBackgroundAppearance::MicaBackdrop
                 } else {
                     WindowBackgroundAppearance::Opaque
