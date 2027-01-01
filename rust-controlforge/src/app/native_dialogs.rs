@@ -201,6 +201,9 @@ mod windows_impl {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(super) use windows_impl::{pick_color, pick_image_path};
+
 #[cfg(not(target_os = "windows"))]
 pub(super) fn pick_color(
     _initial_rgb: Option<[u8; 3]>,
