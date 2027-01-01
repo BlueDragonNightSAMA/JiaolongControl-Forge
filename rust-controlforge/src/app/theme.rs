@@ -23,7 +23,13 @@ const TEMPLATE_JSON: &str = r##"{
   "text_color": "#F2F7FF",
   "muted_text_color": "#8AA0B8",
   "background_opacity": 0.86,
-  "background_image": null
+  "background_image": null,
+  "hero": {
+    "cpu_color": "#2F86CE",
+    "gpu_color": "#2F86CE",
+    "mode_color": "#2F86CE",
+    "title_color": "#2F86CE"
+  }
 }"##;
 
 #[derive(Debug, Clone)]
@@ -38,6 +44,20 @@ pub(super) struct ThemePack {
     pub muted_text_color: String,
     pub background_opacity: f32,
     pub background_image: Option<PathBuf>,
+    pub hero_cpu_color: String,
+    pub hero_gpu_color: String,
+    pub hero_mode_color: String,
+    pub hero_title_color: String,
+}
+
+/// 主页 Hero 区的独立配色（均可选，空串表示沿用默认派生色）。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct ThemePackHeroFile {
+    cpu_color: String,
+    gpu_color: String,
+    mode_color: String,
+    title_color: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +73,7 @@ struct ThemePackFile {
     muted_text_color: String,
     background_opacity: f32,
     background_image: Option<String>,
+    hero: Option<ThemePackHeroFile>,
 }
 
 impl Default for ThemePackFile {
@@ -68,6 +89,7 @@ impl Default for ThemePackFile {
             muted_text_color: DEFAULT_MUTED.into(),
             background_opacity: 0.85,
             background_image: None,
+            hero: None,
         }
     }
 }
@@ -164,6 +186,7 @@ fn to_pack(file: ThemePackFile, dir: &Path) -> Option<ThemePack> {
         };
         resolved.is_file().then_some(resolved)
     });
+    let hero = file.hero.unwrap_or_default();
     Some(ThemePack {
         id,
         name,
@@ -175,6 +198,10 @@ fn to_pack(file: ThemePackFile, dir: &Path) -> Option<ThemePack> {
         muted_text_color: normalize_hex(&file.muted_text_color, DEFAULT_MUTED),
         background_opacity: file.background_opacity.clamp(0.0, 1.0),
         background_image,
+        hero_cpu_color: normalize_hex(&hero.cpu_color, ""),
+        hero_gpu_color: normalize_hex(&hero.gpu_color, ""),
+        hero_mode_color: normalize_hex(&hero.mode_color, ""),
+        hero_title_color: normalize_hex(&hero.title_color, ""),
     })
 }
 

@@ -383,6 +383,34 @@ impl ControlForgeApp {
         sidebar
             .child(nav)
             .child(button(Page::Settings, Icon::Settings, "设置", cx))
+            .child(self.sidebar_collapse_button(compact, cx))
+    }
+    /// 侧栏折叠开关：折叠后 rail 固定 68px 仅显示图标，状态持久化到配置。
+    fn sidebar_collapse_button(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let collapsed = self.config.appearance.sidebar_collapsed;
+        div().flex_shrink_0().child(
+            div()
+                .id("toggle-sidebar")
+                .flex()
+                .items_center()
+                .gap_4()
+                .h(px(40.))
+                .px_4()
+                .rounded(px(10.))
+                .cursor_pointer()
+                .when(compact, |d| {
+                    d.h(px(44.))
+                        .px_0()
+                        .flex_col()
+                        .justify_center()
+                        .gap_1()
+                        .text_size(px(11.))
+                })
+                .hover(|d| d.bg(self.panel_color()))
+                .child(icon(Icon::List, 18., self.muted_text_color()))
+                .child(if collapsed { "展开" } else { "收起" })
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+        )
     }
     fn meter(&self, label: &'static str, value: Option<f64>, temperature: bool) -> Div {
         let accent = self.accent_color();
@@ -570,7 +598,7 @@ impl ControlForgeApp {
                 .p_5()
                 .relative()
                 .overflow_hidden()
-                .rounded(px(20.))
+                .rounded(px(16.))
                 .child(
                     div()
                         .absolute()
@@ -596,6 +624,7 @@ impl ControlForgeApp {
                                     div()
                                         .text_2xl()
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(self.hero_title_color())
                                         .child("JiaoLong Control-Forge"),
                                 )
                                 .child(
@@ -679,12 +708,27 @@ impl ControlForgeApp {
                                     ]
                                     .into_iter()
                                     .map(|(k, name, value)| {
+                                        // Hero 图标 chip：浅色圆底 + 独立配色（主题包 hero 节可覆盖）。
+                                        let chip = match k {
+                                            Icon::Cpu => self.hero_cpu_color(),
+                                            Icon::Gpu => self.hero_gpu_color(),
+                                            _ => self.hero_mode_color(),
+                                        };
                                         self.cell()
                                             .flex()
                                             .items_center()
                                             .gap_2()
                                             .when(available > 580., |d| {
-                                                d.child(icon(k, 20., self.accent_color()))
+                                                d.child(
+                                                    div()
+                                                        .size(px(34.))
+                                                        .rounded_full()
+                                                        .bg(surface_alpha(chip, 0.16))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(icon(k, 18., chip)),
+                                                )
                                             })
                                             .child(
                                                 div()

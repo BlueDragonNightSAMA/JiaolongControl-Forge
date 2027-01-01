@@ -4455,15 +4455,13 @@ impl ControlForgeApp {
     }
 
     fn apply_theme_preset(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if key == "win11" {
+            self.apply_win11_native("light", cx);
+            return;
+        }
         let preset = brand::preset_by_key(key);
         let appearance = &mut self.config.appearance;
-        // Windows 11 原生预设走内置浅色盘 + Mica；其余预设走深色自定义分支。
-        let theme: &str = if preset.key == "win11" {
-            "light"
-        } else {
-            "custom"
-        };
-        appearance.theme = theme.into();
+        appearance.theme = "custom".into();
         appearance.preset = preset.key.into();
         appearance.accent_color = preset.accent.into();
         appearance.background_color = preset.background.into();
@@ -4472,14 +4470,56 @@ impl ControlForgeApp {
         appearance.text_color = preset.text.into();
         appearance.muted_text_color = preset.muted.into();
         appearance.background_opacity = preset.opacity;
-        appearance.mica_backdrop = preset.key == "win11";
-        // Selecting a built-in preset restores its paired built-in background.
+        appearance.mica_backdrop = false;
+        // Selecting a built-in preset restores its paired built-in background
+        // and the derived hero palette.
         appearance.background_image = None;
+        self.reset_hero_colors();
         self.save_appearance(cx);
-        if preset.key == "win11" {
-            self.notice =
-                Some("Windows 11 原生风已应用：浅色卡片 + 无壁纸；Mica 云母背景需重启生效（Win11 22H2+ 可见）".into());
+    }
+
+    /// Windows 11 原生风三档：浅色（内置浅色盘）、深色（写入 Win11 深色盘）、
+    /// 跟随系统（浅色用内置盘、深色用写入的深色盘，随 Windows 深浅色自动切换）。
+    fn apply_win11_native(&mut self, mode: &'static str, cx: &mut Context<Self>) {
+        let preset = brand::preset_by_key("win11");
+        let appearance = &mut self.config.appearance;
+        appearance.theme = mode.into();
+        appearance.preset = preset.key.into();
+        appearance.accent_color = if mode == "light" { "#0067C0" } else { "#4CC2FF" }.into();
+        appearance.background_color = "#202020".into();
+        appearance.sidebar_color = "#1B1B1B".into();
+        appearance.panel_color = "#2B2B2B".into();
+        appearance.text_color = "#FFFFFF".into();
+        appearance.muted_text_color = "#9D9D9D".into();
+        appearance.background_opacity = preset.opacity;
+        appearance.mica_backdrop = true;
+        appearance.background_image = None;
+        self.reset_hero_colors();
+        if mode == "system" {
+            self.system_theme_light = crate::modules::system_info::system_prefers_light_theme();
         }
+        self.save_appearance(cx);
+        self.notice = Some(match mode {
+            "system" => "Windows 11 原生风（跟随系统）已应用：随 Windows 深浅色自动切换；Mica 云母需重启生效".into(),
+            "dark" => "Windows 11 原生风深色已应用：深色卡片 + 无壁纸；Mica 云母需重启生效（Win11 22H2+ 可见）".into(),
+            _ => "Windows 11 原生风浅色已应用：浅色卡片 + 无壁纸；Mica 云母需重启生效（Win11 22H2+ 可见）".into(),
+        });
+        cx.notify();
+    }
+
+    fn reset_hero_colors(&mut self) {
+        let appearance = &mut self.config.appearance;
+        appearance.hero_cpu_color.clear();
+        appearance.hero_gpu_color.clear();
+        appearance.hero_mode_color.clear();
+        appearance.hero_title_color.clear();
+    }
+
+    fn is_win11_mode(&self, mode: &str) -> bool {
+        if self.config.appearance.preset != "win11" {
+            return false;
+        }
+        self.config.appearance.theme == mode
     }
 
     fn apply_custom_theme(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -4499,6 +4539,10 @@ impl ControlForgeApp {
         appearance.muted_text_color = pack.muted_text_color;
         appearance.background_opacity = pack.background_opacity;
         appearance.background_image = pack.background_image;
+        appearance.hero_cpu_color = pack.hero_cpu_color;
+        appearance.hero_gpu_color = pack.hero_gpu_color;
+        appearance.hero_mode_color = pack.hero_mode_color;
+        appearance.hero_title_color = pack.hero_title_color;
         self.save_appearance(cx);
     }
 
@@ -4914,17 +4958,47 @@ impl ControlForgeApp {
         cx.notify();
     }
 
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        let collapsed = !self.config.appearance.sidebar_collapsed;
+        self.config.appearance.sidebar_collapsed = collapsed;
+        let result = self.config.save();
+        self.notice = Some(match result {
+            Ok(()) if collapsed => "侧栏已折叠，仅显示图标".into(),
+            Ok(()) => "侧栏已展开".into(),
+            Err(error) => format!("侧栏状态已切换，但保存失败：{error}"),
+        });
+        cx.notify();
+    }
+
     fn pick_color(&mut self, field: u8, cx: &mut Context<Self>) {
         if self.native_dialog_open {
             return;
         }
         self.native_dialog_open = true;
+        let accent_hex = {
+            let c = self.accent_color();
+            format!(
+                "#{:02X}{:02X}{:02X}",
+                (c.r * 255.).round() as u8,
+                (c.g * 255.).round() as u8,
+                (c.b * 255.).round() as u8
+            )
+        };
         let current = match field {
-            0 => &self.config.appearance.accent_color,
-            1 => &self.config.appearance.background_color,
-            2 => &self.config.appearance.sidebar_color,
-            3 => &self.config.appearance.panel_color,
-            _ => &self.config.appearance.text_color,
+            0 => self.config.appearance.accent_color.clone(),
+            1 => self.config.appearance.background_color.clone(),
+            2 => self.config.appearance.sidebar_color.clone(),
+            3 => self.config.appearance.panel_color.clone(),
+            4 => self.config.appearance.text_color.clone(),
+            5 if self.config.appearance.hero_cpu_color.is_empty() => "#3B82F6".into(),
+            5 => self.config.appearance.hero_cpu_color.clone(),
+            6 if self.config.appearance.hero_gpu_color.is_empty() => "#10B981".into(),
+            6 => self.config.appearance.hero_gpu_color.clone(),
+            7 if self.config.appearance.hero_mode_color.is_empty() => accent_hex,
+            7 => self.config.appearance.hero_mode_color.clone(),
+            8 if self.config.appearance.hero_title_color.is_empty() => accent_hex,
+            8 => self.config.appearance.hero_title_color.clone(),
+            _ => self.config.appearance.text_color.clone(),
         };
         let initial = current.trim_start_matches('#');
         let initial_rgb = if initial.len() == 6 && initial.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -4948,12 +5022,19 @@ impl ControlForgeApp {
                 match result {
                     Ok(Ok(Some([r, g, b]))) => {
                         let color = format!("#{r:02X}{g:02X}{b:02X}");
-                        this.config.appearance.theme = "custom".into();
+                        // Hero 配色不影响整体深浅模式，其余色仍切换到自定义主题。
+                        if field < 5 {
+                            this.config.appearance.theme = "custom".into();
+                        }
                         match field {
                             0 => this.config.appearance.accent_color = color,
                             1 => this.config.appearance.background_color = color,
                             2 => this.config.appearance.sidebar_color = color,
                             3 => this.config.appearance.panel_color = color,
+                            5 => this.config.appearance.hero_cpu_color = color,
+                            6 => this.config.appearance.hero_gpu_color = color,
+                            7 => this.config.appearance.hero_mode_color = color,
+                            8 => this.config.appearance.hero_title_color = color,
                             _ => this.config.appearance.text_color = color,
                         }
                         this.save_appearance(cx);
@@ -5321,12 +5402,35 @@ impl ControlForgeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let a = &self.config.appearance;
+        let accent_hex = {
+            let c = self.accent_color();
+            format!(
+                "#{:02X}{:02X}{:02X}",
+                (c.r * 255.).round() as u8,
+                (c.g * 255.).round() as u8,
+                (c.b * 255.).round() as u8
+            )
+        };
         let color = match field {
-            0 => &a.accent_color,
-            1 => &a.background_color,
-            2 => &a.sidebar_color,
-            3 => &a.panel_color,
-            _ => &a.text_color,
+            0 => a.accent_color.clone(),
+            1 => a.background_color.clone(),
+            2 => a.sidebar_color.clone(),
+            3 => a.panel_color.clone(),
+            4 => a.text_color.clone(),
+            5 if a.hero_cpu_color.is_empty() => "#3B82F6".into(),
+            5 => a.hero_cpu_color.clone(),
+            6 if a.hero_gpu_color.is_empty() => "#10B981".into(),
+            6 => a.hero_gpu_color.clone(),
+            7 => {
+                if a.hero_mode_color.is_empty() {
+                    accent_hex.clone()
+                } else {
+                    a.hero_mode_color.clone()
+                }
+            }
+            8 if a.hero_title_color.is_empty() => accent_hex,
+            8 => a.hero_title_color.clone(),
+            _ => a.text_color.clone(),
         };
         self.cell()
             .id(format!("choose-color-{field}"))
@@ -5341,14 +5445,14 @@ impl ControlForgeApp {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(self.border_color())
-                    .bg(parse_hex(color)),
+                    .bg(parse_hex(&color)),
             )
             .child(
                 div().flex().flex_col().child(title).child(
                     div()
                         .text_xs()
                         .text_color(self.muted_text_color())
-                        .child(color.clone()),
+                        .child(color),
                 ),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.pick_color(field, cx)))
@@ -5443,7 +5547,7 @@ impl ControlForgeApp {
                                             .child(self.caption(if key == brand::DEFAULT_PRESET_KEY {
                                                 "默认 · 纯黑极简"
                                             } else if preset.key == "win11" {
-                                                "浅色卡片 · 云母 · 无壁纸"
+                                                "浅/深/跟随系统 · 云母 · 无壁纸"
                                             } else if preset.bg_file == "bg_watermark.jpg" {
                                                 "暗纹水印背景"
                                             } else {
@@ -5470,7 +5574,11 @@ impl ControlForgeApp {
                             .child(self.color_button("背景色", 1, cx))
                             .child(self.color_button("侧栏色", 2, cx))
                             .child(self.color_button("面板色", 3, cx))
-                            .child(self.color_button("文字色", 4, cx)),
+                            .child(self.color_button("文字色", 4, cx))
+                            .child(self.color_button("Hero CPU", 5, cx))
+                            .child(self.color_button("Hero GPU", 6, cx))
+                            .child(self.color_button("Hero 模式", 7, cx))
+                            .child(self.color_button("Hero 标题", 8, cx)),
                     ),
             )
             .child(
@@ -5687,7 +5795,42 @@ impl ControlForgeApp {
     }
 
     fn accent_color(&self) -> gpui::Rgba {
+        // Win11 原生浅色盘跟随内置色：浅色模式下使用 Win11 系统强调蓝，
+        // 与写入的深色盘强调色（#4CC2FF）在白色卡片上互相兼容。
+        if self.config.appearance.preset == "win11" && self.is_light_theme() {
+            return rgb(0x0067C0);
+        }
         parse_hex(&self.config.appearance.accent_color)
+    }
+
+    fn hero_slot_color(&self, raw: &str, fallback: gpui::Rgba) -> gpui::Rgba {
+        if raw.is_empty() {
+            fallback
+        } else {
+            parse_hex(raw)
+        }
+    }
+
+    fn hero_cpu_color(&self) -> gpui::Rgba {
+        self.hero_slot_color(&self.config.appearance.hero_cpu_color, rgb(0x3B82F6))
+    }
+
+    fn hero_gpu_color(&self) -> gpui::Rgba {
+        self.hero_slot_color(&self.config.appearance.hero_gpu_color, rgb(0x10B981))
+    }
+
+    fn hero_mode_color(&self) -> gpui::Rgba {
+        self.hero_slot_color(
+            &self.config.appearance.hero_mode_color,
+            self.accent_color(),
+        )
+    }
+
+    fn hero_title_color(&self) -> gpui::Rgba {
+        self.hero_slot_color(
+            &self.config.appearance.hero_title_color,
+            self.accent_color(),
+        )
     }
 
     fn is_light_theme(&self) -> bool {
@@ -5810,7 +5953,7 @@ impl Render for ControlForgeApp {
         let scale = self.config.appearance.ui_scale.clamp(80, 160) as f32 / 100.0;
         let width = window.viewport_size().width.as_f32();
         let compact_layout = width < 1100.0;
-        let rail = if width / scale < 850.0 {
+        let rail = if self.config.appearance.sidebar_collapsed || width / scale < 850.0 {
             68.0
         } else if compact_layout {
             168.0

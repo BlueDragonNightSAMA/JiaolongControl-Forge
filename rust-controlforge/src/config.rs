@@ -390,6 +390,17 @@ pub struct AppearanceConfig {
     /// Windows 11 Mica 云母背景（需重启生效，纯 GPUI 原生能力，无额外依赖）。
     #[serde(default)]
     pub mica_backdrop: bool,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    /// 主页 Hero 区图标 chip 配色（空串 = 使用默认派生色）。
+    #[serde(default)]
+    pub hero_cpu_color: String,
+    #[serde(default)]
+    pub hero_gpu_color: String,
+    #[serde(default)]
+    pub hero_mode_color: String,
+    #[serde(default)]
+    pub hero_title_color: String,
     pub window_width: u32,
     pub window_height: u32,
 }
@@ -440,6 +451,11 @@ impl Default for AppearanceConfig {
             ui_scale: 100,
             theme: "custom".into(),
             mica_backdrop: false,
+            sidebar_collapsed: false,
+            hero_cpu_color: String::new(),
+            hero_gpu_color: String::new(),
+            hero_mode_color: String::new(),
+            hero_title_color: String::new(),
             window_width: 1180,
             window_height: 760,
         }

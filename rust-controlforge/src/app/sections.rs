@@ -1410,40 +1410,58 @@ impl ControlForgeApp {
                                     }),
                                 ),
                         )
-                        // 一键应用 Windows 11 原生风：浅色卡片 + 无壁纸 + Mica。
+                        // Windows 11 原生风三档：跟随系统 / 浅色 / 深色。
                         .child(
-                            self.cell()
-                                .id("apply-win11-fluent")
-                                .cursor_pointer()
-                                .hover(|d| d.bg(self.tinted()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.apply_theme_preset("win11", cx)
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div().size(px(8.)).rounded_full().bg(rgb(0x0067C0)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .child(
-                                                    div()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .child("Windows 11 原生风（一键应用）"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(self.muted_text_color())
-                                                        .child("浅色卡片 + 发丝描边 + Mica 云母背景；云母需重启生效（Win11 22H2+）"),
-                                                ),
+                            self.cell().child(
+                                div().flex().flex_col().gap_2()
+                                    .child(
+                                        div().flex().items_center().gap_2()
+                                            .child(
+                                                div().size(px(8.)).rounded_full().bg(rgb(0x0067C0)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child("Windows 11 原生风"),
+                                                    )
+                                                    .child(
+                                                        div().text_xs().text_color(self.muted_text_color())
+                                                            .child("浅色 / 深色 / 跟随系统 · 发丝描边卡片 · Mica 云母需重启生效（Win11 22H2+）"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div().flex().gap_1().children(
+                                            [
+                                                ("system", "跟随系统"),
+                                                ("light", "浅色"),
+                                                ("dark", "深色"),
+                                            ]
+                                            .into_iter()
+                                            .map(|(mode, label)| {
+                                                let selected = self.is_win11_mode(mode);
+                                                self.cell()
+                                                    .id(format!("win11-native-{mode}"))
+                                                    .px_1()
+                                                    .text_center()
+                                                    .cursor_pointer()
+                                                    .hover(|d| d.bg(self.tinted()))
+                                                    .when(selected, |d| {
+                                                        d.bg(self.tinted())
+                                                            .border_color(self.accent_color())
+                                                    })
+                                                    .child(label)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.apply_win11_native(mode, cx)
+                                                    }))
+                                            }),
                                         ),
-                                ),
+                                    ),
+                            ),
                         )
                         .child(
                             div()
@@ -1457,10 +1475,19 @@ impl ControlForgeApp {
                                 })
                                 .gap_2()
                                 .children(
-                                    ["主色", "背景色", "侧栏色", "面板色", "文字色"]
+                                    [
+                                        ("主色", 0u8),
+                                        ("背景色", 1),
+                                        ("侧栏色", 2),
+                                        ("面板色", 3),
+                                        ("文字色", 4),
+                                        ("Hero CPU", 5),
+                                        ("Hero GPU", 6),
+                                        ("Hero 模式", 7),
+                                        ("Hero 标题", 8),
+                                    ]
                                         .into_iter()
-                                        .enumerate()
-                                        .map(|(i, name)| self.color_button(name, i as u8, cx)),
+                                        .map(|(name, field)| self.color_button(name, field, cx)),
                                 ),
                         ),
                 )
