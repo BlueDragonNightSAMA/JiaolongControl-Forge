@@ -39,6 +39,15 @@ jobs:
       - name: Cargo build (release)
         run: cargo build --release --manifest-path "rust-controlforge/Cargo.toml"
 
+      - name: Cargo check installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "rust-controlforge/target" | Out-Null
+          if (-not (Test-Path "rust-controlforge/target/payload.zip")) {
+            Set-Content -Path "rust-controlforge/target/payload.zip" -Value "stub" -NoNewline
+          }
+          cargo check --manifest-path "rust-controlforge/Cargo.toml" --features installer --bin jiaolong-installer
+
       - name: Package portable test build
         shell: pwsh
         run: |

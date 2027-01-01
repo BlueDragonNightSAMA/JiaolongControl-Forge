@@ -328,9 +328,129 @@ fn stop_targets(kill_procs: &[String], stop_svcs: &[String]) {
     for svc in stop_svcs {
         let _ = bg_cmd("sc").args(["stop", svc]).output();
     }
-    if !kill_procs.is_empty() || !stop_svcs.is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(600));
+    // A kernel driver .sys stays locked until SCM reports the service as
+    // STOPPED; wait instead of racing tar against the service manager.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    for svc in stop_svcs {
+        loop {
+            let stopped = bg_cmd("sc")
+                .args(["query", svc])
+                .output()
+                .map(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .to_ascii_uppercase()
+                        .contains("STOPPED")
+                })
+                .unwrap_or(true);
+            if stopped || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
     }
+    if !kill_procs.is_empty() || !stop_svcs.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
+fn nudge_running_targets() {
+    for name in TARGET_PROCESSES {
+        let exe_name = format!("{name}.exe");
+        let _ = bg_cmd("taskkill").args(["/F", "/IM", &exe_name]).output();
+    }
+    for svc in TARGET_SERVICES {
+        let _ = bg_cmd("sc").args(["stop", svc]).output();
+    }
+}
+
+/// Stale copies of the kernel driver and the main executable stay locked
+/// while the service / app runs, which made tar fail with "Can't unlink
+/// already-existing object. Permission denied". Remove them up front,
+/// nudging the conflicting targets between retries, so extraction starts
+/// from a clean slate and failures carry an actionable message.
+fn unlock_stale_files(target_dir: &Path) -> Result<(), String> {
+    const CANDIDATES: [&str; 3] = [
+        "JiaoLongControl-Forge.exe",
+        r"Drivers\Blding\JiaoLongDriver64.sys",
+        r"Drivers\Blding\JiaoLongDriver64.dll",
+    ];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    for rel in CANDIDATES {
+        let path = target_dir.join(rel);
+        let mut last_err: Option<std::io::Error> = None;
+        while path.is_file() {
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    nudge_running_targets();
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            if path.is_file() {
+                return Err(format!(
+                    "文件仍被占用，无法覆盖：{}\n{err}\n请先关闭控制中心后重试；若反复出现，请重启电脑后再运行安装器。",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn is_elevated() -> bool {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn IsUserAnAdmin() -> i32;
+    }
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_elevated() -> bool {
+    true
+}
+
+/// Relaunch self through UAC; returns true when the elevated copy took over.
+#[cfg(target_os = "windows")]
+fn try_relaunch_elevated() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let Some(exe) = std::env::current_exe().ok() else {
+        return false;
+    };
+    let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain(Some(0)).collect();
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let result = unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            exe_wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    result > 32
 }
 
 fn create_shortcut(target_exe: &Path, work_dir: &Path) {
@@ -414,6 +534,7 @@ struct InstallerApp {
     running_procs: Vec<String>,
     running_services: Vec<String>,
     stop_running: bool,
+    not_elevated: bool,
     overwrite_existing: bool,
     create_shortcuts: bool,
     picking_dir: bool,
@@ -436,6 +557,7 @@ impl InstallerApp {
             running_procs,
             running_services,
             stop_running: has_conflict,
+            not_elevated: !is_elevated(),
             overwrite_existing: existing,
             create_shortcuts: true,
             picking_dir: false,
@@ -542,6 +664,7 @@ if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]:
                 fs::create_dir_all(&target_dir).map_err(|e| {
                     format!("无法创建安装目录：{e}（如安装在 Program Files 请以管理员运行）")
                 })?;
+                unlock_stale_files(&target_dir)?;
 
                 let temp_zip = asset_dir().join("payload.zip");
                 fs::write(&temp_zip, PAYLOAD_ZIP)
@@ -860,6 +983,32 @@ impl Render for InstallerApp {
                                                     .child(conflict_summary),
                                             ),
                                     )
+                                    // Administrator hint when running without elevation
+                                    .when(self.not_elevated, |d| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(px(9.))
+                                                .bg(rgba(0xEF44441F))
+                                                .border_1()
+                                                .border_color(rgba(0xEF444488))
+                                                .child(
+                                                    div().size(px(7.)).rounded_full().bg(rgb(0xEF4444)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .line_clamp(2)
+                                                        .child(
+                                                            "未以管理员身份运行：停止驱动服务与覆盖受保护文件可能失败。请关闭本窗口，右键安装器选择「以管理员身份运行」。",
+                                                        ),
+                                                ),
+                                        )
+                                    })
                                     // Toggle options (no fluff)
                                     .child(
                                         div()
@@ -1079,6 +1228,13 @@ mod tests {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    {
+        if !is_elevated() && try_relaunch_elevated() {
+            // Hand over to the elevated copy started through UAC.
+            return;
+        }
+    }
     let (_, ico_path) = ensure_installer_assets();
     application().run(move |cx: &mut App| {
         cx.set_app_identity(
