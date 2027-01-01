@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - dev
+      - "windows/X86-64"
+  pull_request:
+    branches:
+      - "windows/X86-64"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build & test (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust-controlforge -> target"
+
+      - name: Cargo test
+        run: cargo test --manifest-path "rust-controlforge/Cargo.toml"
+
+      - name: Cargo build (release)
+        run: cargo build --release --manifest-path "rust-controlforge/Cargo.toml"
