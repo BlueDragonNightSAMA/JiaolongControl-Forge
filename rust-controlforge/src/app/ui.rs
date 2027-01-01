@@ -24,6 +24,7 @@ pub(super) enum Icon {
     Controls,
     Settings,
     Bolt,
+    Battery,
     Color,
     List,
     Bell,
@@ -56,6 +57,7 @@ pub(super) fn icon(kind: Icon, size: f32, color: Rgba) -> impl IntoElement {
         Controls=>"M3 7H6M10 7H21M3 17H14M18 17H21M10 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0M18 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0",
         Settings=>"M12 2 21 7V17L12 22 3 17V7ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0",
         Bolt=>"M14 2 4 14H11L10 22 20 10H13Z",
+        Battery=>"M2 8H17V16H2ZM19.5 10.5V13.5M4.5 10.5H11V13.5H4.5Z",
         Color=>"M12 3a9 9 0 1 0 0 18c3 0 0-5 3-5h2c7 0 5-13-5-13ZM6 12h.4M9 8h.4M14 7h.4M17 11h.4",
         List=>"M8 6H21M8 12H21M8 18H21M3 6h1M3 12h1M3 18h1",
         Bell=>"M5 10a7 7 0 0 1 14 0v4l2 4H3l2-4ZM10 21q2 2 4 0M12 2v1",
@@ -266,7 +268,7 @@ impl ControlForgeApp {
             (Page::Gpu, Icon::Gpu, "图形处理器"),
             (Page::RyzenSmu, Icon::Chip, "Ryzen SMU"),
             (Page::Fan, Icon::Fan, "风扇"),
-            (Page::Battery, Icon::Bolt, "电池阈值"),
+            (Page::Battery, Icon::Battery, "电池阈值"),
             (Page::Keyboard, Icon::Keys, "键盘"),
             (Page::Osd, Icon::Display, "OSD"),
             (Page::General, Icon::Controls, "常规设置"),
@@ -818,19 +820,51 @@ impl ControlForgeApp {
             )
             .children(
                 [
-                    ("CPU", info.map(|v| &v.cpu_name)),
-                    ("GPU", info.map(|v| &v.gpu_name)),
-                    ("内存", info.map(|v| &v.memory_info)),
-                    ("系统", info.map(|v| &v.os_version)),
+                    (
+                        Icon::Cpu,
+                        gpui::rgba(0x3B82F6FF),
+                        "CPU",
+                        info.map(|v| &v.cpu_name),
+                    ),
+                    (
+                        Icon::Gpu,
+                        gpui::rgba(0x8B5CF6FF),
+                        "GPU",
+                        info.map(|v| &v.gpu_name),
+                    ),
+                    (
+                        Icon::List,
+                        gpui::rgba(0x10B981FF),
+                        "内存",
+                        info.map(|v| &v.memory_info),
+                    ),
+                    (
+                        Icon::Display,
+                        gpui::rgba(0xF59E0BFF),
+                        "系统",
+                        info.map(|v| &v.os_version),
+                    ),
                 ]
                 .into_iter()
-                .map(|(name, value)| {
+                .map(|(k, tint, name, value)| {
                     self.cell()
                         .px_2()
                         .flex()
                         .gap_2()
                         .items_center()
-                        .child(self.caption(name).w(px(36.)).flex_shrink_0())
+                        // Argus 式硬件图标块：浅色圆角底 + 彩色线性图标。
+                        .child(
+                            div()
+                                .size(px(26.))
+                                .rounded(px(7.))
+                                .bg(surface_alpha(tint, 0.16))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(icon(k, 15., tint)),
+                        )
+                        .child(self.caption(name).w(px(30.)).flex_shrink_0())
                         .child(
                             div()
                                 .flex_1()
@@ -888,10 +922,13 @@ impl ControlForgeApp {
                 .chain(v.gpu_fan_rpm)
                 .reduce(f64::max)
         });
+        // Argus 式指标卡：彩点标签 + 右侧量程 + 大数值小单位 + 独立配色曲线。
         let spark_card = |label: &'static str,
                           value: String,
+                          unit: &'static str,
                           history: Vec<Option<f64>>,
                           limit: f64,
+                          limit_label: &'static str,
                           color: gpui::Rgba| {
             self.cell()
                 .px_3()
@@ -899,13 +936,39 @@ impl ControlForgeApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .min_h(px(92.))
-                .child(self.caption(label))
+                .min_h(px(96.))
                 .child(
                     div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(value),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().size(px(7.)).rounded_full().bg(color))
+                                .child(self.caption(label)),
+                        )
+                        .child(self.caption(limit_label)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(value),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(self.muted_text_color())
+                                .child(unit),
+                        ),
                 )
                 .child(
                     canvas(
@@ -931,39 +994,55 @@ impl ControlForgeApp {
             .gap_2()
             .child(spark_card(
                 "CPU 温度",
-                format_celsius(cpu),
+                cpu.map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "—".into()),
+                "°C",
                 cpu_temp_history,
                 110.,
+                "110 °C",
                 gpui::rgba(0x3B82F6FF),
             ))
             .child(spark_card(
                 "GPU 温度",
-                format_celsius(gpu),
+                gpu.map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "—".into()),
+                "°C",
                 gpu_temp_history,
                 110.,
+                "110 °C",
                 gpui::rgba(0x8B5CF6FF),
             ))
             .child(spark_card(
                 "CPU 功率",
-                format_watts(t.and_then(|v| v.cpu_package_power_watts)),
+                t.and_then(|v| v.cpu_package_power_watts)
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "—".into()),
+                "W",
                 cpu_power_points,
                 150.,
+                "150 W",
                 gpui::rgba(0xF59E0BFF),
             ))
             .child(spark_card(
                 "风扇转速",
                 fan_now
-                    .map(|rpm| format!("{rpm:.0} RPM"))
+                    .map(|rpm| format!("{rpm:.0}"))
                     .unwrap_or_else(|| "—".into()),
+                "RPM",
                 fan_points,
                 6800.,
+                "6800 RPM",
                 gpui::rgba(0x10B981FF),
             ))
             .child(spark_card(
                 "GPU 占用",
-                format_percent(t.and_then(|v| v.gpu_usage_percent)),
+                t.and_then(|v| v.gpu_usage_percent)
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "—".into()),
+                "%",
                 gpu_usage_points,
                 100.,
+                "100%",
                 gpui::rgba(0xEC4899FF),
             ));
         let mut root = div().flex().flex_col().gap_4().w_full().child(hero).child(spark_row).child(
