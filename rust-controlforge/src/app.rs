@@ -20,7 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use ui::{icon, ui_font, Icon};
 
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO_RELEASES_API: &str =
     "https://api.github.com/repos/BlueDragonNightSAMA/JiaolongControl-Forge/releases/latest";
 const REPO_RELEASES_URL: &str =
@@ -764,12 +764,17 @@ pub struct ControlForgeApp {
 
 impl Drop for ControlForgeApp {
     fn drop(&mut self) {
+        EXTREME_TRAY_TELEMETRY_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
         crate::modules::tray::remove_icon();
         let _ = crate::modules::fan_control::stop();
         let _ = crate::modules::keyboard_gradient::stop();
         crate::modules::keyboard_hook::stop();
     }
 }
+
+/// 极致性能模式下托盘低频采样线程的启停标志。
+static EXTREME_TRAY_TELEMETRY_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 impl ControlForgeApp {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>, mode_override: Option<bool>) -> Self {
@@ -928,9 +933,48 @@ impl ControlForgeApp {
                 extreme: true,
                 ..Default::default()
             });
+            app.start_extreme_tray_telemetry();
         }
         app.start_tray_command_poll(cx);
         app
+    }
+
+    /// 极致性能模式下保留托盘所需的低频采样（每 2 秒一次，仅温度/功耗/风扇/模式）。
+    fn start_extreme_tray_telemetry(&self) {
+        use std::sync::atomic::Ordering;
+        static THREAD_STARTED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        EXTREME_TRAY_TELEMETRY_ACTIVE.store(true, Ordering::SeqCst);
+        if THREAD_STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let gpu_index = self.config.gpu.selected_device_index;
+        let _ = std::thread::Builder::new()
+            .name("jiaolong-tray-telemetry".into())
+            .spawn(move || {
+                crate::modules::diag::log_line("tray", "极致性能模式托盘采样线程启动");
+                let mut sampler =
+                    crate::modules::system_info::TrayTelemetrySampler::new(gpu_index);
+                loop {
+                    if EXTREME_TRAY_TELEMETRY_ACTIVE.load(Ordering::SeqCst) {
+                        let snapshot = sampler.sample();
+                        crate::modules::tray::update_snapshot(tray_snapshot_from(
+                            Some(&snapshot),
+                            true,
+                        ));
+                        // 2 秒一次低频采样；关闭极致模式时尽快让出。
+                        for _ in 0..20 {
+                            if !EXTREME_TRAY_TELEMETRY_ACTIVE.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    } else {
+                        // 常驻待命，避免反复启停线程产生竞态；不执行任何硬件查询。
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                }
+            });
     }
 
     /// 低频检查托盘“极致性能模式”开关请求（约 700ms 一次，仅读取一个原子变量）。
@@ -2467,7 +2511,6 @@ impl ControlForgeApp {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.page_title("风扇控制", "查看实时转速，选择手动控制或自动曲线。"))
             .child(
                 div()
                     .grid()
@@ -2628,7 +2671,23 @@ impl ControlForgeApp {
                             ),
                     ),
             )
-            .child(self.fan_curve_section(available, cx))
+            .child(
+                self.panel()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .child(self.section_label(Icon::Curve, "自动风扇控制"))
+                    .child(self.step_button(
+                        "open-curve",
+                        "编辑风扇曲线",
+                        |this, cx| {
+                            this.sections.select(Page::Fan, Section::FanCurve);
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
     }
 
     fn run_hardware_action<F>(&mut self, label: &str, action: F, cx: &mut Context<Self>)
@@ -3213,7 +3272,7 @@ impl ControlForgeApp {
             )
     }
 
-    fn fan_curve_section(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn fan_curve_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let curve = if self.fan_curve_gpu_selected {
             self.config.fan.gpu_curve.clone()
         } else {
@@ -3242,14 +3301,6 @@ impl ControlForgeApp {
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                self.panel()
-                    .gap_2()
-                    .child(self.section_label(Icon::Curve, "风扇曲线"))
-                    .child(self.caption(
-                        "拖动圆点调整，双击圆点精确修改温度和转速。保存后用于自动风扇控制。",
-                    )),
-            )
             .child(
                 div()
                     .flex()
@@ -5724,6 +5775,11 @@ impl ControlForgeApp {
                 if self.extreme_performance {
                     self.telemetry_sampler.stop();
                     self.telemetry_polling = false;
+                    // 保留最后一帧数据并立即把模式切换为“极速模式”，随后由托盘专用低频采样刷新。
+                    crate::modules::tray::update_snapshot(tray_snapshot_from(
+                        self.telemetry.as_ref(),
+                        true,
+                    ));
                     self.telemetry = None;
                     self.telemetry_history.clear();
                     self.cpu_power_history.clear();
@@ -5731,14 +5787,14 @@ impl ControlForgeApp {
                     self.gpu_telemetry_history.clear();
                     self.telemetry_message =
                         "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
-                    crate::modules::tray::update_snapshot(crate::modules::tray::TraySnapshot {
-                        online: false,
-                        extreme: true,
-                        ..Default::default()
-                    });
                     crate::modules::keyboard_hook::set_monitoring(false);
                     crate::modules::keyboard_hook::set_volume_suppression(false);
+                    self.start_extreme_tray_telemetry();
+                    // 极致性能模式启用后直接收起到任务栏托盘，减少界面占用；
+                    // 需要关闭时从托盘“显示主窗口”打开控制台再切换。
+                    crate::modules::tray::hide_main_window();
                 } else {
+                    EXTREME_TRAY_TELEMETRY_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
                     self.telemetry_message = "正在恢复实时硬件采样…".into();
                     crate::modules::tray::update_snapshot(tray_snapshot_from(
                         self.telemetry.as_ref(),
@@ -6273,7 +6329,10 @@ impl Render for ControlForgeApp {
             Page::Cpu => self.cpu_page(available, cx).into_any_element(),
             Page::Gpu => self.gpu_page(available, cx).into_any_element(),
             Page::RyzenSmu => self.ryzen_smu_page(available, cx).into_any_element(),
-            Page::Fan => self.fan_page(available, cx).into_any_element(),
+            Page::Fan => match section {
+                Some(Section::FanCurve) => self.fan_curve_page(available, cx).into_any_element(),
+                _ => self.fan_page(available, cx).into_any_element(),
+            },
             Page::Battery => self.battery_page(available, cx).into_any_element(),
             Page::Keyboard => self.keyboard_page(available, cx).into_any_element(),
             Page::Osd => self.osd_page(available, cx).into_any_element(),

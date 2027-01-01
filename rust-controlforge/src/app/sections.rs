@@ -14,6 +14,8 @@ pub(super) enum Section {
     Display,
     Startup,
     Performance,
+    FanControls,
+    FanCurve,
 }
 use Section::*;
 
@@ -22,6 +24,7 @@ use Section::*;
 pub(super) struct Selection {
     smu: usize,
     gpu: usize,
+    fan: usize,
     osd: usize,
     settings: usize,
 }
@@ -63,6 +66,11 @@ impl Selection {
                 ],
                 self.settings,
             ),
+            Page::Fan => (
+                "风扇",
+                &[(FanControls, "风扇控制"), (FanCurve, "风扇曲线")],
+                self.fan,
+            ),
             _ => return None,
         })
     }
@@ -79,6 +87,7 @@ impl Selection {
         match page {
             Page::RyzenSmu => self.smu = index,
             Page::Gpu => self.gpu = index,
+            Page::Fan => self.fan = index,
             Page::Settings => self.settings = index,
             Page::Osd => self.osd = index,
             _ => {}
