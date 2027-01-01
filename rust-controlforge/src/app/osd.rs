@@ -1,9 +1,10 @@
 //! 浮窗 OSD 覆盖层：动画状态机、渲染与弹窗窗口去边框。
 //! 从 `app.rs` 拆出，保持纯 Rust + GPUI、零额外依赖。
 
+use super::logo_vector;
 use gpui::{
-    div, point, prelude::*, px, rgb, Bounds, Context, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, Size, Window,
+    div, point, prelude::*, px, rgb, Bounds, Context, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, Render, Size, Window,
 };
 
 pub(super) enum OsdInteraction {

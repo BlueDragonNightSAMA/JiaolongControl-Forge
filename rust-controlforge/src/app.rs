@@ -326,7 +326,7 @@ impl ControlForgeApp {
             return app;
         }
         app.window_bounds_subscription =
-            Some(cx.observe_window_bounds(_window, |this, window, _cx| {
+            Some(cx.observe_window_bounds(window, |this, window, _cx| {
                 let bounds = window.bounds();
                 let width = bounds.size.width.as_f32().round() as u32;
                 let height = bounds.size.height.as_f32().round() as u32;
