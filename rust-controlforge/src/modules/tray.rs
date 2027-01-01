@@ -323,10 +323,6 @@ fn current_tooltip() -> String {
 
 fn menu_info_lines(snapshot: &TraySnapshot) -> Vec<String> {
     vec![
-        format!(
-            "设备状态: {}",
-            if snapshot.online { "已连接" } else { "未连接" }
-        ),
         format!("CPU温度: {}", format_temp(snapshot.cpu_temp_c)),
         format!("GPU温度: {}", format_temp(snapshot.gpu_temp_c)),
         format!("CPU功耗: {}", format_power(snapshot.cpu_power_w)),
@@ -800,10 +796,10 @@ mod tests {
     }
 
     #[test]
-    fn menu_info_lines_report_connection_and_values() {
+    fn menu_info_lines_report_values_without_connection_status() {
         let offline = menu_info_lines(&TraySnapshot::default());
-        assert_eq!(offline[0], "设备状态: 未连接");
-        assert_eq!(offline[1], "CPU温度: --");
+        assert_eq!(offline[0], "CPU温度: --");
+        assert_eq!(offline.len(), 5);
 
         let online = menu_info_lines(&TraySnapshot {
             online: true,
@@ -817,7 +813,6 @@ mod tests {
         assert_eq!(
             online,
             vec![
-                "设备状态: 已连接",
                 "CPU温度: 57°C",
                 "GPU温度: 36°C",
                 "CPU功耗: 26.1 W",
