@@ -23,15 +23,16 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayConfig {
-    /// 托盘右键菜单启用的可选条目：performance_mode / max_fan / autostart。
+    /// 托盘右键菜单启用的可选条目：performance_mode / max_fan / extreme_mode。
     /// 未列出的条目不会出现在菜单中；显示主窗口、设备信息与退出始终保留。
+    /// 旧配置里的 `autostart` 仍按 `extreme_mode` 处理。
     pub menu_items: Vec<String>,
 }
 
 impl Default for TrayConfig {
     fn default() -> Self {
         Self {
-            menu_items: ["performance_mode", "max_fan", "autostart"]
+            menu_items: ["performance_mode", "max_fan", "extreme_mode"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),

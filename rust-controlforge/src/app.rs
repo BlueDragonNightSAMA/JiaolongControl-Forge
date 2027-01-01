@@ -920,11 +920,30 @@ impl ControlForgeApp {
             app.telemetry_message = "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
             crate::modules::tray::update_snapshot(crate::modules::tray::TraySnapshot {
                 extreme: true,
-                autostart_enabled: app.config.startup.auto_start,
                 ..Default::default()
             });
         }
+        app.start_tray_command_poll(cx);
         app
+    }
+
+    /// 低频检查托盘“极致性能模式”开关请求（约 700ms 一次，仅读取一个原子变量）。
+    /// 在极致性能模式下也保持运行，确保能从托盘关闭该模式并恢复遥测。
+    fn start_tray_command_poll(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(700))
+                .await;
+            let Some(target) = crate::modules::tray::take_extreme_toggle_request() else {
+                continue;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.extreme_performance != target {
+                    this.toggle_extreme_performance(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn check_pawnio_installed(&mut self, cx: &mut Context<Self>) {
@@ -2139,7 +2158,6 @@ impl ControlForgeApp {
                                 crate::modules::tray::update_snapshot(tray_snapshot_from(
                                     this.telemetry.as_ref(),
                                     this.extreme_performance,
-                                    this.config.startup.auto_start,
                                 ));
                             }
                             Err(error) => this.telemetry_message = error,
@@ -5628,13 +5646,16 @@ impl ControlForgeApp {
                     crate::modules::tray::update_snapshot(crate::modules::tray::TraySnapshot {
                         online: false,
                         extreme: true,
-                        autostart_enabled: self.config.startup.auto_start,
                         ..Default::default()
                     });
                     crate::modules::keyboard_hook::set_monitoring(false);
                     crate::modules::keyboard_hook::set_volume_suppression(false);
                 } else {
                     self.telemetry_message = "正在恢复实时硬件采样…".into();
+                    crate::modules::tray::update_snapshot(tray_snapshot_from(
+                        self.telemetry.as_ref(),
+                        false,
+                    ));
                     self.start_telemetry_polling(cx);
                     self.start_osd_polling(cx);
                     self.start_media_session_polling(cx);
@@ -7202,12 +7223,10 @@ fn format_performance_mode(value: Option<u8>) -> String {
 fn tray_snapshot_from(
     telemetry: Option<&TelemetrySnapshot>,
     extreme: bool,
-    autostart_enabled: bool,
 ) -> crate::modules::tray::TraySnapshot {
     let Some(telemetry) = telemetry else {
         return crate::modules::tray::TraySnapshot {
             extreme,
-            autostart_enabled,
             ..Default::default()
         };
     };
@@ -7221,7 +7240,6 @@ fn tray_snapshot_from(
         gpu_power_w: telemetry.gpu_power_watts,
         fan_rpm: telemetry.cpu_fan_rpm.or(telemetry.gpu_fan_rpm),
         max_fan_enabled: telemetry.max_fan_enabled,
-        autostart_enabled,
     }
 }
 

@@ -54,7 +54,7 @@ const IDM_PERF_MODE_COUNT: usize = 3;
 #[cfg(target_os = "windows")]
 const IDM_MAX_FAN: usize = 1200;
 #[cfg(target_os = "windows")]
-const IDM_AUTOSTART: usize = 1201;
+const IDM_EXTREME: usize = 1201;
 #[cfg(target_os = "windows")]
 const TRAY_UID: u32 = 1;
 
@@ -207,7 +207,6 @@ pub struct TraySnapshot {
     pub gpu_power_w: Option<f64>,
     pub fan_rpm: Option<f64>,
     pub max_fan_enabled: Option<bool>,
-    pub autostart_enabled: bool,
 }
 
 static SNAPSHOT: Mutex<Option<TraySnapshot>> = Mutex::new(None);
@@ -215,14 +214,34 @@ static LAST_TIP: Mutex<String> = Mutex::new(String::new());
 static OPT_PERFORMANCE_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 static OPT_MAX_FAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-static OPT_AUTOSTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static OPT_EXTREME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// 配置托盘右键菜单中启用的可选条目（performance_mode / max_fan / autostart）。
+/// 托盘请求切换极致性能模式的通道：-1 无请求，0 关闭，1 开启。
+/// 实际切换由主程序低频轮询（700ms）后在界面线程执行，避免跨线程操作 GPUI 状态。
+static PENDING_EXTREME: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+pub fn request_extreme_toggle(target: bool) {
+    PENDING_EXTREME.store(i8::from(target), std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn take_extreme_toggle_request() -> Option<bool> {
+    match PENDING_EXTREME.swap(-1, std::sync::atomic::Ordering::SeqCst) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// 配置托盘右键菜单中启用的可选条目（performance_mode / max_fan / extreme_mode）。
+/// 旧配置里的 `autostart` 视作 `extreme_mode` 的兼容别名。
 pub fn set_menu_options(items: &[String]) {
     let has = |key: &str| items.iter().any(|item| item.eq_ignore_ascii_case(key));
     OPT_PERFORMANCE_MODE.store(has("performance_mode"), std::sync::atomic::Ordering::Relaxed);
     OPT_MAX_FAN.store(has("max_fan"), std::sync::atomic::Ordering::Relaxed);
-    OPT_AUTOSTART.store(has("autostart"), std::sync::atomic::Ordering::Relaxed);
+    OPT_EXTREME.store(
+        has("extreme_mode") || has("autostart"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// 主程序写入最新遥测快照；只有内容变化时才刷新托盘提示。
@@ -240,15 +259,6 @@ pub fn update_snapshot(snapshot: TraySnapshot) {
     };
     if changed {
         refresh_tooltip();
-    }
-}
-
-/// 更新开机自启项的勾选状态（托盘直接切换时回写）。
-pub fn set_autostart_state(enabled: bool) {
-    if let Ok(mut current) = SNAPSHOT.lock() {
-        if let Some(snapshot) = current.as_mut() {
-            snapshot.autostart_enabled = enabled;
-        }
     }
 }
 
@@ -531,8 +541,9 @@ fn show_context_menu(tray_hwnd: isize) {
         if OPT_PERFORMANCE_MODE.load(Ordering::Relaxed) {
             let submenu = CreatePopupMenu();
             if submenu != 0 {
-                for (index, label) in ["平衡", "高性能", "静音"].iter().enumerate() {
-                    let checked = if snapshot.performance_mode == Some(index as u8) {
+                // 按 静音 → 平衡 → 高性能 排列；命令 ID 仍映射到 OEM 模式值（0 平衡 / 1 高性能 / 2 静音）。
+                for (label, mode) in [("静音", 2usize), ("平衡", 0usize), ("高性能", 1usize)] {
+                    let checked = if snapshot.performance_mode == Some(mode as u8) {
                         MF_CHECKED
                     } else {
                         0
@@ -541,7 +552,7 @@ fn show_context_menu(tray_hwnd: isize) {
                     AppendMenuW(
                         submenu,
                         MF_STRING | checked,
-                        IDM_PERF_BASE + index,
+                        IDM_PERF_BASE + mode,
                         wide.as_ptr(),
                     );
                 }
@@ -558,14 +569,10 @@ fn show_context_menu(tray_hwnd: isize) {
             let label = wide_null("最大风扇转速");
             AppendMenuW(menu, MF_STRING | checked, IDM_MAX_FAN, label.as_ptr());
         }
-        if OPT_AUTOSTART.load(Ordering::Relaxed) {
-            let checked = if snapshot.autostart_enabled {
-                MF_CHECKED
-            } else {
-                0
-            };
-            let label = wide_null("开机自启");
-            AppendMenuW(menu, MF_STRING | checked, IDM_AUTOSTART, label.as_ptr());
+        if OPT_EXTREME.load(Ordering::Relaxed) {
+            let checked = if snapshot.extreme { MF_CHECKED } else { 0 };
+            let label = wide_null("极致性能模式");
+            AppendMenuW(menu, MF_STRING | checked, IDM_EXTREME, label.as_ptr());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let exit_label = wide_null("退出");
@@ -613,15 +620,9 @@ fn handle_menu_command(cmd: usize, snapshot: &TraySnapshot) {
                         .and_then(|()| crate::modules::oem::set_max_fan(next));
                 });
         }
-        IDM_AUTOSTART => {
-            let next = !snapshot.autostart_enabled;
-            let _ = thread::Builder::new()
-                .name("jiaolong-tray-autostart".into())
-                .spawn(move || {
-                    if crate::modules::autostart::set_enabled(next).is_ok() {
-                        set_autostart_state(next);
-                    }
-                });
+        IDM_EXTREME => {
+            // 交给界面线程切换：需要保存配置并启停遥测、OSD、媒体监听等任务。
+            request_extreme_toggle(!snapshot.extreme);
         }
         _ => {}
     }
@@ -831,15 +832,23 @@ mod tests {
         set_menu_options(&["max_fan".to_owned()]);
         assert!(!OPT_PERFORMANCE_MODE.load(Ordering::Relaxed));
         assert!(OPT_MAX_FAN.load(Ordering::Relaxed));
-        assert!(!OPT_AUTOSTART.load(Ordering::Relaxed));
+        assert!(!OPT_EXTREME.load(Ordering::Relaxed));
 
         set_menu_options(&[
             "performance_mode".to_owned(),
             "max_fan".to_owned(),
-            "autostart".to_owned(),
+            "extreme_mode".to_owned(),
         ]);
         assert!(OPT_PERFORMANCE_MODE.load(Ordering::Relaxed));
         assert!(OPT_MAX_FAN.load(Ordering::Relaxed));
-        assert!(OPT_AUTOSTART.load(Ordering::Relaxed));
+        assert!(OPT_EXTREME.load(Ordering::Relaxed));
+
+        // 旧配置中的 autostart 兼容映射到极致性能模式开关。
+        set_menu_options(&["autostart".to_owned()]);
+        assert!(OPT_EXTREME.load(Ordering::Relaxed));
+
+        request_extreme_toggle(true);
+        assert_eq!(take_extreme_toggle_request(), Some(true));
+        assert_eq!(take_extreme_toggle_request(), None);
     }
 }
