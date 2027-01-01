@@ -101,7 +101,7 @@ mod windows_impl {
         }
     }
 
-    pub(super) fn pick_color(
+    pub(crate) fn pick_color(
         initial_rgb: Option<[u8; 3]>,
         owner: isize,
     ) -> Result<Option<[u8; 3]>, String> {
@@ -133,7 +133,7 @@ mod windows_impl {
         ]))
     }
 
-    pub(super) fn pick_image_path(owner: isize) -> Result<Option<String>, String> {
+    pub(crate) fn pick_image_path(owner: isize) -> Result<Option<String>, String> {
         let _apartment = ComApartment::enter();
         let filter = wide(
             "Images and GIF (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)\0\
