@@ -13,7 +13,7 @@ const DEFAULT_PANEL: &str = "#101217";
 const DEFAULT_TEXT: &str = "#F5F7FA";
 const DEFAULT_MUTED: &str = "#8C96A6";
 
-const TEMPLATE_JSON: &str = r#"{
+const TEMPLATE_JSON: &str = r##"{
   "id": "forge-blue",
   "name": "熔炉蓝",
   "accent_color": "#2F86CE",
@@ -24,7 +24,7 @@ const TEMPLATE_JSON: &str = r#"{
   "muted_text_color": "#8AA0B8",
   "background_opacity": 0.86,
   "background_image": null
-}"#;
+}"##;
 
 #[derive(Debug, Clone)]
 pub(super) struct ThemePack {
@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn theme_file_uses_defaults_and_clamps_opacity() {
         let parsed: ThemePackFile = serde_json::from_str(
-            r#"{"id":"My-Theme","name":"测试主题","accent_color":"#aabbcc","background_opacity":3.0}"#,
+            r##"{"id":"My-Theme","name":"测试主题","accent_color":"#aabbcc","background_opacity":3.0}"##,
         )
         .unwrap();
         let pack = to_pack(parsed, Path::new("my-theme")).unwrap();
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn missing_id_falls_back_to_folder_name_and_rejects_bad_folder() {
-        let parsed: ThemePackFile = serde_json::from_str(r#"{"name":"X"}"#).unwrap();
+        let parsed: ThemePackFile = serde_json::from_str(r##"{"name":"X"}"##).unwrap();
         assert_eq!(to_pack(parsed.clone(), Path::new("folder-id")).unwrap().id, "folder-id");
         assert!(to_pack(parsed, Path::new("bad folder")).is_none());
     }
