@@ -86,10 +86,11 @@ pub(super) fn themes_dir_display() -> String {
 
 pub(super) fn open_themes_dir() {
     let dir = themes_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = crate::modules::background_command("explorer.exe")
-        .arg(&dir)
-        .spawn();
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        crate::modules::diag::log_line("theme", &format!("创建主题目录失败：{error}"));
+        return;
+    }
+    crate::modules::diag::open_folder(&dir);
 }
 
 /// 首次运行时写入一份可编辑的示例主题包。

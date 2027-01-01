@@ -9,6 +9,17 @@ use std::env;
 use std::time::Duration;
 
 fn main() {
+    modules::diag::install_panic_hook();
+    modules::diag::log_line(
+        "app",
+        &format!(
+            "启动 JiaoLong Control-Forge v{}（exe={}）",
+            app::APP_VERSION,
+            std::env::current_exe()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "unknown".into())
+        ),
+    );
     app::ensure_brand_assets();
     application().run(|cx: &mut App| {
         cx.set_app_identity("JiaoLong.ControlForge", "JiaoLong Control-Forge");

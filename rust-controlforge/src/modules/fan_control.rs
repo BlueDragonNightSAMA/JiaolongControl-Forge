@@ -130,7 +130,13 @@ impl EcDriver {
         write_if_missing(&dll_path, DRIVER_DLL)?;
         write_if_missing(&sys_path, DRIVER_SYS)?;
 
-        let (service_started_here, service_created_here) = ensure_driver_service(&sys_path)?;
+        let (service_started_here, service_created_here) = match ensure_driver_service(&sys_path) {
+            Ok(state) => state,
+            Err(error) => {
+                crate::modules::diag::log_line("driver", &format!("驱动服务检查失败：{error}"));
+                return Err(error);
+            }
+        };
         let wide_path = dll_path
             .as_os_str()
             .encode_wide()
@@ -161,10 +167,23 @@ impl EcDriver {
             }
         };
         if !unsafe { initialize() } {
+            crate::modules::diag::log_line(
+                "driver",
+                &format!(
+                    "InitializeBldring 返回 false（dll={}，service_started_here={service_started_here}）",
+                    dll_path.display()
+                ),
+            );
             unsafe { FreeLibrary(module) };
             cleanup_driver_service(service_started_here, service_created_here);
             return Err("EC 驱动初始化失败".into());
         }
+        crate::modules::diag::log_line(
+            "driver",
+            &format!(
+                "驱动已初始化（init_ec={init_ec}，service_started_here={service_started_here}，service_created_here={service_created_here}）"
+            ),
+        );
 
         let driver = Self {
             module,
@@ -218,10 +237,20 @@ impl EcDriver {
 
 impl PortIo for EcDriver {
     fn read_port(&self, address: u16) -> Result<u8, String> {
-        let mut value = 0;
-        if unsafe { (self.read_port)(address, &mut value, 1) } {
-            Ok(value)
+        // Blding 驱动的 GetBLDPortVal 无论 bSize 为何，都会让内核驱动把完整
+        // DWORD 写入输出缓冲区（内核侧 `mov dword ptr [rbx], eax`）。
+        // 这里必须提供 4 字节缓冲，避免覆盖相邻栈数据导致崩溃。
+        let mut value: u32 = 0;
+        let ok = unsafe {
+            (self.read_port)(address, (&mut value as *mut u32).cast::<u8>(), 1)
+        };
+        if ok {
+            Ok((value & 0xFF) as u8)
         } else {
+            crate::modules::diag::log_line(
+                "driver",
+                &format!("GetBLDPortVal(0x{address:04X}) 返回失败"),
+            );
             Err(format!("读取 EC 端口 0x{address:04X} 失败"))
         }
     }
@@ -254,9 +283,12 @@ impl RawPortSession {
 }
 
 pub(crate) fn open_raw_port_session() -> Result<RawPortSession, String> {
-    Ok(RawPortSession {
-        driver: EcDriver::load_with_init(false)?,
-    })
+    crate::modules::diag::log_line("driver", "打开原始端口会话（init_ec=false）");
+    let result = EcDriver::load_with_init(false);
+    if let Err(error) = &result {
+        crate::modules::diag::log_line("driver", &format!("打开原始端口会话失败：{error}"));
+    }
+    Ok(RawPortSession { driver: result? })
 }
 
 impl Drop for EcDriver {

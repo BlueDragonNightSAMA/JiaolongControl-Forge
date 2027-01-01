@@ -261,7 +261,7 @@ impl ControlForgeApp {
             (Page::Cpu, Icon::Cpu, "中央处理器"),
             (Page::Gpu, Icon::Gpu, "图形处理器"),
             (Page::RyzenSmu, Icon::Chip, "Ryzen SMU"),
-            (Page::Fan, Icon::Curve, "风扇与曲线"),
+            (Page::Fan, Icon::Fan, "风扇"),
             (Page::Battery, Icon::Bolt, "电池阈值"),
             (Page::Keyboard, Icon::Keys, "键盘"),
             (Page::Osd, Icon::Display, "OSD"),
@@ -897,13 +897,17 @@ impl ControlForgeApp {
             ))
             .child(self.battery_panel(cx))
             .child(self.power_flag_panel(cx))
-            .child(self.caption("就绪。阈值提交并回读确认后即可关闭窗口；原生阈值由 EC 固件维持，退出程序后仍生效。"))
+            .child(self.caption(format!(
+                "就绪。阈值提交并回读确认后即可关闭窗口；原生阈值由 EC 固件维持，退出程序后仍生效。诊断日志：{}",
+                crate::modules::diag::logs_dir_display()
+            )))
     }
 
     pub(super) fn battery_panel(&self, cx: &mut Context<Self>) -> Div {
         let status = self.battery.as_ref();
-        let supported = status.is_some_and(|value| value.supported);
-        let ready = supported && !self.battery_busy;
+        // 不再以“已读取且版本受支持”作为按钮前置条件：后端仍会做完整版本/状态校验，
+        // 未读取时点击会直接得到明确错误提示，而不是按钮无响应。
+        let ready = !self.battery_busy;
         let allow_discharge = self.battery_allow_initial_discharge;
         let status_body = match status {
             Some(value) => {
@@ -973,19 +977,34 @@ impl ControlForgeApp {
                     .child(self.section_label(Icon::Bolt, "电池充电阈值（BM5235 · 实验性）"))
                     .child(
                         div()
-                            .id("battery-read")
-                            .px_3()
-                            .py_1()
-                            .rounded(px(9.))
-                            .bg(self.sidebar_color())
-                            .border_1()
-                            .border_color(self.border_color())
-                            .when(self.battery_busy, |d| d.opacity(0.45))
-                            .when(!self.battery_busy, |d| {
-                                d.cursor_pointer().hover(|d| d.bg(self.tinted()))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.read_battery_status(cx)))
-                            .child("读取 EC 状态（只读）"),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(self.step_button(
+                                "battery-open-logs",
+                                "打开日志文件夹",
+                                |_this, _cx| crate::modules::diag::open_log_dir(),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("battery-read")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(9.))
+                                    .bg(self.sidebar_color())
+                                    .border_1()
+                                    .border_color(self.border_color())
+                                    .when(self.battery_busy, |d| d.opacity(0.45))
+                                    .when(!self.battery_busy, |d| {
+                                        d.cursor_pointer().hover(|d| d.bg(self.tinted()))
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.read_battery_status(cx)),
+                                    )
+                                    .child("读取 EC 状态（只读）"),
+                            ),
                     ),
             )
             .child(self.caption(
@@ -1132,9 +1151,7 @@ impl ControlForgeApp {
                             .when(ready, |d| d.cursor_pointer().hover(|d| d.opacity(0.88)))
                             .when(!ready, |d| d.opacity(0.45))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let can_write = this.battery.as_ref().is_some_and(|s| s.supported)
-                                    && !this.battery_busy;
-                                if can_write {
+                                if !this.battery_busy {
                                     this.apply_battery_threshold(cx);
                                 }
                             }))
@@ -1152,9 +1169,7 @@ impl ControlForgeApp {
                             .when(ready, |d| d.cursor_pointer().hover(|d| d.bg(self.tinted())))
                             .when(!ready, |d| d.opacity(0.45))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let can_write = this.battery.as_ref().is_some_and(|s| s.supported)
-                                    && !this.battery_busy;
-                                if can_write {
+                                if !this.battery_busy {
                                     this.restore_battery_default(cx);
                                 }
                             }))

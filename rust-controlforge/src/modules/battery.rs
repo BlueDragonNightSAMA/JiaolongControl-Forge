@@ -272,8 +272,20 @@ impl<'a> Ec<'a> {
         if !READ_ADDRESSES.contains(&address) {
             return Err(format!("EC 地址 0x{address:04X} 不在已验证白名单"));
         }
-        self.transact(0x92, &[(address >> 8) as u8, address as u8], true)?
-            .ok_or_else(|| "EC 读事务未返回数据".to_owned())
+        let result = self
+            .transact(0x92, &[(address >> 8) as u8, address as u8], true)
+            .and_then(|value| value.ok_or_else(|| "EC 读事务未返回数据".to_owned()));
+        match &result {
+            Ok(value) => crate::modules::diag::log_line(
+                "ec",
+                &format!("read 0x{address:04X} -> 0x{value:02X}"),
+            ),
+            Err(error) => crate::modules::diag::log_line(
+                "ec",
+                &format!("read 0x{address:04X} 失败：{error}"),
+            ),
+        }
+        result
     }
 
     /// Only analyzed mailbox writes are permitted:
@@ -288,6 +300,10 @@ impl<'a> Ec<'a> {
         if !fixed && !parameter {
             return Err("邮箱写入不在已分析的白名单内，已拒绝".into());
         }
+        crate::modules::diag::log_line(
+            "ec",
+            &format!("write 0x{address:04X} <- 0x{value:02X}（阈值/恢复邮箱）"),
+        );
         self.transact(0x93, &[(address >> 8) as u8, address as u8, value], false)
             .map(|_| ())
     }
@@ -301,20 +317,39 @@ impl<'a> Ec<'a> {
         if !fixed {
             return Err("网络唤醒标志写入不在已分析的白名单内，已拒绝".into());
         }
+        crate::modules::diag::log_line(
+            "ec",
+            &format!("write 0x{address:04X} <- 0x{value:02X}（网络唤醒邮箱）"),
+        );
         self.transact(0x93, &[(address >> 8) as u8, address as u8, value], false)
             .map(|_| ())
     }
 }
 
-fn with_ec<T>(operation: impl FnOnce(&mut Ec<'_>) -> Result<T, String>) -> Result<T, String> {
+fn with_ec<T>(
+    name: &str,
+    operation: impl FnOnce(&mut Ec<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    crate::modules::diag::log_line("battery", &format!("{name} 开始"));
     if POISONED.load(Ordering::SeqCst) {
-        return Err("EC 电池事务曾失败，模块已锁定；请重启程序后再操作".into());
+        let message = "EC 电池事务曾失败，模块已锁定；请重启程序后再操作".to_owned();
+        crate::modules::diag::log_line("battery", &format!("{name} 拒绝：{message}"));
+        return Err(message);
     }
     let mut guard = PORTS
         .lock()
         .map_err(|_| "电池端口锁异常".to_owned())?;
     if guard.is_none() {
-        *guard = Some(crate::modules::fan_control::open_raw_port_session()?);
+        match crate::modules::fan_control::open_raw_port_session() {
+            Ok(session) => *guard = Some(session),
+            Err(error) => {
+                crate::modules::diag::log_line(
+                    "battery",
+                    &format!("{name} 打开端口会话失败：{error}"),
+                );
+                return Err(error);
+            }
+        }
     }
     let ports = guard
         .as_ref()
@@ -327,6 +362,13 @@ fn with_ec<T>(operation: impl FnOnce(&mut Ec<'_>) -> Result<T, String>) -> Resul
     let result = operation(&mut ec);
     if ec.poisoned {
         POISONED.store(true, Ordering::SeqCst);
+        crate::modules::diag::log_line("battery", &format!("{name} 事务失败，模块已锁定（poison）"));
+    }
+    match &result {
+        Ok(_) => crate::modules::diag::log_line("battery", &format!("{name} 完成")),
+        Err(error) => {
+            crate::modules::diag::log_line("battery", &format!("{name} 失败：{error}"));
+        }
     }
     result
 }
@@ -552,7 +594,7 @@ fn status_from(snapshot: &EcSnapshot, os: Option<OsPower>) -> BatteryStatus {
 
 /// Read-only EC status snapshot (0x92 read transactions only, no EC RAM writes).
 pub fn read_status() -> Result<BatteryStatus, String> {
-    with_ec(|ec| {
+    with_ec("read_status", |ec| {
         let snapshot = snapshot(ec)?;
         let os = windows_power().ok();
         Ok(status_from(&snapshot, os))
@@ -574,7 +616,7 @@ fn disable_native_inner(ec: &mut Ec<'_>) -> Result<EcSnapshot, String> {
 
 /// Restore the default firmware charging policy (explicit user action only).
 pub fn disable_native() -> Result<BatteryStatus, String> {
-    with_ec(|ec| {
+    with_ec("disable_native", |ec| {
         let after = disable_native_inner(ec)?;
         Ok(status_from(&after, windows_power().ok()))
     })
@@ -592,7 +634,7 @@ pub fn enable_native(
     if !thresholds_valid(low, high) {
         return Err("阈值需满足 0 < 低阈值 < 高阈值 <= 100".into());
     }
-    with_ec(|ec| {
+    with_ec("enable_native", |ec| {
         let mut snap = snapshot(ec)?;
         if !version_supported(&snap.version) {
             return Err(format!(
@@ -680,14 +722,14 @@ fn flag_snapshot(ec: &mut Ec<'_>) -> Result<PowerFlagStatus, String> {
 
 /// Read the EC wake-on-LAN flag (0x83C1 bit 4) using only 0x92 read transactions.
 pub fn read_power_flag() -> Result<PowerFlagStatus, String> {
-    with_ec(|ec| flag_snapshot(ec))
+    with_ec("read_power_flag", |ec| flag_snapshot(ec))
 }
 
 /// Set or clear the EC wake-on-LAN flag through the firmware F0/03 (set) and
 /// F0/04 (clear) mailbox commands; F0/03 and F0/04 are verified only on EC
 /// 00.1F / 00.23 / 00.28. No whole-byte XDATA write is used.
 pub fn set_power_flag(enable: bool) -> Result<PowerFlagStatus, String> {
-    with_ec(|ec| {
+    with_ec("set_power_flag", |ec| {
         let before = flag_snapshot(ec)?;
         if !before.writable_version {
             return Err(format!(
