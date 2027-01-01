@@ -1,6 +1,7 @@
 mod brand;
 mod limits;
 mod logo_vector;
+mod native_dialogs;
 mod osd;
 mod sections;
 mod theme;
@@ -4007,46 +4008,23 @@ impl ControlForgeApp {
         }
         self.native_dialog_open = true;
         let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.ColorDialog; if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write(('{{0}},{{1}},{{2}}' -f $d.Color.R,$d.Color.G,$d.Color.B))}}"
-        );
         let (sender, receiver) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let output = crate::modules::background_command("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
-                .output();
-            let _ = sender.send(output);
+            let _ = sender.send(native_dialogs::pick_color(None, hwnd));
         });
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             let _ = this.update(cx, |this, cx| {
                 this.native_dialog_open = false;
                 match result {
-                    Ok(Ok(output)) if output.status.success() => {
-                        let values = String::from_utf8_lossy(&output.stdout)
-                            .trim()
-                            .split(',')
-                            .filter_map(|value| value.parse::<u8>().ok())
-                            .collect::<Vec<_>>();
-                        if values.len() == 3 {
-                            this.run_hardware_action(
-                                "应用自定义键盘颜色",
-                                move || {
-                                    crate::modules::oem::set_keyboard_color(
-                                        values[0], values[1], values[2],
-                                    )
-                                },
-                                cx,
-                            );
-                        }
+                    Ok(Ok(Some([r, g, b]))) => {
+                        this.run_hardware_action(
+                            "应用自定义键盘颜色",
+                            move || crate::modules::oem::set_keyboard_color(r, g, b),
+                            cx,
+                        );
                     }
-                    Ok(Ok(output)) => {
-                        this.notice = Some(format!(
-                            "颜色选择器打开失败：{}",
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        ));
-                        cx.notify();
-                    }
+                    Ok(Ok(None)) => {}
                     Ok(Err(error)) => {
                         this.notice = Some(format!("无法打开颜色选择器：{error}"));
                         cx.notify();
@@ -4842,43 +4820,26 @@ impl ControlForgeApp {
         }
         self.native_dialog_open = true;
         let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
-        let filter = "Images and GIF (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp|All files (*.*)|*.*";
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='{filter}'; if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write((-join ([Text.Encoding]::UTF8.GetBytes($d.FileName) | ForEach-Object {{ $_.ToString('X2') }})))}}"
-        );
         let (sender, receiver) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let output = crate::modules::background_command("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
-                .output();
-            let _ = sender.send(output);
+            let _ = sender.send(native_dialogs::pick_image_path(hwnd));
         });
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             let _ = this.update(cx, |this, cx| {
                 this.native_dialog_open = false;
                 match result {
-                    Ok(Ok(output)) if output.status.success() => {
-                        let path = decode_hex_utf8(String::from_utf8_lossy(&output.stdout).trim())
-                            .unwrap_or_default();
-                        if !path.is_empty() {
-                            let file_path = std::path::PathBuf::from(&path);
-                            if file_path.is_file() {
-                                this.config.appearance.background_image = Some(file_path);
-                                this.save_appearance(cx);
-                            } else {
-                                this.notice = Some(format!("所选背景文件不存在或无法读取：{path}"));
-                                cx.notify();
-                            }
+                    Ok(Ok(Some(path))) => {
+                        let file_path = std::path::PathBuf::from(&path);
+                        if file_path.is_file() {
+                            this.config.appearance.background_image = Some(file_path);
+                            this.save_appearance(cx);
+                        } else {
+                            this.notice = Some(format!("所选背景文件不存在或无法读取：{path}"));
+                            cx.notify();
                         }
                     }
-                    Ok(Ok(output)) => {
-                        this.notice = Some(format!(
-                            "打开文件选择器失败：{}",
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        ));
-                        cx.notify();
-                    }
+                    Ok(Ok(None)) => {}
                     Ok(Err(error)) => {
                         this.notice = Some(format!("无法打开文件选择器：{error}"));
                         cx.notify();
@@ -4914,48 +4875,38 @@ impl ControlForgeApp {
             _ => &self.config.appearance.text_color,
         };
         let initial = current.trim_start_matches('#');
-        let initial = if initial.len() == 6 && initial.chars().all(|c| c.is_ascii_hexdigit()) {
-            initial.to_owned()
+        let initial_rgb = if initial.len() == 6 && initial.chars().all(|c| c.is_ascii_hexdigit()) {
+            [
+                u8::from_str_radix(&initial[0..2], 16).unwrap_or(255),
+                u8::from_str_radix(&initial[2..4], 16).unwrap_or(255),
+                u8::from_str_radix(&initial[4..6], 16).unwrap_or(255),
+            ]
         } else {
-            "FFFFFF".into()
+            [255, 255, 255]
         };
         let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.ColorDialog; $d.Color=[System.Drawing.Color]::FromArgb([Convert]::ToInt32('{initial}',16)); if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write(('#{{0:X2}}{{1:X2}}{{2:X2}}' -f $d.Color.R,$d.Color.G,$d.Color.B))}}"
-        );
         let (sender, receiver) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let output = crate::modules::background_command("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
-                .output();
-            let _ = sender.send(output);
+            let _ = sender.send(native_dialogs::pick_color(Some(initial_rgb), hwnd));
         });
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             let _ = this.update(cx, |this, cx| {
                 this.native_dialog_open = false;
                 match result {
-                    Ok(Ok(output)) if output.status.success() => {
-                        let color = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                        if color.len() == 7 && color.starts_with('#') {
-                            this.config.appearance.theme = "custom".into();
-                            match field {
-                                0 => this.config.appearance.accent_color = color,
-                                1 => this.config.appearance.background_color = color,
-                                2 => this.config.appearance.sidebar_color = color,
-                                3 => this.config.appearance.panel_color = color,
-                                _ => this.config.appearance.text_color = color,
-                            }
-                            this.save_appearance(cx);
+                    Ok(Ok(Some([r, g, b]))) => {
+                        let color = format!("#{r:02X}{g:02X}{b:02X}");
+                        this.config.appearance.theme = "custom".into();
+                        match field {
+                            0 => this.config.appearance.accent_color = color,
+                            1 => this.config.appearance.background_color = color,
+                            2 => this.config.appearance.sidebar_color = color,
+                            3 => this.config.appearance.panel_color = color,
+                            _ => this.config.appearance.text_color = color,
                         }
+                        this.save_appearance(cx);
                     }
-                    Ok(Ok(output)) => {
-                        this.notice = Some(format!(
-                            "颜色选择器打开失败：{}",
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        ));
-                        cx.notify();
-                    }
+                    Ok(Ok(None)) => {}
                     Ok(Err(error)) => {
                         this.notice = Some(format!("无法打开颜色选择器：{error}"));
                         cx.notify();
@@ -6524,20 +6475,6 @@ fn append_debug_log(message: &str) {
             message.replace(['\r', '\n'], " ")
         );
     }
-}
-
-fn decode_hex_utf8(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    if bytes.len() % 2 != 0 {
-        return None;
-    }
-    let mut decoded = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let high = (pair[0] as char).to_digit(16)?;
-        let low = (pair[1] as char).to_digit(16)?;
-        decoded.push(((high << 4) | low) as u8);
-    }
-    String::from_utf8(decoded).ok()
 }
 
 fn estimated_noise_db(rpm: f64) -> u8 {
