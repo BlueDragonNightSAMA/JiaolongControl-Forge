@@ -908,6 +908,11 @@ impl ControlForgeApp {
             app.check_pawnio_installed(cx);
         } else {
             app.telemetry_message = "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
+            crate::modules::tray::update_snapshot(crate::modules::tray::TraySnapshot {
+                extreme: true,
+                autostart_enabled: app.config.startup.auto_start,
+                ..Default::default()
+            });
         }
         app
     }

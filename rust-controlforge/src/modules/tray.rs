@@ -608,7 +608,9 @@ fn handle_menu_command(cmd: usize, snapshot: &TraySnapshot) {
             let _ = thread::Builder::new()
                 .name("jiaolong-tray-fan".into())
                 .spawn(move || {
-                    let _ = crate::modules::oem::set_max_fan(next);
+                    // Match the in-app max-fan action: release manual fan control first.
+                    let _ = crate::modules::fan_control::stop()
+                        .and_then(|()| crate::modules::oem::set_max_fan(next));
                 });
         }
         IDM_AUTOSTART => {
