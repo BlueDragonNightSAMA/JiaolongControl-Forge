@@ -1,12 +1,19 @@
 {
   "id": "wanwo-ink",
   "name": "万我·墨金",
-  "accent_color": "#C99A5B",
+  "accent_color": "#D6A468",
   "background_color": "#0C0B0A",
   "sidebar_color": "#141210",
-  "panel_color": "#1D1A16",
-  "text_color": "#F2ECE2",
-  "muted_text_color": "#A89C8E",
-  "background_opacity": 0.60,
-  "background_image": "wallpaper.jpg"
+  "panel_color": "#1C1916",
+  "text_color": "#F2EDE5",
+  "muted_text_color": "#A89C8D",
+  "background_opacity": 0.62,
+  "background_image": "wallpaper.jpg",
+  "hero_image": "hero.jpg",
+  "hero": {
+    "cpu_color": "#D6A468",
+    "gpu_color": "#C48A5E",
+    "mode_color": "#D6A468",
+    "title_color": "#E9C795"
+  }
 }
