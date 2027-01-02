@@ -173,6 +173,8 @@ pub struct ControlForgeApp {
     )>,
     hotkey_listening: bool,
     hotkey_capture: Option<(crate::modules::hotkeys::HotkeyEvent, gpui::FocusHandle)>,
+    /// 本次录制是否为「追加绑定」模式（同一功能可绑多个组合键）。
+    hotkey_capture_append: bool,
     theme_menu_open: bool,
     gpu_device_info: Option<String>,
     gpu_devices: Vec<String>,
@@ -330,6 +332,7 @@ impl ControlForgeApp {
             keyboard_hook_last_lock: None,
             hotkey_listening: false,
             hotkey_capture: None,
+            hotkey_capture_append: false,
             theme_menu_open: false,
             gpu_device_info: None,
             gpu_devices: Vec::new(),
@@ -556,15 +559,24 @@ impl ControlForgeApp {
             .collect()
     }
 
-    /// 某个功能的当前绑定展示文本；未绑定时为空。
-    fn hotkey_binding_text(&self, event: crate::modules::hotkeys::HotkeyEvent) -> String {
+    /// 某个功能的全部绑定展示文本；未绑定时为空。
+    fn hotkey_binding_chips(
+        &self,
+        event: crate::modules::hotkeys::HotkeyEvent,
+    ) -> Vec<(String, u8, u16)> {
         let id = event.id();
         self.config
             .hotkeys
             .iter()
-            .find(|binding| binding.action == id && binding.key != 0)
-            .map(|binding| crate::modules::hotkeys::binding_display(binding.modifiers, binding.key))
-            .unwrap_or_default()
+            .filter(|binding| binding.action == id && binding.key != 0)
+            .map(|binding| {
+                (
+                    crate::modules::hotkeys::binding_display(binding.modifiers, binding.key),
+                    binding.modifiers,
+                    binding.key,
+                )
+            })
+            .collect()
     }
 
     /// 全局热键事件流：事件驱动，无热键按下时零开销。
@@ -678,10 +690,20 @@ impl ControlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let append = self
+            .config
+            .hotkeys
+            .iter()
+            .any(|binding| binding.action == event.id() && binding.key != 0);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         self.hotkey_capture = Some((event, focus));
-        self.notice = Some("请按下新的组合键（需包含 Ctrl/Alt/Win），Esc 取消".into());
+        self.hotkey_capture_append = append;
+        self.notice = Some(if append {
+            "请按下新的组合键（将为该功能追加绑定，需包含 Ctrl/Alt/Win），Esc 取消".into()
+        } else {
+            "请按下新的组合键（需包含 Ctrl/Alt/Win），Esc 取消".into()
+        });
         cx.notify();
     }
 
@@ -742,9 +764,56 @@ impl ControlForgeApp {
             return true;
         }
         let action_id = target.id().to_owned();
-        self.config
+        // 冲突检查：组合键已分配给其他功能时拒绝，避免静默抢占。
+        if let Some(conflict) = self.config.hotkeys.iter().find(|binding| {
+            binding.key == vk
+                && binding.modifiers == mods
+                && binding.action != action_id
+        }) {
+            let label = crate::modules::hotkeys::HotkeyEvent::parse(&conflict.action)
+                .map(|e| e.label())
+                .unwrap_or("其他功能");
+            self.hotkey_capture = None;
+            self.notice = Some(format!(
+                "{} 已分配给「{}」，请先在对应行清除绑定或换一个组合键",
+                binding_display(mods, vk),
+                label
+            ));
+            cx.notify();
+            return true;
+        }
+        let duplicate = self
+            .config
             .hotkeys
-            .retain(|binding| binding.action != action_id);
+            .iter()
+            .any(|binding| binding.action == action_id && binding.modifiers == mods && binding.key == vk);
+        if duplicate {
+            self.hotkey_capture = None;
+            self.notice = Some(format!("{} 已绑定此功能", binding_display(mods, vk)));
+            cx.notify();
+            return true;
+        }
+        if !self.hotkey_capture_append {
+            self.config
+                .hotkeys
+                .retain(|binding| binding.action != action_id);
+        }
+        if self
+            .config
+            .hotkeys
+            .iter()
+            .filter(|binding| binding.key != 0)
+            .count()
+            >= crate::modules::hotkeys::MAX_BINDINGS
+        {
+            self.hotkey_capture = None;
+            self.notice = Some(format!(
+                "快捷键数量已达上限（{} 个），请先清除部分绑定再添加",
+                crate::modules::hotkeys::MAX_BINDINGS
+            ));
+            cx.notify();
+            return true;
+        }
         self.config.hotkeys.push(crate::config::HotkeyBinding {
             action: action_id,
             modifiers: mods,
@@ -4355,7 +4424,7 @@ impl ControlForgeApp {
         self.panel()
             .child(self.section_label(Icon::Keys, "功能快捷键"))
             .child(self.caption(
-                "全局热键在系统任意界面生效；组合键需包含 Ctrl、Alt 或 Win 修饰键。空闲时零开销（消息窗口等待，不轮询）。",
+                "全局热键在系统任意界面生效；组合键需包含 Ctrl、Alt 或 Win 修饰键。每个功能可绑定多个组合键：点「+ 添加快捷键」追加录制，绑定 chip 上的 × 可单独移除。空闲时零开销（消息窗口等待，不轮询）。",
             ))
             .children(rows)
     }
@@ -4365,13 +4434,14 @@ impl ControlForgeApp {
         event: crate::modules::hotkeys::HotkeyEvent,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let binding_text = self.hotkey_binding_text(event);
         let capturing = self
             .hotkey_capture
             .as_ref()
             .map(|(target, _)| *target == event)
             .unwrap_or(false);
         let action_id = event.id().to_owned();
+        let chips = self.hotkey_binding_chips(event);
+        let has_bindings = !chips.is_empty();
         let mut row = self.setting_row(Icon::Keys, event.label(), event.desc());
         if capturing {
             let focus = self
@@ -4399,69 +4469,71 @@ impl ControlForgeApp {
                     .child("按下新组合键…（Esc 取消）"),
             );
         } else {
-            let binding_chip = if binding_text.is_empty() {
-                self.caption("未设置")
+            let mut controls = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap_2();
+            if chips.is_empty() {
+                controls = controls.child(self.caption("未设置"));
             } else {
+                for (text, mods, key) in chips {
+                    let clear_id = action_id.clone();
+                    controls = controls.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .text_xs()
+                            .child(text)
+                            .child(
+                                div()
+                                    .id(format!("hotkey-del-{action_id}-{mods}-{key}"))
+                                    .px_1()
+                                    .cursor_pointer()
+                                    .text_color(self.muted_text_color())
+                                    .hover(|d| d.text_color(rgb(0xF87171)))
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.config.hotkeys.retain(|binding| {
+                                            !(binding.action == clear_id
+                                                && binding.modifiers == mods
+                                                && binding.key == key)
+                                        });
+                                        let _ = this.config.save();
+                                        this.apply_hotkey_bindings(cx);
+                                    })),
+                            ),
+                    );
+                }
+            }
+            let add_label = if has_bindings {
+                "+ 添加快捷键"
+            } else {
+                "设置快捷键"
+            };
+            controls = controls.child(
                 div()
+                    .id(format!("hotkey-set-{action_id}"))
                     .px_3()
                     .py_1()
                     .rounded(px(9.))
                     .border_1()
                     .border_color(self.border_color())
                     .bg(self.sidebar_color())
-                    .text_xs()
-                    .child(binding_text)
-            };
-            let mut controls = div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(binding_chip)
-                .child(
-                    div()
-                        .id(format!("hotkey-set-{action_id}"))
-                        .px_3()
-                        .py_1()
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(self.border_color())
-                        .bg(self.sidebar_color())
-                        .cursor_pointer()
-                        .hover(|d| d.bg(self.tinted()))
-                        .child("设置快捷键")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.begin_hotkey_capture(event, window, cx)
-                        })),
-                );
-            if self
-                .config
-                .hotkeys
-                .iter()
-                .any(|binding| binding.action == action_id && binding.key != 0)
-            {
-                let clear_id = action_id.clone();
-                controls = controls.child(
-                    div()
-                        .id(format!("hotkey-clear-{action_id}"))
-                        .px_3()
-                        .py_1()
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(self.border_color())
-                        .bg(self.sidebar_color())
-                        .cursor_pointer()
-                        .hover(|d| d.bg(self.tinted()))
-                        .child("清除")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.config
-                                .hotkeys
-                                .retain(|binding| binding.action != clear_id);
-                            let _ = this.config.save();
-                            this.apply_hotkey_bindings(cx);
-                        })),
-                );
-            }
+                    .cursor_pointer()
+                    .hover(|d| d.bg(self.tinted()))
+                    .child(add_label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.begin_hotkey_capture(event, window, cx)
+                    })),
+            );
             row = row.child(controls);
         }
         row
@@ -4897,9 +4969,9 @@ impl ControlForgeApp {
         appearance.theme = mode.into();
         appearance.preset = preset.key.into();
         appearance.accent_color = if mode == "light" { "#0067C0" } else { "#4CC2FF" }.into();
-        appearance.background_color = "#1E1E1E".into();
+        appearance.background_color = "#1F1F1F".into();
         appearance.sidebar_color = "#1A1A1A".into();
-        appearance.panel_color = "#2A2A2A".into();
+        appearance.panel_color = "#2B2B2B".into();
         appearance.text_color = "#FFFFFF".into();
         appearance.muted_text_color = "#9D9D9D".into();
         appearance.background_opacity = preset.opacity;

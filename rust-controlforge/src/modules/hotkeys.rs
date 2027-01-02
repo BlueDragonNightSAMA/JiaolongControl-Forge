@@ -12,6 +12,9 @@ pub const MOD_WIN: u8 = 0x08;
 
 /// 可绑定全局热键的功能动作。全部复用现有的一键操作，不新增任何硬件写入路径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 全局热键注册上限（RegisterHotKey 槽位，默认绑定占 4 个）。
+pub const MAX_BINDINGS: usize = 16;
+
 pub enum HotkeyEvent {
     ToggleExtreme,
     CyclePerformanceMode,
@@ -223,7 +226,7 @@ mod windows_impl {
     const WM_HOTKEY: u32 = 0x0312;
     const WM_QUIT: u32 = 0x0012;
     const WM_APP_RELOAD: u32 = 0x8000; // WM_APP 区间起点 +0，避免与常用值冲突
-    const MAX_HOTKEYS: usize = 16;
+    const MAX_HOTKEYS: usize = super::MAX_BINDINGS;
 
     #[repr(C)]
     struct WndClassW {

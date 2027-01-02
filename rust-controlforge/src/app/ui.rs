@@ -83,7 +83,8 @@ impl ControlForgeApp {
         if self.is_light_theme() {
             gpui::rgba(0x00000014)
         } else {
-            gpui::rgba(0xffffff14)
+            // Argus 深色卡片描边近隐形：白 6% 而非 8%。
+            gpui::rgba(0xffffff10)
         }
     }
     pub(super) fn chart_secondary_color(&self) -> Rgba {
@@ -141,20 +142,30 @@ impl ControlForgeApp {
     }
     pub(super) fn cell(&self) -> Div {
         let has_bg = self.has_background_image();
+        // 深色模式嵌套卡：从面板色向黑轻混得到细腻层次（Argus 式），
+        // 避免直接用侧栏色造成与卡片之间生硬的大反差色块。
+        let dark_fill = self
+            .panel_color()
+            .blend(gpui::Rgba {
+                a: 0.18,
+                ..gpui::rgb(0x000000)
+            });
+        let (cell_bg, cell_border) = if has_bg {
+            (
+                surface_alpha(self.sidebar_color(), 0.78),
+                surface_alpha(self.border_color(), 0.72),
+            )
+        } else if self.is_light_theme() {
+            (self.sidebar_color(), self.border_color())
+        } else {
+            (dark_fill, gpui::rgba(0xffffff0A))
+        };
         div()
             .min_w_0()
             .rounded(px(12.))
-            .bg(if has_bg {
-                surface_alpha(self.sidebar_color(), 0.78)
-            } else {
-                self.sidebar_color()
-            })
+            .bg(cell_bg)
             .border_1()
-            .border_color(if has_bg {
-                surface_alpha(self.border_color(), 0.72)
-            } else {
-                self.border_color()
-            })
+            .border_color(cell_border)
             .px_4()
             .py_2()
     }
