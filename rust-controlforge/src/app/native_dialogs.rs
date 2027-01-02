@@ -350,6 +350,7 @@ mod windows_impl {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(unused_imports)]
 pub(super) use windows_impl::{pick_color, pick_image_path};
 
 #[cfg(not(target_os = "windows"))]

@@ -187,7 +187,7 @@ impl ControlForgeApp {
     }
 
     /// 背景图选择浮层（居中卡片 + 遮罩）。
-    pub(super) fn picker_modal(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn picker_modal(&self, cx: &mut Context<Self>) -> gpui::Div {
         let Some(picker) = self.file_picker.as_ref() else {
             return div();
         };
@@ -470,6 +470,7 @@ impl ControlForgeApp {
                             .min_h_0()
                             .child(
                                 div()
+                                    .id("picker-quick")
                                     .w(px(120.))
                                     .flex_shrink_0()
                                     .flex()
