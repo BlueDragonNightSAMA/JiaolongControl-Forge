@@ -3,12 +3,26 @@ mod app;
 mod config;
 mod modules;
 
-use gpui::{px, App, AppContext, Bounds, Size, TaskExt as _, WindowBounds, WindowOptions};
+use gpui::{
+    px, App, AppContext, Bounds, Size, TaskExt as _, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions,
+};
 use gpui_platform::application;
 use std::env;
 use std::time::Duration;
 
 fn main() {
+    modules::diag::install_panic_hook();
+    modules::diag::log_line(
+        "app",
+        &format!(
+            "启动 JiaoLong Control-Forge v{}（exe={}）",
+            app::APP_VERSION,
+            std::env::current_exe()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "unknown".into())
+        ),
+    );
     app::ensure_brand_assets();
     application().run(|cx: &mut App| {
         cx.set_app_identity("JiaoLong.ControlForge", "JiaoLong Control-Forge");
@@ -22,6 +36,7 @@ fn main() {
             return;
         }
         let saved_config = config::AppConfig::load();
+        modules::tray::set_icon_data_enabled(saved_config.tray.show_icon_data);
         let appearance = saved_config.appearance;
         let bounds = Bounds::centered(
             None,
@@ -41,7 +56,16 @@ fn main() {
         let mode_override = force_extreme.then_some(true);
         let is_extreme =
             force_extreme || saved_config.performance_mode == config::PerformanceMode::Extreme;
+        let material = appearance.material();
         let boot_minimized = boot_mode && (saved_config.startup.boot_minimized || is_extreme);
+        let window_background = match material {
+            config::BackdropMaterial::Mica => WindowBackgroundAppearance::MicaBackdrop,
+            config::BackdropMaterial::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
+            // 亚克力与纯色都先用 Opaque 创建，首帧渲染时再由 app::backdrop 统一应用。
+            config::BackdropMaterial::Acrylic | config::BackdropMaterial::Solid => {
+                WindowBackgroundAppearance::Opaque
+            }
+        };
 
         cx.open_window(
             WindowOptions {
@@ -52,6 +76,7 @@ fn main() {
                 is_resizable: true,
                 is_minimizable: true,
                 window_min_size: Some(Size::new(px(900.0), px(600.0))),
+                window_background,
                 inactive_frame_interval: Some(Duration::from_millis(if is_extreme {
                     500
                 } else {

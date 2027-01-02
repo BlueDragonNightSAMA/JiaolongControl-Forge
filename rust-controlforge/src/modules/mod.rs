@@ -1,7 +1,9 @@
 pub mod audio;
 pub mod autostart;
-pub mod battery_threshold;
+pub mod battery;
+pub mod diag;
 pub mod fan_control;
+pub mod hotkeys;
 pub mod keyboard_gradient;
 pub mod keyboard_hook;
 pub mod media_session;

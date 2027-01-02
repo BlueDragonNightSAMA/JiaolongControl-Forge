@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - dev
+      - "windows/X86-64"
+  pull_request:
+    branches:
+      - "windows/X86-64"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build & test (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust-controlforge -> target"
+
+      - name: Cargo test
+        run: cargo test --manifest-path "rust-controlforge/Cargo.toml"
+
+      - name: Cargo build (release)
+        run: cargo build --release --manifest-path "rust-controlforge/Cargo.toml"
+
+      - name: Cargo check installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "rust-controlforge/target" | Out-Null
+          if (-not (Test-Path "rust-controlforge/target/payload.zip")) {
+            Set-Content -Path "rust-controlforge/target/payload.zip" -Value "stub" -NoNewline
+          }
+          cargo check --manifest-path "rust-controlforge/Cargo.toml" --features installer --bin jiaolong-installer
+
+      - name: Package portable test build
+        shell: pwsh
+        run: |
+          $out = "dist/JiaoLongControl-Forge-dev"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "rust-controlforge/target/release/jiaolong-control-forge.exe" "$out/JiaoLongControl-Forge.exe"
+          Copy-Item -Recurse -Force "rust-controlforge/assets" "$out/assets"
+          Copy-Item -Recurse -Force "JiaoLongControl/Drivers" "$out/Drivers"
+          New-Item -ItemType Directory -Force -Path "$out/config" | Out-Null
+          Compress-Archive -Path "$out/*" -DestinationPath "dist/JiaoLongControl-Forge-dev.zip" -Force
+
+      - name: Upload portable test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: jiaolong-control-forge-dev
+          path: dist/JiaoLongControl-Forge-dev.zip
+          if-no-files-found: error
+          retention-days: 14

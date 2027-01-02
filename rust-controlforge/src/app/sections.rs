@@ -11,9 +11,12 @@ pub(super) enum Section {
     Alerts,
     Layout,
     Preview,
-    Display,
     Startup,
+    General,
+    Animation,
     Performance,
+    FanControls,
+    FanCurve,
 }
 use Section::*;
 
@@ -22,6 +25,7 @@ use Section::*;
 pub(super) struct Selection {
     smu: usize,
     gpu: usize,
+    fan: usize,
     osd: usize,
     settings: usize,
 }
@@ -57,11 +61,17 @@ impl Selection {
             Page::Settings => (
                 "系统设置",
                 &[
-                    (Display, "界面显示"),
                     (Startup, "启动设置"),
+                    (General, "常规设置"),
+                    (Animation, "动画"),
                     (Performance, "性能模式"),
                 ],
                 self.settings,
+            ),
+            Page::Fan => (
+                "风扇",
+                &[(FanControls, "风扇控制"), (FanCurve, "风扇曲线")],
+                self.fan,
             ),
             _ => return None,
         })
@@ -79,6 +89,7 @@ impl Selection {
         match page {
             Page::RyzenSmu => self.smu = index,
             Page::Gpu => self.gpu = index,
+            Page::Fan => self.fan = index,
             Page::Settings => self.settings = index,
             Page::Osd => self.osd = index,
             _ => {}
@@ -126,10 +137,16 @@ impl ControlForgeApp {
                             .hover(|h| h.bg(self.sidebar_color()).text_color(self.text_color()))
                     })
                     .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.sections.select(page, key);
-                        cx.notify();
-                    }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.sections.current(page) != Some(key) {
+                                this.motion.note_page_change();
+                            }
+                            this.sections.select(page, key);
+                            if page == Page::Settings && key == General {
+                                this.refresh_lock_states(cx);
+                            }
+                            cx.notify();
+                        }))
             }));
         div()
             .flex_shrink_0()
@@ -864,6 +881,52 @@ impl ControlForgeApp {
                     o.enabled,
                 )),
             Some(Layout) => {
+                let style_panel = self
+                    .panel()
+                    .gap_2()
+                    .child(self.section_label(Icon::Color, "浮窗样式"))
+                    .child(
+                        self.option_grid(available).children(
+                            OsdStyle::ALL.into_iter().map(|style| {
+                                let selected = o.style == style;
+                                let id = match style {
+                                    OsdStyle::Ribbon => "osd-style-ribbon",
+                                    OsdStyle::Capsule => "osd-style-capsule",
+                                };
+                                self.cell()
+                                    .id(id)
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(self.tinted()))
+                                    .when(selected, |d| {
+                                        d.bg(self.tinted()).border_color(self.accent_color())
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(self.heading(style.label()))
+                                            .when(selected, |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_color(self.accent_color())
+                                                        .child("✓"),
+                                                )
+                                            }),
+                                    )
+                                    .child(self.caption(style.description()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_osd_style(style, cx)
+                                    }))
+                            }),
+                        ),
+                    )
+                    .child(self.caption(
+                        "灵动胶囊采用亚克力半透明质感（半透明玻璃底 + 顶部高光 + 亮边描边，可透出桌面）；位置、缩放、不透明度与时长沿用下方设置。",
+                    ));
                 let mut position = self
                     .panel()
                     .gap_2()
@@ -912,7 +975,7 @@ impl ControlForgeApp {
                             )),
                     );
                 }
-                page = page.child(position);
+                page = page.child(style_panel).child(position);
                 page.child(
                     self.panel()
                         .gap_2()
@@ -1024,8 +1087,307 @@ impl ControlForgeApp {
                 ),
         }
     }
+    /// 「设置 → 常规设置」页签：原独立的「常规设置」页（设备快捷开关）合并至此。
+    pub(super) fn general_settings_body(&self, available: f32, cx: &mut Context<Self>) -> Div {
+        let lock_items = [
+            (LockKey::Caps, "大写键锁定"),
+            (LockKey::Num, "数字键锁定"),
+            (LockKey::Fn, "功能键锁定"),
+            (LockKey::Touchpad, "触摸板锁定"),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                self.panel()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(self.section_label(Icon::Keys, "锁定控制"))
+                            .child(self.step_button(
+                                "refresh-lock-states",
+                                if self.lock_states_loading {
+                                    "读取中…"
+                                } else {
+                                    "刷新状态"
+                                },
+                                Self::refresh_lock_states,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(if available >= 800. { 4 } else { 2 })
+                            .gap_2()
+                            .children(lock_items.into_iter().enumerate().map(
+                                |(index, (key, label))| {
+                                    let status = match self.lock_states[index] {
+                                        Some(true) => "已开启",
+                                        Some(false) => "已关闭",
+                                        None if self.lock_states_loading => "读取中…",
+                                        None => "未知",
+                                    };
+                                    div()
+                                        .id(format!("lock-control-{index}"))
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(9.))
+                                        .border_1()
+                                        .border_color(self.border_color())
+                                        .bg(self.sidebar_color())
+                                        .cursor_pointer()
+                                        .when(self.hardware_action_pending, |this| {
+                                            this.opacity(0.5)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_lock(key, cx)
+                                        }))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .hover(|d| d.bg(self.tinted()))
+                                        .child(label)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(self.caption(status))
+                                                .when_some(self.lock_states[index], |d, on| {
+                                                    d.child(self.switch(on))
+                                                }),
+                                        )
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                self.panel()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(self.heading("机身 Logo 灯"))
+                    .child({
+                        let logo_is_on = self.logo_light == Some(true);
+                        let logo_is_off = self.logo_light == Some(false);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.caption(match self.logo_light {
+                                Some(true) => "当前：已开启",
+                                Some(false) => "当前：已关闭",
+                                None => "当前：未知",
+                            }))
+                            .child(
+                                div()
+                                    .id("logo-light-on")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .when(logo_is_on, |d| {
+                                        d.bg(self.accent_color()).text_color(self.on_accent())
+                                    })
+                                    .when(!logo_is_on, |d| {
+                                        d.border_1()
+                                            .border_color(self.border_color())
+                                            .bg(self.sidebar_color())
+                                            .hover(|h| h.bg(self.tinted()))
+                                    })
+                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.logo_light = Some(true);
+                                        this.run_hardware_action(
+                                            "开启 Logo 灯",
+                                            || crate::modules::oem::set_logo_light(true),
+                                            cx,
+                                        )
+                                    }))
+                                    .child("开启"),
+                            )
+                            .child(
+                                div()
+                                    .id("logo-light-off")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .when(logo_is_off, |d| {
+                                        d.bg(self.accent_color()).text_color(self.on_accent())
+                                    })
+                                    .when(!logo_is_off, |d| {
+                                        d.border_1()
+                                            .border_color(self.border_color())
+                                            .bg(self.sidebar_color())
+                                            .hover(|h| h.bg(self.tinted()))
+                                    })
+                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.logo_light = Some(false);
+                                        this.run_hardware_action(
+                                            "关闭 Logo 灯",
+                                            || crate::modules::oem::set_logo_light(false),
+                                            cx,
+                                        )
+                                    }))
+                                    .child("关闭"),
+                            )
+                    }),
+            )
+            .child(
+                self.panel()
+                    .gap_2()
+                    .child(self.heading("控制偏好"))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(if available >= 650. { 2 } else { 1 })
+                            .gap_2()
+                            .child(self.config_toggle(
+                                "general-merge-fan-curves",
+                                "合并 CPU / GPU 风扇曲线",
+                                self.config.fan.merge_curves,
+                                "fan.merge_curves",
+                                cx,
+                            ))
+                            .child(self.config_toggle(
+                                "general-cpu-per-core-optimizer",
+                                "CPU 页面使用分核心偏移",
+                                self.config.startup.cpu_curve_optimizer_per_core,
+                                "startup.cpu_curve_optimizer_per_core",
+                                cx,
+                            )),
+                    )
+                    .child(self.caption("合并后，自动风扇控制会使用同一条温度曲线。")),
+            )
+    }
+
+    /// 动画设置：窗口过渡、入口淡入与界面动效，默认跟随 Windows「动画效果」。
+    pub(super) fn animation_settings_body(&self, _available: f32, cx: &mut Context<Self>) -> Div {
+        let sys = motion::windows_animations_enabled();
+        let win_on = self.window_transition_enabled();
+        let ui_on = self.ui_animation_enabled();
+        let entry_on = self.entry_fade_enabled();
+        let win_follow = self.config.animation.window_transition.is_none();
+        let ui_follow = self.config.animation.ui_animation.is_none();
+        let toggle_row = |kind: Icon,
+                          title: &'static str,
+                          desc: &'static str,
+                          action: &'static str,
+                          on: bool,
+                          follow: bool,
+                          cx: &mut Context<Self>| {
+            self.setting_row(kind, title, desc)
+                .id(action)
+                .cursor_pointer()
+                .hover(|d| d.opacity(0.92))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(self.caption(if follow {
+                            "跟随 Windows（开）"
+                        } else if on {
+                            "开"
+                        } else {
+                            "关"
+                        }))
+                        .child(self.switch(on)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_config_bool(action, cx);
+                    cx.notify();
+                }))
+        };
+        let mut body = self
+            .section_stack()
+            .child(
+                self.panel()
+                    .child(self.section_label(Icon::Pulse, "动画"))
+                    .child(self.caption(format!(
+                        "Windows「动画效果」当前为{}；窗口过渡与界面动画默认跟随系统设置，修改后立即生效。",
+                        if sys { "开启" } else { "关闭" }
+                    ))),
+            )
+            .child(toggle_row(
+                Icon::Display,
+                "窗口过渡动画",
+                "窗口显示、隐藏、最小化与还原时的淡入淡出。跟随 Windows 的「动画效果」设置。",
+                "animation.window_transition",
+                win_on,
+                win_follow,
+                cx,
+            ))
+            .child(toggle_row(
+                Icon::Rocket,
+                "入口淡入",
+                "从托盘图标、全局快捷键或开机恢复等入口打开控制台时淡入；关闭时直接显示，系统卡顿时也能尽快看到。仅在窗口过渡动画开启时生效。",
+                "animation.entry_fade",
+                entry_on,
+                false,
+                cx,
+            ))
+            .child(toggle_row(
+                Icon::Color,
+                "界面动画",
+                "页面和弹窗的过渡、侧栏选中标记滑动，以及图标的悬停动效。默认跟随 Windows 的「动画效果」设置。",
+                "animation.ui_animation",
+                ui_on,
+                ui_follow,
+                cx,
+            ));
+        if !win_follow || !ui_follow {
+            let mut resets = div().flex().flex_wrap().gap_2();
+            if !win_follow {
+                resets = resets.child(
+                    div()
+                        .id("animation-window-follow-system")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(self.border_color())
+                        .bg(self.sidebar_color())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(self.tinted()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_config_bool("animation.window_follow_system", cx);
+                            cx.notify();
+                        }))
+                        .child(self.caption("窗口过渡：恢复跟随系统")),
+                );
+            }
+            if !ui_follow {
+                resets = resets.child(
+                    div()
+                        .id("animation-ui-follow-system")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(self.border_color())
+                        .bg(self.sidebar_color())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(self.tinted()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_config_bool("animation.ui_follow_system", cx);
+                            cx.notify();
+                        }))
+                        .child(self.caption("界面动画：恢复跟随系统")),
+                );
+            }
+            body = body.child(resets);
+        }
+        body
+    }
+
     pub(super) fn settings_page(&self, available: f32, cx: &mut Context<Self>) -> Div {
-        let a = &self.config.appearance;
         let s = &self.config.startup;
         let release_url = self.latest_release_url.clone();
         let update_card = self
@@ -1216,6 +1578,7 @@ impl ControlForgeApp {
                             .child("QQ 群"),
                     ),
             );
+        // 电池阈值原作者致谢卡片（合并自上游 v0.2.3）。
         let battery_author_card = self
             .panel()
             .flex_row()
@@ -1244,7 +1607,7 @@ impl ControlForgeApp {
                             .flex_col()
                             .gap_0p5()
                             .child(self.heading("哦啵啵啵oo"))
-                            .child(self.caption("蛟龙16Pro电池电量阀值控制作者")),
+                            .child(self.caption("蛟龙 16 Pro 电池电量阈值控制作者")),
                     ),
             )
             .child(
@@ -1347,6 +1710,8 @@ impl ControlForgeApp {
                     ],
                     cx,
                 )),
+            Some(General) => self.general_settings_body(available, cx),
+            Some(Animation) => self.animation_settings_body(available, cx),
             Some(Performance) => self
                 .panel()
                 .child(self.section_label(Icon::Bolt, "极致性能模式"))
@@ -1369,6 +1734,60 @@ impl ControlForgeApp {
                         .on_click(
                             cx.listener(|this, _, _, cx| this.toggle_extreme_performance(cx)),
                         ))
+                .child(self.caption(
+                    "开启后从托盘恢复控制台窗口时会自动关闭极致性能模式并恢复完整遥测；关闭该选项则允许在保持极致模式的情况下查看控制台。",
+                ))
+                .child(
+                    self.cell()
+                        .id("toggle-close-extreme-on-window-show")
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .cursor_pointer()
+                        .child(if self.config.tray.disable_extreme_on_show {
+                            "打开控制台窗口时自动关闭极致性能模式：已开启"
+                        } else {
+                            "打开控制台窗口时自动关闭极致性能模式：已关闭"
+                        })
+                        .child(self.switch(self.config.tray.disable_extreme_on_show))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.tray.disable_extreme_on_show =
+                                !this.config.tray.disable_extreme_on_show;
+                            this.notice = Some(if this.config.tray.disable_extreme_on_show {
+                                "打开控制台窗口时自动关闭极致性能模式已开启".into()
+                            } else {
+                                "打开控制台窗口将保持极致性能模式".into()
+                            });
+                            let _ = this.config.save();
+                            cx.notify();
+                        })))
+                .child(self.caption(
+                    "关闭后托盘悬浮提示与右键菜单不再显示温度/功耗/风扇数据，也不再刷新托盘图标文字；极致性能模式下的托盘低频硬件采样将完全停止，托盘菜单操作仍可正常使用。",
+                ))
+                .child(
+                    self.cell()
+                        .id("toggle-tray-icon-data")
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .cursor_pointer()
+                        .child(if self.config.tray.show_icon_data {
+                            "托盘图标数据显示：已开启"
+                        } else {
+                            "托盘图标数据显示：已关闭（最低开销）"
+                        })
+                        .child(self.switch(self.config.tray.show_icon_data))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.tray.show_icon_data = !this.config.tray.show_icon_data;
+                            this.notice = Some(if this.config.tray.show_icon_data {
+                                "托盘图标数据显示已开启".into()
+                            } else {
+                                "托盘图标数据显示已关闭：停止托盘数据刷新与低频采样".into()
+                            });
+                            let _ = this.config.save();
+                            this.apply_tray_icon_data_setting();
+                            cx.notify();
+                        })))
                 .child(
                     self.cell()
                         .id("toggle-debug-logging")
@@ -1393,145 +1812,7 @@ impl ControlForgeApp {
                             cx.notify();
                         })),
                 ),
-            _ => self
-                .section_stack()
-                .child(
-                    self.panel()
-                        .child(self.section_label(Icon::Color, "界面主题"))
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(if available >= 560. { 4 } else { 2 })
-                                .gap_2()
-                                .children(
-                                    [
-                                        ("system", "跟随 Windows"),
-                                        ("light", "浅色"),
-                                        ("dark", "深色"),
-                                        ("custom", "自定义配色"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(key, label)| {
-                                        self.cell()
-                                            .id(format!("theme-{key}"))
-                                            .px_1()
-                                            .text_center()
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(self.tinted()))
-                                            .when(a.theme == key, |d| {
-                                                d.bg(self.tinted())
-                                                    .border_color(self.accent_color())
-                                            })
-                                            .child(label)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_theme(key, cx)
-                                            }))
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(if available >= 720. {
-                                    5
-                                } else if available >= 500. {
-                                    3
-                                } else {
-                                    2
-                                })
-                                .gap_2()
-                                .children(
-                                    ["主色", "背景色", "侧栏色", "面板色", "文字色"]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, name)| self.color_button(name, i as u8, cx)),
-                                ),
-                        ),
-                )
-                .child(
-                    self.panel()
-                        .child(self.section_label(Icon::Display, "窗口与背景"))
-                        .child(
-                            self.option_grid(available)
-                                .child(
-                                    self.cell()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(self.caption("界面缩放"))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .justify_between()
-                                                .items_center()
-                                                .child(self.step_button(
-                                                    "scale-down",
-                                                    "−",
-                                                    |this, cx| this.adjust_ui_scale(-5, cx),
-                                                    cx,
-                                                ))
-                                                .child(format!("{}%", a.ui_scale))
-                                                .child(self.step_button(
-                                                    "scale-up",
-                                                    "+",
-                                                    |this, cx| this.adjust_ui_scale(5, cx),
-                                                    cx,
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    self.cell()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(self.caption("背景不透明度"))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .justify_between()
-                                                .items_center()
-                                                .child(self.step_button(
-                                                    "opacity-down",
-                                                    "−",
-                                                    |this, cx| {
-                                                        this.adjust_background_opacity(-0.1, cx)
-                                                    },
-                                                    cx,
-                                                ))
-                                                .child(format!(
-                                                    "{:.0}%",
-                                                    a.background_opacity * 100.
-                                                ))
-                                                .child(self.step_button(
-                                                    "opacity-up",
-                                                    "+",
-                                                    |this, cx| {
-                                                        this.adjust_background_opacity(0.1, cx)
-                                                    },
-                                                    cx,
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .items_center()
-                                .justify_between()
-                                .child(self.caption(format!(
-                                    "启动窗口  {} × {}",
-                                    a.window_width, a.window_height
-                                )))
-                                .child(self.step_button(
-                                    "open-appearance",
-                                    "选择图片或 GIF",
-                                    |this, cx| this.select_page(Page::Appearance, cx),
-                                    cx,
-                                )),
-                        ),
-                ),
+            _ => self.section_stack(),
         };
         self.section_stack()
             .child(body)

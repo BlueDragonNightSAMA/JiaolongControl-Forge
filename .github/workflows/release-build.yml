@@ -1,0 +1,52 @@
+name: Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.3.0-pre.1)"
+        required: true
+        default: "0.3.0-pre.1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Portable ZIP & setup installer (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust-controlforge -> target"
+
+      - name: Build portable ZIP & setup installer
+        shell: pwsh
+        run: ./发布-Rust-GPUI.ps1 -Version "${{ github.event.inputs.version }}"
+
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-zip
+          path: JiaoLongControl-Forge-v${{ github.event.inputs.version }}.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload setup installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup-installer
+          path: JiaoLongControl-Forge-Setup-v${{ github.event.inputs.version }}.exe
+          if-no-files-found: error
+          retention-days: 14

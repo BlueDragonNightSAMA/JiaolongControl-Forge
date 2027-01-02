@@ -1,9 +1,20 @@
+mod backdrop;
 mod brand;
+mod file_picker;
 mod limits;
 mod logo_vector;
+mod motion;
+mod native_dialogs;
+pub(crate) mod window_motion;
+mod osd;
 mod sections;
+mod theme;
 mod ui;
-use crate::config::{AppConfig, CpuConfig, CpuProfile, FanPoint, PerformanceMode};
+use osd::{OsdInteraction, OsdOverlay};
+use crate::config::{
+    AppConfig, BackdropMaterial, BackgroundTint, CpuConfig, CpuProfile, FanPoint, OsdStyle,
+    PerformanceMode,
+};
 use crate::modules::system_info::{
     query_overview, SystemOverview, TelemetrySampler, TelemetrySnapshot,
 };
@@ -19,7 +30,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use ui::{icon, ui_font, Icon};
 
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO_RELEASES_API: &str =
     "https://api.github.com/repos/BlueDragonNightSAMA/JiaolongControl-Forge/releases/latest";
 const REPO_RELEASES_URL: &str =
@@ -29,6 +40,7 @@ const AUTHOR_BILIBILI_URL: &str = "https://space.bilibili.com/168162766";
 const COMMUNITY_QQ_GROUP_URL: &str = "https://qm.qq.com/q/4ase4LoAJi";
 const PAWNIO_DOWNLOAD_URL: &str = "https://pawnio.eu/";
 const UPSTREAM_AUTHOR_GITHUB_URL: &str = "https://github.com/GaoXanSheng";
+// 电池阈值原作者（合并自上游 v0.2.3 的致谢卡片）。
 const BATTERY_AUTHOR_GITHUB_URL: &str = "https://github.com/Zcodeoooo";
 const BATTERY_AUTHOR_REPO_URL: &str =
     "https://github.com/Zcodeoooo/JiaoLong16Pro-Battery-threshold";
@@ -49,12 +61,10 @@ enum Page {
     Cpu,
     Gpu,
     RyzenSmu,
-    FanCurve,
     Fan,
+    Battery,
     Keyboard,
     Osd,
-    Battery,
-    General,
     Settings,
     Appearance,
 }
@@ -101,582 +111,6 @@ enum CpuField {
     MaxFrequency,
 }
 
-#[derive(Clone, Copy)]
-enum OsdInteraction {
-    None,
-    Volume {
-        percent: u8,
-        muted: bool,
-    },
-    Keyboard {
-        level: u8,
-    },
-    Media {
-        playing: bool,
-        position_ms: Option<u64>,
-        duration_ms: Option<u64>,
-        sampled_at: Option<std::time::Instant>,
-    },
-}
-
-fn format_media_time(ms: u64) -> String {
-    let total_secs = ms / 1000;
-    let hours = total_secs / 3600;
-    let mins = (total_secs % 3600) / 60;
-    let secs = total_secs % 60;
-    if hours > 0 {
-        format!("{hours}:{mins:02}:{secs:02}")
-    } else {
-        format!("{mins:02}:{secs:02}")
-    }
-}
-
-fn live_media_position(
-    position_ms: Option<u64>,
-    duration_ms: Option<u64>,
-    playing: bool,
-    sampled_at: Option<std::time::Instant>,
-) -> Option<(u64, u64, f32)> {
-    let pos = position_ms?;
-    let dur = duration_ms.filter(|&d| d > 0)?;
-    let extra = if playing {
-        sampled_at.map_or(0, |t| t.elapsed().as_millis() as u64)
-    } else {
-        0
-    };
-    let live = pos.saturating_add(extra).min(dur);
-    let ratio = (live as f64 / dur as f64).clamp(0.0, 1.0) as f32;
-    Some((live, dur, ratio))
-}
-
-struct OsdAnimState {
-    expand_t: f32,
-    content_alpha: f32,
-    hold_remaining: f32,
-    finished: bool,
-}
-
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn osd_anim_state(elapsed_s: f32, anim_s: f32, hold_s: f32) -> OsdAnimState {
-    let anim_s = anim_s.max(0.05);
-    let hold_s = hold_s.max(0.1);
-    if elapsed_s < anim_s {
-        let p = (elapsed_s / anim_s).clamp(0.0, 1.0);
-        let expand_raw = (p / 0.68).clamp(0.0, 1.0);
-        let expand_t = 1.0 - (1.0 - expand_raw).powi(3);
-        let content_alpha = smoothstep(0.38, 1.0, p);
-        OsdAnimState {
-            expand_t,
-            content_alpha,
-            hold_remaining: 1.0,
-            finished: false,
-        }
-    } else if elapsed_s < anim_s + hold_s {
-        let hold_elapsed = (elapsed_s - anim_s) / hold_s;
-        OsdAnimState {
-            expand_t: 1.0,
-            content_alpha: 1.0,
-            hold_remaining: (1.0 - hold_elapsed).clamp(0.0, 1.0),
-            finished: false,
-        }
-    } else if elapsed_s < anim_s * 2.0 + hold_s {
-        // Exact mirror reverse of enter: fade text out first, then collapse ribbon back to center.
-        let q = (1.0 - (elapsed_s - anim_s - hold_s) / anim_s).clamp(0.0, 1.0);
-        let expand_raw = (q / 0.68).clamp(0.0, 1.0);
-        let expand_t = 1.0 - (1.0 - expand_raw).powi(3);
-        let content_alpha = smoothstep(0.38, 1.0, q);
-        OsdAnimState {
-            expand_t,
-            content_alpha,
-            hold_remaining: 0.0,
-            finished: false,
-        }
-    } else {
-        OsdAnimState {
-            expand_t: 0.0,
-            content_alpha: 0.0,
-            hold_remaining: 0.0,
-            finished: true,
-        }
-    }
-}
-
-struct OsdOverlay {
-    title: String,
-    subtitle: String,
-    interaction: OsdInteraction,
-    accent: u32,
-    opacity: u8,
-    scale: f32,
-    started_at: std::time::Instant,
-    anim_duration: std::time::Duration,
-    hold_duration: std::time::Duration,
-    closing: bool,
-    dragging_volume: bool,
-}
-
-impl Render for OsdOverlay {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scale = self.scale;
-        let state = osd_anim_state(
-            self.started_at.elapsed().as_secs_f32(),
-            self.anim_duration.as_secs_f32(),
-            self.hold_duration.as_secs_f32(),
-        );
-        if state.finished && !self.closing {
-            self.closing = true;
-            window.defer(cx, |window, _| window.remove_window());
-        } else if !state.finished {
-            window.request_animation_frame();
-        }
-        let mut controls = div().flex().items_center().gap(px(8.0 * scale));
-
-        match self.interaction {
-            OsdInteraction::Volume { percent, muted } => {
-                let fill_width = 84.0 * scale * percent as f32 / 100.0;
-                controls = controls
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(84.0 * scale))
-                            .h(px(24.0 * scale))
-                            .cursor_pointer()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(10.0 * scale))
-                                    .w(px(84.0 * scale))
-                                    .h(px(4.0 * scale))
-                                    .rounded_full()
-                                    .bg(rgb(0x3A3D48)),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(10.0 * scale))
-                                    .w(px(fill_width))
-                                    .h(px(4.0 * scale))
-                                    .rounded_full()
-                                    .bg(rgb(self.accent)),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                    this.dragging_volume = true;
-                                    this.update_volume_from_pointer(event.position.x.as_f32());
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                                if this.dragging_volume && event.dragging() {
-                                    this.update_volume_from_pointer(event.position.x.as_f32());
-                                    cx.notify();
-                                }
-                            }))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.finish_volume_drag(cx)),
-                            )
-                            .on_mouse_up_out(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.finish_volume_drag(cx)),
-                            ),
-                    )
-                    .child(self.control_button(
-                        if muted { "取消静音" } else { "静音" },
-                        |this, cx| this.toggle_mute(cx),
-                        cx,
-                    ));
-            }
-            OsdInteraction::Keyboard { level } => {
-                for selected_level in 0..=3 {
-                    let selected = selected_level <= level;
-                    controls = controls.child(
-                        div()
-                            .id(format!("osd-keyboard-level-{selected_level}"))
-                            .w(px(12.0 * scale))
-                            .h(px(12.0 * scale))
-                            .rounded(px(2.0 * scale))
-                            .bg(rgb(if selected { self.accent } else { 0x3A3D48 }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_keyboard_level(selected_level, cx)
-                            })),
-                    );
-                }
-            }
-            OsdInteraction::Media { playing, .. } => {
-                controls = controls
-                    .child(self.control_button(
-                        "上一曲",
-                        |this, _| this.send_media_command("prev"),
-                        cx,
-                    ))
-                    .child(self.control_button(
-                        if playing { "暂停" } else { "播放" },
-                        |this, cx| this.toggle_playback(cx),
-                        cx,
-                    ))
-                    .child(self.control_button(
-                        "下一曲",
-                        |this, _| this.send_media_command("next"),
-                        cx,
-                    ));
-            }
-            OsdInteraction::None => {}
-        }
-
-        let base_opacity = (self.opacity.clamp(30, 100) as f32) / 100.0;
-        let ribbon_w = 480.0 * scale;
-        let ribbon_h = 90.0 * scale;
-        let tip = 26.0 * scale;
-        let min_w = tip * 2.15;
-        let current_w = min_w + (ribbon_w - min_w) * state.expand_t;
-        let ribbon_alpha = base_opacity * (0.15 + 0.85 * (state.expand_t * 2.5).clamp(0.0, 1.0));
-        let content_alpha = state.content_alpha;
-        let accent_color = rgb(self.accent);
-        let (bar_fill_ratio, bar_label) = match self.interaction {
-            OsdInteraction::Volume { percent, muted } => (
-                if muted { 0.0 } else { percent as f32 / 100.0 },
-                if muted {
-                    "MUTE".to_owned()
-                } else {
-                    format!("{percent}%")
-                },
-            ),
-            OsdInteraction::Keyboard { level } => {
-                (level.min(3) as f32 / 3.0, format!("LV {}/3", level.min(3)))
-            }
-            OsdInteraction::Media {
-                playing,
-                position_ms,
-                duration_ms,
-                sampled_at,
-            } => {
-                if let Some((live, dur, ratio)) =
-                    live_media_position(position_ms, duration_ms, playing, sampled_at)
-                {
-                    (
-                        ratio,
-                        format!("{} / {}", format_media_time(live), format_media_time(dur)),
-                    )
-                } else {
-                    (
-                        if playing { state.hold_remaining } else { 0.0 },
-                        if playing {
-                            "PLAYING".to_owned()
-                        } else {
-                            "PAUSED".to_owned()
-                        },
-                    )
-                }
-            }
-            OsdInteraction::None => (state.hold_remaining, "FORGE".to_owned()),
-        };
-        let ribbon_path =
-            move |bounds: gpui::Bounds<gpui::Pixels>, inset: f32, stroke: Option<f32>| {
-                let x0 = bounds.origin.x + px(inset);
-                let x1 = bounds.origin.x + bounds.size.width - px(inset);
-                let y0 = bounds.origin.y + px(inset);
-                let y1 = bounds.origin.y + bounds.size.height - px(inset);
-                let ym = (y0 + y1) * 0.5;
-                let max_t = ((bounds.size.width.as_f32() * 0.5) - inset).max(4.0 * scale);
-                let t = px((tip - inset * 0.65).clamp(4.0 * scale, max_t));
-                let mut pb = match stroke {
-                    Some(w) => PathBuilder::stroke(px(w)),
-                    None => PathBuilder::fill(),
-                };
-                pb.move_to(point(x0 + t, y0));
-                pb.line_to(point(x1 - t, y0));
-                pb.line_to(point(x1, ym));
-                pb.line_to(point(x1 - t, y1));
-                pb.line_to(point(x0 + t, y1));
-                pb.line_to(point(x0, ym));
-                pb.close();
-                pb.build().ok()
-            };
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .relative()
-                    .w(px(current_w))
-                    .h(px(ribbon_h))
-                    .overflow_hidden()
-                    .opacity(ribbon_alpha)
-                    .child(
-                        // Divinity: Original Sin 2 inspired beveled hexagonal ribbon with pointed triangular end caps.
-                        gpui::canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _| {
-                                // Outer dark drop frame
-                                if let Some(path) = ribbon_path(bounds, 1.0 * scale, None) {
-                                    window.paint_path(path, gpui::rgba(0x0B0C10EB));
-                                }
-                                // Recessed metallic bronze/steel outer rim
-                                if let Some(path) =
-                                    ribbon_path(bounds, 2.0 * scale, Some(2.4 * scale))
-                                {
-                                    window.paint_path(path, gpui::rgba(0x9A8F80FF));
-                                }
-                                // Dark inner bevel background
-                                if let Some(path) = ribbon_path(bounds, 6.0 * scale, None) {
-                                    window.paint_path(path, gpui::rgba(0x111218F5));
-                                }
-                                // Crisp accent inner rim echoing active state
-                                if let Some(path) =
-                                    ribbon_path(bounds, 6.5 * scale, Some(1.3 * scale))
-                                {
-                                    let mut rim = accent_color;
-                                    rim.a = 0.80;
-                                    window.paint_path(path, rim);
-                                }
-                                // Top continuous recessed progress bar (replaces thin split line)
-                                let rail_left = bounds.origin.x + px(tip + 12.0 * scale);
-                                let rail_right =
-                                    bounds.origin.x + bounds.size.width - px(tip + 12.0 * scale);
-                                let rail_w = (rail_right - rail_left).as_f32().max(0.0);
-                                if rail_w > 6.0 * scale {
-                                    let rail_y = bounds.origin.y + px(12.0 * scale);
-                                    let rail_h = px(7.0 * scale);
-                                    // Metallic bar outline
-                                    window.paint_quad(gpui::fill(
-                                        Bounds::new(
-                                            point(
-                                                rail_left - px(1.0 * scale),
-                                                rail_y - px(1.0 * scale),
-                                            ),
-                                            Size::new(
-                                                px(rail_w + 2.0 * scale),
-                                                rail_h + px(2.0 * scale),
-                                            ),
-                                        ),
-                                        gpui::rgba(0x786F63BB),
-                                    ));
-                                    // Dark recessed progress track
-                                    window.paint_quad(gpui::fill(
-                                        Bounds::new(
-                                            point(rail_left, rail_y),
-                                            Size::new(px(rail_w), rail_h),
-                                        ),
-                                        gpui::rgba(0x1C1F29FF),
-                                    ));
-                                    // Active continuous progress fill with top specular highlight
-                                    let fill_w = (rail_w * bar_fill_ratio.clamp(0.0, 1.0)).max(0.0);
-                                    if fill_w > 0.5 {
-                                        window.paint_quad(gpui::fill(
-                                            Bounds::new(
-                                                point(rail_left, rail_y),
-                                                Size::new(px(fill_w), rail_h),
-                                            ),
-                                            accent_color,
-                                        ));
-                                        window.paint_quad(gpui::fill(
-                                            Bounds::new(
-                                                point(rail_left, rail_y),
-                                                Size::new(px(fill_w), px(2.0 * scale)),
-                                            ),
-                                            gpui::rgba(0xFFFFFF45),
-                                        ));
-                                    }
-                                    // Subtle DOS2-style notch dividers
-                                    for frac in [0.25_f32, 0.5, 0.75] {
-                                        window.paint_quad(gpui::fill(
-                                            Bounds::new(
-                                                point(rail_left + px(rail_w * frac), rail_y),
-                                                Size::new(px(1.2 * scale), rail_h),
-                                            ),
-                                            gpui::rgba(0x0B0C10C0),
-                                        ));
-                                    }
-                                    // Bottom metallic thin highlight line
-                                    let bot_y =
-                                        bounds.origin.y + bounds.size.height - px(13.0 * scale);
-                                    window.paint_quad(gpui::fill(
-                                        Bounds::new(
-                                            point(rail_left, bot_y),
-                                            Size::new(px(rail_w), px(1.5 * scale)),
-                                        ),
-                                        gpui::rgba(0x9A8F8066),
-                                    ));
-                                }
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .size_full()
-                            .pl(px(tip + 14.0 * scale))
-                            .pr(px(tip + 14.0 * scale))
-                            .pt(px(23.0 * scale))
-                            .pb(px(15.0 * scale))
-                            .opacity(content_alpha)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0 * scale))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0 * scale))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(logo_vector::dragon_logo(34.0 * scale))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0 * scale))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0 * scale))
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(0xF6F2E9))
-                                                            .text_size(px(13.0 * scale))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .line_clamp(1)
-                                                            .text_ellipsis()
-                                                            .child(self.title.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .text_color(rgb(0xB8AE9E))
-                                                            .text_size(px(9.0 * scale))
-                                                            .child(bar_label),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(rgb(0xADA69B))
-                                                    .text_size(px(10.5 * scale))
-                                                    .line_clamp(1)
-                                                    .text_ellipsis()
-                                                    .child(self.subtitle.clone()),
-                                            ),
-                                    ),
-                            )
-                            .child(controls),
-                    ),
-            )
-    }
-}
-
-impl OsdOverlay {
-    fn control_button(
-        &self,
-        label: &'static str,
-        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let scale = self.scale;
-        div()
-            .id(format!("osd-control-{label}"))
-            .min_w(px(24.0 * scale))
-            .h(px(28.0 * scale))
-            .px(px(5.0 * scale))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(0x282B36))
-            .text_color(rgb(0xFFFFFF))
-            .text_size(px(9.0 * scale))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
-            .child(label)
-    }
-
-    fn update_volume_from_pointer(&mut self, pointer_x: f32) {
-        if let OsdInteraction::Volume { percent, .. } = &mut self.interaction {
-            let track_left = 320.0 * self.scale;
-            let track_width = 84.0 * self.scale;
-            *percent = (((pointer_x - track_left) / track_width) * 100.0)
-                .round()
-                .clamp(0.0, 100.0) as u8;
-        }
-    }
-
-    fn finish_volume_drag(&mut self, cx: &mut Context<Self>) {
-        if !self.dragging_volume {
-            return;
-        }
-        self.dragging_volume = false;
-        if let OsdInteraction::Volume { percent, .. } = self.interaction {
-            let target = percent;
-            std::thread::spawn(move || {
-                let _ = crate::modules::audio::set_volume(target);
-            });
-        }
-        cx.notify();
-    }
-
-    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        if let OsdInteraction::Volume { muted, .. } = &mut self.interaction {
-            *muted = !*muted;
-            let target = *muted;
-            std::thread::spawn(move || {
-                let _ = crate::modules::audio::set_mute(target);
-            });
-            cx.notify();
-        }
-    }
-
-    fn set_keyboard_level(&mut self, level: u8, cx: &mut Context<Self>) {
-        self.interaction = OsdInteraction::Keyboard { level };
-        self.subtitle = format!("档位 {level} / 3");
-        std::thread::spawn(move || {
-            let _ = crate::modules::oem::set_keyboard_brightness(level);
-        });
-        cx.notify();
-    }
-
-    fn send_media_command(&self, command: &'static str) {
-        std::thread::spawn(move || {
-            let _ = crate::modules::oem::send_media_command(command);
-        });
-    }
-
-    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
-        self.send_media_command("playpause");
-        if let OsdInteraction::Media {
-            playing,
-            position_ms,
-            duration_ms,
-            sampled_at,
-        } = &mut self.interaction
-        {
-            if let Some((live, _, _)) =
-                live_media_position(*position_ms, *duration_ms, *playing, *sampled_at)
-            {
-                *position_ms = Some(live);
-            }
-            *sampled_at = Some(std::time::Instant::now());
-            *playing = !*playing;
-        }
-        cx.notify();
-    }
-}
-
 pub struct ControlForgeApp {
     page: Page,
     cpu_drag: Option<CpuField>,
@@ -687,7 +121,12 @@ pub struct ControlForgeApp {
     selected_node: usize,
     chart_hover: Option<f32>,
     window_bounds_subscription: Option<Subscription>,
+    /// 由 GPUI `Window::observe_window_visibility` 维护：最小化/隐藏时跳过
+    /// 无意义的 UI 重绘通知并降低遥测轮询频率，内存状态与托盘快照照常更新。
+    window_visible: bool,
+    _visibility_subscription: Option<Subscription>,
     config: AppConfig,
+    theme_packs: Vec<theme::ThemePack>,
     cpu_draft: CpuConfig,
     extreme_performance: bool,
     notice: Option<String>,
@@ -705,6 +144,10 @@ pub struct ControlForgeApp {
     notification_center_open: bool,
     notification_scroll: ScrollHandle,
     native_dialog_open: bool,
+    /// 应用内背景图片 / GIF 选择浮层（替代系统 Shell 文件对话框）。
+    file_picker: Option<file_picker::FilePicker>,
+    /// 页面 / 弹窗 / 选中标记与图标动效的补间状态。
+    motion: motion::UiMotion,
     system_overview: Option<SystemOverview>,
     system_info_loading: bool,
     system_info_message: String,
@@ -743,6 +186,16 @@ pub struct ControlForgeApp {
         crate::modules::keyboard_hook::KeyboardEvent,
         std::time::Instant,
     )>,
+    hotkey_listening: bool,
+    hotkey_capture: Option<(crate::modules::hotkeys::HotkeyEvent, gpui::FocusHandle)>,
+    /// 本次录制是否为「追加绑定」模式（同一功能可绑多个组合键）。
+    hotkey_capture_append: bool,
+    theme_menu_open: bool,
+    /// 外观页「背景质感」「背景色调」下拉是否展开（互斥）。
+    material_menu_open: bool,
+    tint_menu_open: bool,
+    /// 上次应用到窗口的（实际材质, 深色），用于在渲染时检测变化并即时切换。
+    applied_backdrop: Option<(BackdropMaterial, bool)>,
     gpu_device_info: Option<String>,
     gpu_devices: Vec<String>,
     gpu_devices_loading: bool,
@@ -755,26 +208,76 @@ pub struct ControlForgeApp {
     fan_node_editor: Option<FanNodeEditor>,
     smu_input: Option<SmuNumberEditor>,
     smu_core_count: usize,
-    battery_os_status: Option<crate::modules::battery_threshold::WindowsBatteryStatus>,
-    battery_ec_snapshot: Option<crate::modules::battery_threshold::BatteryEcSnapshot>,
-    battery_power_flag: Option<crate::modules::battery_threshold::PowerFlagSnapshot>,
-    battery_busy: bool,
+    battery: Option<crate::modules::battery::BatteryStatus>,
+    battery_low: u8,
+    battery_high: u8,
+    battery_allow_initial_discharge: bool,
     battery_message: String,
+    battery_busy: bool,
+    power_flag: Option<crate::modules::battery::PowerFlagStatus>,
+    flag_message: String,
 }
 
 impl Drop for ControlForgeApp {
     fn drop(&mut self) {
+        EXTREME_TRAY_TELEMETRY_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
         crate::modules::tray::remove_icon();
         let _ = crate::modules::fan_control::stop();
         let _ = crate::modules::keyboard_gradient::stop();
         crate::modules::keyboard_hook::stop();
+        crate::modules::hotkeys::stop();
     }
 }
 
+/// 极致性能模式下托盘低频采样线程的启停标志。
+static EXTREME_TRAY_TELEMETRY_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl ControlForgeApp {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>, mode_override: Option<bool>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, mode_override: Option<bool>) -> Self {
         let mut config = AppConfig::load();
         config.startup.auto_start = crate::modules::autostart::is_enabled();
+        // 已移除的内置壁纸预设迁移：保留用户当前配色，把旧预设壁纸转为显式背景图。
+        const REMOVED_PRESETS: [(&str, &str); 4] = [
+            ("minimal", "bg_minimal.jpg"),
+            ("watermark", "bg_watermark.jpg"),
+            ("crimson", "bg_watermark.jpg"),
+            ("monochrome", "bg_minimal.jpg"),
+        ];
+        if let Some((_, bg_file)) = REMOVED_PRESETS
+            .iter()
+            .find(|(key, _)| *key == config.appearance.preset)
+        {
+            if config.appearance.background_image.is_none() {
+                let path = brand::assets_dir().join(bg_file);
+                if path.is_file() {
+                    config.appearance.background_image = Some(path);
+                }
+            }
+            config.appearance.preset = "custom".into();
+        }
+        // Win11 深色盘微调迁移：旧默认值 → 对齐 Argus 卡片观感的新盘。
+        if config.appearance.preset == "win11"
+            && config.appearance.background_color.eq_ignore_ascii_case("#202020")
+            && config.appearance.panel_color.eq_ignore_ascii_case("#2B2B2B")
+            && config.appearance.sidebar_color.eq_ignore_ascii_case("#1B1B1B")
+        {
+            config.appearance.background_color = "#1E1E1E".into();
+            config.appearance.sidebar_color = "#1A1A1A".into();
+            config.appearance.panel_color = "#2A2A2A".into();
+        }
+        crate::modules::tray::set_menu_options(&config.tray.menu_items);
+        crate::modules::tray::set_icon_data_enabled(config.tray.show_icon_data);
+        let sys_anim = motion::windows_animations_enabled();
+        window_motion::configure(
+            config.animation.window_transition.unwrap_or(sys_anim) && sys_anim,
+            config.animation.entry_fade,
+        );
+        if let Some(hwnd) = win32_hwnd(window) {
+            window_motion::install(hwnd);
+        }
+        theme::ensure_theme_template();
+        let theme_packs = theme::load_theme_packs();
         let extreme_performance =
             mode_override.unwrap_or(config.performance_mode == PerformanceMode::Extreme);
         let gpu_device_index = config.gpu.selected_device_index;
@@ -792,7 +295,10 @@ impl ControlForgeApp {
             selected_node: 0,
             chart_hover: None,
             window_bounds_subscription: None,
+            window_visible: window.is_visible(),
+            _visibility_subscription: None,
             config,
+            theme_packs,
             cpu_draft: CpuConfig::default(),
             extreme_performance,
             notice: None,
@@ -816,6 +322,8 @@ impl ControlForgeApp {
             notification_center_open: false,
             notification_scroll: ScrollHandle::new(),
             native_dialog_open: false,
+            file_picker: None,
+            motion: motion::UiMotion::default(),
             system_overview: None,
             system_info_loading: false,
             system_info_message: "点击刷新，读取 CPU、GPU、Windows 和内存信息".into(),
@@ -852,6 +360,13 @@ impl ControlForgeApp {
             last_media_key: None,
             keyboard_hook_listening: false,
             keyboard_hook_last_lock: None,
+            hotkey_listening: false,
+            hotkey_capture: None,
+            hotkey_capture_append: false,
+            theme_menu_open: false,
+            material_menu_open: false,
+            tint_menu_open: false,
+            applied_backdrop: None,
             gpu_device_info: None,
             gpu_devices: Vec::new(),
             gpu_devices_loading: false,
@@ -864,11 +379,14 @@ impl ControlForgeApp {
             fan_node_editor: None,
             smu_input: None,
             smu_core_count: crate::modules::ryzen_smu::detect_core_count(),
-            battery_os_status: None,
-            battery_ec_snapshot: None,
-            battery_power_flag: None,
+            battery: None,
+            battery_low: 60,
+            battery_high: 80,
+            battery_allow_initial_discharge: false,
+            battery_message: "尚未读取 EC 电池状态；点击「读取 EC 状态」仅执行只读事务。".into(),
             battery_busy: false,
-            battery_message: "默认不会在启动时加载 EC 驱动或写入阈值。".into(),
+            power_flag: None,
+            flag_message: "bit 4 尚未读取；点击「读取当前值」查询 EC 0x83C1。".into(),
         };
         app.cpu_draft = app.config.cpu.clone();
         if app.config.smu.curve_optimizer_per_core.len() < app.smu_core_count {
@@ -882,7 +400,7 @@ impl ControlForgeApp {
             return app;
         }
         app.window_bounds_subscription =
-            Some(cx.observe_window_bounds(_window, |this, window, _cx| {
+            Some(cx.observe_window_bounds(window, |this, window, _cx| {
                 let bounds = window.bounds();
                 let width = bounds.size.width.as_f32().round() as u32;
                 let height = bounds.size.height.as_f32().round() as u32;
@@ -917,8 +435,474 @@ impl ControlForgeApp {
             app.check_pawnio_installed(cx);
         } else {
             app.telemetry_message = "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
+            crate::modules::tray::update_snapshot(crate::modules::tray::TraySnapshot {
+                extreme: true,
+                ..Default::default()
+            });
+            app.start_extreme_tray_telemetry();
+        }
+        let weak = cx.weak_entity();
+        app._visibility_subscription = Some(window.observe_window_visibility(
+            move |visibility, _, cx| {
+                let visible = visibility.is_visible();
+                let _ = weak.update(cx, |this, _| this.window_visible = visible);
+            },
+        ));
+        app.start_tray_command_poll(cx);
+        // 全局功能快捷键：独立消息窗口线程，空闲时阻塞在 GetMessageW，零轮询开销。
+        app.start_hotkey_listener(cx);
+        {
+            let bindings = app.hotkey_bindings_raw();
+            std::thread::spawn(move || {
+                for label in crate::modules::hotkeys::apply_bindings(&bindings) {
+                    crate::modules::diag::log_line(
+                        "hotkeys",
+                        &format!("热键注册失败（可能与其他程序冲突）：{label}"),
+                    );
+                }
+            });
         }
         app
+    }
+
+    /// 极致性能模式下保留托盘所需的低频采样（每 2 秒一次，仅温度/功耗/风扇/模式）。
+    /// 托盘数据显示关闭或退出极致模式时，采样线程会真正退出，不留下常驻轮询。
+    fn start_extreme_tray_telemetry(&self) {
+        use std::sync::atomic::Ordering;
+        static THREAD_RUNNING: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let wants_samples = self.config.tray.show_icon_data
+            && crate::modules::tray::icon_data_enabled();
+        EXTREME_TRAY_TELEMETRY_ACTIVE.store(wants_samples, Ordering::SeqCst);
+        if !wants_samples {
+            return;
+        }
+        {
+            let Ok(mut running) = THREAD_RUNNING.lock() else {
+                return;
+            };
+            if *running {
+                return;
+            }
+            *running = true;
+        }
+        let gpu_index = self.config.gpu.selected_device_index;
+        let _ = std::thread::Builder::new()
+            .name("jiaolong-tray-telemetry".into())
+            .spawn(move || {
+                crate::modules::diag::log_line("tray", "极致性能模式托盘采样线程启动");
+                let mut sampler =
+                    crate::modules::system_info::TrayTelemetrySampler::new(gpu_index);
+                loop {
+                    while EXTREME_TRAY_TELEMETRY_ACTIVE.load(Ordering::SeqCst)
+                        && crate::modules::tray::icon_data_enabled()
+                    {
+                        let snapshot = sampler.sample();
+                        crate::modules::tray::update_snapshot(tray_snapshot_from(
+                            Some(&snapshot),
+                            true,
+                        ));
+                        // 2 秒一次低频采样；关闭极致模式或托盘数据显示时尽快让出。
+                        for _ in 0..20 {
+                            if !EXTREME_TRAY_TELEMETRY_ACTIVE.load(Ordering::SeqCst)
+                                || !crate::modules::tray::icon_data_enabled()
+                            {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                    // 在锁内确认是否需要退出，避免与新的启动请求发生竞态。
+                    let Ok(mut running) = THREAD_RUNNING.lock() else {
+                        break;
+                    };
+                    if EXTREME_TRAY_TELEMETRY_ACTIVE.load(Ordering::SeqCst)
+                        && crate::modules::tray::icon_data_enabled()
+                    {
+                        continue;
+                    }
+                    *running = false;
+                    EXTREME_TRAY_TELEMETRY_ACTIVE.store(false, Ordering::SeqCst);
+                    break;
+                }
+                crate::modules::diag::log_line("tray", "极致性能模式托盘采样线程已退出");
+            });
+    }
+
+    /// 应用「托盘图标数据显示」开关：同步托盘状态、按需启停极致模式采样线程。
+    fn apply_tray_icon_data_setting(&mut self) {
+        crate::modules::tray::set_icon_data_enabled(self.config.tray.show_icon_data);
+        if !self.config.tray.show_icon_data {
+            EXTREME_TRAY_TELEMETRY_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else if self.extreme_performance {
+            self.start_extreme_tray_telemetry();
+        } else if let Some(telemetry) = self.telemetry.as_ref() {
+            crate::modules::tray::update_snapshot(tray_snapshot_from(
+                Some(telemetry),
+                self.extreme_performance,
+            ));
+        }
+    }
+
+    /// 低频检查托盘“极致性能模式”开关请求（约 700ms 一次，仅读取一个原子变量）。
+    /// 在极致性能模式下也保持运行，确保能从托盘关闭该模式并恢复遥测。
+    fn start_tray_command_poll(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(700))
+                .await;
+            let pending_extreme = crate::modules::tray::take_extreme_toggle_request();
+            let pending_restore = crate::modules::tray::take_window_restore_request();
+            if pending_extreme.is_none() && !pending_restore {
+                continue;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Some(target) = pending_extreme {
+                    if this.extreme_performance != target {
+                        this.toggle_extreme_performance(cx);
+                    }
+                }
+                if pending_restore
+                    && this.extreme_performance
+                    && this.config.tray.disable_extreme_on_show
+                {
+                    crate::modules::diag::log_line(
+                        "tray",
+                        "从托盘恢复控制台窗口，按设置自动关闭极致性能模式",
+                    );
+                    this.toggle_extreme_performance(cx);
+                    this.notice = Some("已打开控制台并自动关闭极致性能模式".into());
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 从配置提取当前热键绑定（跳过未绑定的条目）。
+    fn hotkey_bindings_raw(
+        &self,
+    ) -> Vec<(u8, u16, crate::modules::hotkeys::HotkeyEvent)> {
+        self.config
+            .hotkeys
+            .iter()
+            .filter(|binding| binding.key != 0)
+            .filter_map(|binding| {
+                crate::modules::hotkeys::HotkeyEvent::parse(&binding.action)
+                    .map(|event| (binding.modifiers, binding.key, event))
+            })
+            .collect()
+    }
+
+    /// 某个功能的全部绑定展示文本；未绑定时为空。
+    fn hotkey_binding_chips(
+        &self,
+        event: crate::modules::hotkeys::HotkeyEvent,
+    ) -> Vec<(String, u8, u16)> {
+        let id = event.id();
+        self.config
+            .hotkeys
+            .iter()
+            .filter(|binding| binding.action == id && binding.key != 0)
+            .map(|binding| {
+                (
+                    crate::modules::hotkeys::binding_display(binding.modifiers, binding.key),
+                    binding.modifiers,
+                    binding.key,
+                )
+            })
+            .collect()
+    }
+
+    /// 全局热键事件流：事件驱动，无热键按下时零开销。
+    fn start_hotkey_listener(&mut self, cx: &mut Context<Self>) {
+        if self.hotkey_listening {
+            return;
+        }
+        self.hotkey_listening = true;
+        let mut events = crate::modules::hotkeys::start();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+
+            while let Some(event) = events.next().await {
+                let _ = this.update(cx, |this, cx| this.handle_hotkey_event(event, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn handle_hotkey_event(
+        &mut self,
+        event: crate::modules::hotkeys::HotkeyEvent,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::modules::hotkeys::HotkeyEvent;
+
+        match event {
+            HotkeyEvent::ToggleExtreme => self.toggle_extreme_performance(cx),
+            HotkeyEvent::CyclePerformanceMode => {
+                let mode = self
+                    .telemetry
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.performance_mode)
+                    .unwrap_or(0);
+                let next = match mode {
+                    0..=1 => mode + 1,
+                    2 => 0,
+                    _ => 1,
+                };
+                self.set_performance_mode(next, cx);
+            }
+            HotkeyEvent::KeyboardBrightnessUp => {
+                let level = self
+                    .selected_kb_brightness
+                    .unwrap_or(1)
+                    .saturating_add(1)
+                    .min(3);
+                self.apply_keyboard_brightness(level, cx);
+            }
+            HotkeyEvent::KeyboardBrightnessDown => {
+                let level = self.selected_kb_brightness.unwrap_or(1).saturating_sub(1);
+                self.apply_keyboard_brightness(level, cx);
+            }
+            HotkeyEvent::ToggleMainWindow => {
+                if self.window_visible {
+                    crate::modules::tray::hide_main_window();
+                    self.notice = Some("已隐藏到托盘，可用快捷键或托盘图标恢复".into());
+                } else {
+                    crate::modules::tray::restore_main_window();
+                    self.notice = Some("已从托盘恢复主窗口".into());
+                }
+                cx.notify();
+            }
+            HotkeyEvent::ToggleMute => {
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let result = crate::modules::audio::get_volume().and_then(|state| {
+                        crate::modules::audio::set_mute(!state.muted).map(|_| state.muted)
+                    });
+                    let _ = sender.send(result);
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = receiver
+                        .await
+                        .unwrap_or_else(|_| Err("静音任务中断".into()));
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(match result {
+                            Ok(was_muted) => {
+                                if was_muted {
+                                    "已取消静音".into()
+                                } else {
+                                    "已静音".into()
+                                }
+                            }
+                            Err(error) => error,
+                        });
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// 应用键盘背光档位：键盘页按钮与全局快捷键共用同一路径（含 OSD 反馈）。
+    fn apply_keyboard_brightness(&mut self, level: u8, cx: &mut Context<Self>) {
+        self.selected_kb_brightness = Some(level);
+        if self.config.osd.enabled && self.config.osd.show_keyboard_backlight {
+            self.show_osd_keyboard(level, cx);
+        }
+        self.run_hardware_action(
+            "调整键盘灯亮度",
+            move || crate::modules::oem::set_keyboard_brightness(level),
+            cx,
+        );
+    }
+
+    fn begin_hotkey_capture(
+        &mut self,
+        event: crate::modules::hotkeys::HotkeyEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let append = self
+            .config
+            .hotkeys
+            .iter()
+            .any(|binding| binding.action == event.id() && binding.key != 0);
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        self.hotkey_capture = Some((event, focus));
+        self.hotkey_capture_append = append;
+        self.notice = Some(if append {
+            "请按下新的组合键（将为该功能追加绑定，需包含 Ctrl/Alt/Win），Esc 取消".into()
+        } else {
+            "请按下新的组合键（需包含 Ctrl/Alt/Win），Esc 取消".into()
+        });
+        cx.notify();
+    }
+
+    /// 录制模式下的按键拦截：返回 true 表示事件已消费。
+    fn handle_hotkey_capture_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::modules::hotkeys::{
+            binding_display, modifiers_usable, vk_from_key_name, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+            MOD_WIN,
+        };
+
+        let Some((target, _)) = self.hotkey_capture.as_ref() else {
+            return false;
+        };
+        let target = *target;
+        let key_name = event.keystroke.key.as_str();
+        if key_name == "escape" {
+            self.hotkey_capture = None;
+            self.notice = Some("已取消快捷键设置".into());
+            cx.notify();
+            return true;
+        }
+        // 纯修饰键按下：等待完整组合。
+        if matches!(
+            key_name,
+            "" | "shift" | "control" | "alt" | "platform" | "super" | "function"
+        ) {
+            return true;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        let mut mods = 0u8;
+        if modifiers.control {
+            mods |= MOD_CONTROL;
+        }
+        if modifiers.alt {
+            mods |= MOD_ALT;
+        }
+        if modifiers.shift {
+            mods |= MOD_SHIFT;
+        }
+        if modifiers.platform {
+            mods |= MOD_WIN;
+        }
+        let Some(vk) = vk_from_key_name(key_name) else {
+            self.hotkey_capture = None;
+            self.notice =
+                Some("暂不支持该按键，请使用字母、数字、方向键或 F1-F12".into());
+            cx.notify();
+            return true;
+        };
+        if !modifiers_usable(mods) {
+            self.notice =
+                Some("组合键需至少包含 Ctrl、Alt 或 Win，避免影响正常输入；请重新按下".into());
+            cx.notify();
+            return true;
+        }
+        let action_id = target.id().to_owned();
+        // 冲突检查：组合键已分配给其他功能时拒绝，避免静默抢占。
+        if let Some(conflict) = self.config.hotkeys.iter().find(|binding| {
+            binding.key == vk
+                && binding.modifiers == mods
+                && binding.action != action_id
+        }) {
+            let label = crate::modules::hotkeys::HotkeyEvent::parse(&conflict.action)
+                .map(|e| e.label())
+                .unwrap_or("其他功能");
+            self.hotkey_capture = None;
+            self.notice = Some(format!(
+                "{} 已分配给「{}」，请先在对应行清除绑定或换一个组合键",
+                binding_display(mods, vk),
+                label
+            ));
+            cx.notify();
+            return true;
+        }
+        let duplicate = self
+            .config
+            .hotkeys
+            .iter()
+            .any(|binding| binding.action == action_id && binding.modifiers == mods && binding.key == vk);
+        if duplicate {
+            self.hotkey_capture = None;
+            self.notice = Some(format!("{} 已绑定此功能", binding_display(mods, vk)));
+            cx.notify();
+            return true;
+        }
+        if !self.hotkey_capture_append {
+            self.config
+                .hotkeys
+                .retain(|binding| binding.action != action_id);
+        }
+        if self
+            .config
+            .hotkeys
+            .iter()
+            .filter(|binding| binding.key != 0)
+            .count()
+            >= crate::modules::hotkeys::MAX_BINDINGS
+        {
+            self.hotkey_capture = None;
+            self.notice = Some(format!(
+                "快捷键数量已达上限（{} 个），请先清除部分绑定再添加",
+                crate::modules::hotkeys::MAX_BINDINGS
+            ));
+            cx.notify();
+            return true;
+        }
+        self.config.hotkeys.push(crate::config::HotkeyBinding {
+            action: action_id,
+            modifiers: mods,
+            key: vk,
+        });
+        self.hotkey_capture = None;
+        let save_result = self.config.save();
+        let bindings = self.hotkey_bindings_raw();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::hotkeys::apply_bindings(&bindings));
+        });
+        cx.spawn(async move |this, cx| {
+            let failures = receiver.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                let saved = match save_result {
+                    Ok(()) => "快捷键已更新".to_owned(),
+                    Err(error) => format!("快捷键已更新，但保存配置失败：{error}"),
+                };
+                this.notice = Some(if failures.is_empty() {
+                    saved
+                } else {
+                    format!(
+                        "{}；但 {} 与其他程序冲突，未生效",
+                        saved,
+                        failures.join("、")
+                    )
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        self.notice = Some(format!("已记录 {}", binding_display(mods, vk)));
+        cx.notify();
+        true
+    }
+
+    /// 保存后重新注册热键（供清除绑定等入口使用）。
+    fn apply_hotkey_bindings(&mut self, cx: &mut Context<Self>) {
+        let bindings = self.hotkey_bindings_raw();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::hotkeys::apply_bindings(&bindings));
+        });
+        cx.spawn(async move |this, cx| {
+            let failures = receiver.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(if failures.is_empty() {
+                    "快捷键设置已保存".into()
+                } else {
+                    format!("快捷键已保存；{} 与其他程序冲突，未生效", failures.join("、"))
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn check_pawnio_installed(&mut self, cx: &mut Context<Self>) {
@@ -1198,6 +1182,9 @@ impl ControlForgeApp {
     }
 
     fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.motion.note_page_change();
+        }
         self.page = page;
         self.notification_center_open = false;
         self.cpu_drag = None;
@@ -1205,12 +1192,9 @@ impl ControlForgeApp {
         if page == Page::Gpu && self.gpu_devices.is_empty() && !self.gpu_devices_loading {
             self.refresh_gpu_device_info(cx);
         }
-        if page == Page::General {
+        if page == Page::Settings && self.sections.current(Page::Settings) == Some(Section::General)
+        {
             self.refresh_lock_states(cx);
-        }
-        if page == Page::Battery && self.config.battery.enabled {
-            self.battery_os_status =
-                crate::modules::battery_threshold::windows_status().ok();
         }
         if page == Page::Osd {
             self.refresh_osd_volume(cx);
@@ -1991,7 +1975,7 @@ impl ControlForgeApp {
         duration_ms: u32,
         cx: &mut Context<Self>,
     ) {
-        let scale = self.config.osd.scale.clamp(100, 200) as f32 / 100.0;
+        let scale = self.config.osd.scale.clamp(60, 200) as f32 / 100.0;
         let window_size = Size::new(px(492.0 * scale), px(108.0 * scale));
         let bounds = cx
             .primary_display()
@@ -2028,6 +2012,7 @@ impl ControlForgeApp {
         let opacity = self.config.osd.opacity;
         let animation_ms = self.config.osd.animation_ms.clamp(120, 3000);
         let hold_ms = duration_ms.clamp(500, 10_000);
+        let style = self.config.osd.style;
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2044,7 +2029,7 @@ impl ControlForgeApp {
                 ..Default::default()
             },
             move |window, cx| {
-                strip_osd_window_chrome(window);
+                osd::strip_osd_window_chrome(window);
                 cx.new(|_| OsdOverlay {
                     title,
                     subtitle,
@@ -2052,6 +2037,7 @@ impl ControlForgeApp {
                     accent,
                     opacity,
                     scale,
+                    style,
                     started_at: std::time::Instant::now(),
                     anim_duration: std::time::Duration::from_millis(u64::from(animation_ms)),
                     hold_duration: std::time::Duration::from_millis(u64::from(hold_ms)),
@@ -2076,8 +2062,11 @@ impl ControlForgeApp {
         self.telemetry_message = "正在启动常驻硬件采样器…".into();
         cx.notify();
         cx.spawn(async move |this, cx| loop {
+            let poll_ms = this
+                .update(cx, |this, _| if this.window_visible { 100 } else { 250 })
+                .unwrap_or(100);
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(100))
+                .timer(std::time::Duration::from_millis(poll_ms))
                 .await;
             let keep_polling = this
                 .update(cx, |this, cx| {
@@ -2134,10 +2123,17 @@ impl ControlForgeApp {
                                 this.telemetry = Some(telemetry);
                                 this.telemetry_message =
                                     "实时采样中 · 温度曲线约每 0.5 秒记录一次".into();
+                                crate::modules::tray::update_snapshot(tray_snapshot_from(
+                                    this.telemetry.as_ref(),
+                                    this.extreme_performance,
+                                ));
                             }
                             Err(error) => this.telemetry_message = error,
                         }
-                        cx.notify();
+                        // 窗口不可见时不请求 UI 重绘；托盘快照与内存状态仍照常更新。
+                        if this.window_visible {
+                            cx.notify();
+                        }
                     }
                     true
                 })
@@ -2436,7 +2432,6 @@ impl ControlForgeApp {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.page_title("风扇控制", "查看实时转速，选择手动控制或自动曲线。"))
             .child(
                 div()
                     .grid()
@@ -2607,7 +2602,10 @@ impl ControlForgeApp {
                     .child(self.step_button(
                         "open-curve",
                         "编辑风扇曲线",
-                        |this, cx| this.select_page(Page::FanCurve, cx),
+                        |this, cx| {
+                            this.sections.select(Page::Fan, Section::FanCurve);
+                            cx.notify();
+                        },
                         cx,
                     )),
             )
@@ -2638,7 +2636,9 @@ impl ControlForgeApp {
                     Ok(()) => format!("{label}：设备已接受请求"),
                     Err(error) => format!("{label}失败：{error}"),
                 });
-                if this.page == Page::General {
+                if this.page == Page::Settings
+                    && this.sections.current(Page::Settings) == Some(Section::General)
+                {
                     this.refresh_lock_states(cx);
                 }
                 cx.notify();
@@ -3224,10 +3224,6 @@ impl ControlForgeApp {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.page_title(
-                "风扇曲线编辑器",
-                "拖动圆点调整，双击圆点精确修改温度和转速。保存后用于自动风扇控制。",
-            ))
             .child(
                 div()
                     .flex()
@@ -4303,7 +4299,10 @@ impl ControlForgeApp {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.page_title("键盘 RGB 灯效", "选择颜色预设并调整灯光亮度。"))
+            .child(self.page_title(
+                "键盘",
+                "选择 RGB 颜色预设、调整灯光亮度，并配置全局功能快捷键。",
+            ))
             .child(
                 self.panel()
                     .child(
@@ -4403,19 +4402,7 @@ impl ControlForgeApp {
                                     })
                                     .when(self.hardware_action_pending, |this| this.opacity(0.5))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_kb_brightness = Some(level);
-                                        if this.config.osd.enabled
-                                            && this.config.osd.show_keyboard_backlight
-                                        {
-                                            this.show_osd_keyboard(level, cx);
-                                        }
-                                        this.run_hardware_action(
-                                            "调整键盘灯亮度",
-                                            move || {
-                                                crate::modules::oem::set_keyboard_brightness(level)
-                                            },
-                                            cx,
-                                        )
+                                        this.apply_keyboard_brightness(level, cx)
                                     }))
                                     .child(format!("档位 {level}"))
                             })),
@@ -4466,6 +4453,131 @@ impl ControlForgeApp {
                             }),
                     ),
             )
+            .child(self.hotkeys_panel(cx))
+    }
+
+    /// 功能快捷键面板：每个动作一行，支持自定义组合键录制与清除。
+    fn hotkeys_panel(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut rows = Vec::new();
+        for event in crate::modules::hotkeys::all_events() {
+            rows.push(self.hotkey_row(event, cx));
+        }
+        self.panel()
+            .child(self.section_label(Icon::Keys, "功能快捷键"))
+            .child(self.caption(
+                "全局热键在系统任意界面生效；组合键需包含 Ctrl、Alt 或 Win 修饰键。每个功能可绑定多个组合键：点「+ 添加快捷键」追加录制，绑定 chip 上的 × 可单独移除。空闲时零开销（消息窗口等待，不轮询）。",
+            ))
+            .children(rows)
+    }
+
+    fn hotkey_row(
+        &mut self,
+        event: crate::modules::hotkeys::HotkeyEvent,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let capturing = self
+            .hotkey_capture
+            .as_ref()
+            .map(|(target, _)| *target == event)
+            .unwrap_or(false);
+        let action_id = event.id().to_owned();
+        let chips = self.hotkey_binding_chips(event);
+        let has_bindings = !chips.is_empty();
+        let mut row = self.setting_row(Icon::Keys, event.label(), event.desc());
+        if capturing {
+            let focus = self
+                .hotkey_capture
+                .as_ref()
+                .map(|(_, focus)| focus.clone())
+                .unwrap_or_else(|| cx.focus_handle());
+            row = row.child(
+                div()
+                    .id("hotkey-capture-pill")
+                    .occlude()
+                    .track_focus(&focus)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if this.handle_hotkey_capture_key(event, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(self.accent_color())
+                    .bg(self.tinted())
+                    .text_color(self.accent_color())
+                    .child("按下新组合键…（Esc 取消）"),
+            );
+        } else {
+            let mut controls = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap_2();
+            if chips.is_empty() {
+                controls = controls.child(self.caption("未设置"));
+            } else {
+                for (text, mods, key) in chips {
+                    let clear_id = action_id.clone();
+                    controls = controls.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .text_xs()
+                            .child(text)
+                            .child(
+                                div()
+                                    .id(format!("hotkey-del-{action_id}-{mods}-{key}"))
+                                    .px_1()
+                                    .cursor_pointer()
+                                    .text_color(self.muted_text_color())
+                                    .hover(|d| d.text_color(rgb(0xF87171)))
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.config.hotkeys.retain(|binding| {
+                                            !(binding.action == clear_id
+                                                && binding.modifiers == mods
+                                                && binding.key == key)
+                                        });
+                                        let _ = this.config.save();
+                                        this.apply_hotkey_bindings(cx);
+                                    })),
+                            ),
+                    );
+                }
+            }
+            let add_label = if has_bindings {
+                "+ 添加快捷键"
+            } else {
+                "设置快捷键"
+            };
+            controls = controls.child(
+                div()
+                    .id(format!("hotkey-set-{action_id}"))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(self.sidebar_color())
+                    .cursor_pointer()
+                    .hover(|d| d.bg(self.tinted()))
+                    .child(add_label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.begin_hotkey_capture(event, window, cx)
+                    })),
+            );
+            row = row.child(controls);
+        }
+        row
     }
 
     fn pick_keyboard_color(&mut self, cx: &mut Context<Self>) {
@@ -4474,46 +4586,23 @@ impl ControlForgeApp {
         }
         self.native_dialog_open = true;
         let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.ColorDialog; if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write(('{{0}},{{1}},{{2}}' -f $d.Color.R,$d.Color.G,$d.Color.B))}}"
-        );
         let (sender, receiver) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let output = crate::modules::background_command("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
-                .output();
-            let _ = sender.send(output);
+            let _ = sender.send(native_dialogs::pick_color(None, hwnd));
         });
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             let _ = this.update(cx, |this, cx| {
                 this.native_dialog_open = false;
                 match result {
-                    Ok(Ok(output)) if output.status.success() => {
-                        let values = String::from_utf8_lossy(&output.stdout)
-                            .trim()
-                            .split(',')
-                            .filter_map(|value| value.parse::<u8>().ok())
-                            .collect::<Vec<_>>();
-                        if values.len() == 3 {
-                            this.run_hardware_action(
-                                "应用自定义键盘颜色",
-                                move || {
-                                    crate::modules::oem::set_keyboard_color(
-                                        values[0], values[1], values[2],
-                                    )
-                                },
-                                cx,
-                            );
-                        }
+                    Ok(Ok(Some([r, g, b]))) => {
+                        this.run_hardware_action(
+                            "应用自定义键盘颜色",
+                            move || crate::modules::oem::set_keyboard_color(r, g, b),
+                            cx,
+                        );
                     }
-                    Ok(Ok(output)) => {
-                        this.notice = Some(format!(
-                            "颜色选择器打开失败：{}",
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        ));
-                        cx.notify();
-                    }
+                    Ok(Ok(None)) => {}
                     Ok(Err(error)) => {
                         this.notice = Some(format!("无法打开颜色选择器：{error}"));
                         cx.notify();
@@ -4523,672 +4612,6 @@ impl ControlForgeApp {
                         cx.notify();
                     }
                 }
-            });
-        })
-        .detach();
-    }
-
-    fn general_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let lock_items = [
-            (LockKey::Caps, "大写键锁定"),
-            (LockKey::Num, "数字键锁定"),
-            (LockKey::Fn, "功能键锁定"),
-            (LockKey::Touchpad, "触摸板锁定"),
-        ];
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(self.page_title("常规设置", "设备快捷开关。"))
-            .child(
-                self.panel()
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .child(self.section_label(Icon::Keys, "锁定控制"))
-                            .child(self.step_button(
-                                "refresh-lock-states",
-                                if self.lock_states_loading {
-                                    "读取中…"
-                                } else {
-                                    "刷新状态"
-                                },
-                                Self::refresh_lock_states,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(if available >= 800. { 4 } else { 2 })
-                            .gap_2()
-                            .children(lock_items.into_iter().enumerate().map(
-                                |(index, (key, label))| {
-                                    let status = match self.lock_states[index] {
-                                        Some(true) => "已开启",
-                                        Some(false) => "已关闭",
-                                        None if self.lock_states_loading => "读取中…",
-                                        None => "未知",
-                                    };
-                                    div()
-                                        .id(format!("lock-control-{index}"))
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(px(9.))
-                                        .border_1()
-                                        .border_color(self.border_color())
-                                        .bg(self.sidebar_color())
-                                        .cursor_pointer()
-                                        .when(self.hardware_action_pending, |this| {
-                                            this.opacity(0.5)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_lock(key, cx)
-                                        }))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .hover(|d| d.bg(self.tinted()))
-                                        .child(label)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(self.caption(status))
-                                                .when_some(self.lock_states[index], |d, on| {
-                                                    d.child(self.switch(on))
-                                                }),
-                                        )
-                                },
-                            )),
-                    ),
-            )
-            .child(
-                self.panel()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .child(self.heading("机身 Logo 灯"))
-                    .child({
-                        let logo_is_on = self.logo_light == Some(true);
-                        let logo_is_off = self.logo_light == Some(false);
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(self.caption(match self.logo_light {
-                                Some(true) => "当前：已开启",
-                                Some(false) => "当前：已关闭",
-                                None => "当前：未知",
-                            }))
-                            .child(
-                                div()
-                                    .id("logo-light-on")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .cursor_pointer()
-                                    .when(logo_is_on, |d| {
-                                        d.bg(self.accent_color()).text_color(self.on_accent())
-                                    })
-                                    .when(!logo_is_on, |d| {
-                                        d.border_1()
-                                            .border_color(self.border_color())
-                                            .bg(self.sidebar_color())
-                                            .hover(|h| h.bg(self.tinted()))
-                                    })
-                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.logo_light = Some(true);
-                                        this.run_hardware_action(
-                                            "开启 Logo 灯",
-                                            || crate::modules::oem::set_logo_light(true),
-                                            cx,
-                                        )
-                                    }))
-                                    .child("开启"),
-                            )
-                            .child(
-                                div()
-                                    .id("logo-light-off")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .cursor_pointer()
-                                    .when(logo_is_off, |d| {
-                                        d.bg(self.accent_color()).text_color(self.on_accent())
-                                    })
-                                    .when(!logo_is_off, |d| {
-                                        d.border_1()
-                                            .border_color(self.border_color())
-                                            .bg(self.sidebar_color())
-                                            .hover(|h| h.bg(self.tinted()))
-                                    })
-                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.logo_light = Some(false);
-                                        this.run_hardware_action(
-                                            "关闭 Logo 灯",
-                                            || crate::modules::oem::set_logo_light(false),
-                                            cx,
-                                        )
-                                    }))
-                                    .child("关闭"),
-                            )
-                    }),
-            )
-            .child(
-                self.panel()
-                    .gap_2()
-                    .child(self.heading("控制偏好"))
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(if available >= 650. { 2 } else { 1 })
-                            .gap_2()
-                            .child(self.config_toggle(
-                                "general-merge-fan-curves",
-                                "合并 CPU / GPU 风扇曲线",
-                                self.config.fan.merge_curves,
-                                "fan.merge_curves",
-                                cx,
-                            ))
-                            .child(self.config_toggle(
-                                "general-cpu-per-core-optimizer",
-                                "CPU 页面使用分核心偏移",
-                                self.config.startup.cpu_curve_optimizer_per_core,
-                                "startup.cpu_curve_optimizer_per_core",
-                                cx,
-                            )),
-                    )
-                    .child(self.caption("合并后，自动风扇控制会使用同一条温度曲线。")),
-            )
-    }
-
-    fn battery_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(self.page_title(
-                "电池阈值",
-                "BM5235 / MRID6 原生充电阈值与关机标志控制（实验性）。",
-            ))
-            .child(self.battery_threshold_card(available, cx))
-    }
-
-    fn battery_threshold_card(&self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let b = &self.config.battery;
-        let os_summary = self
-            .battery_os_status
-            .map(|s| {
-                let soc = s
-                    .soc_percent
-                    .map(|v| format!("{v}%"))
-                    .unwrap_or_else(|| "—".into());
-                let ac = match s.ac_online {
-                    Some(true) => "已接电源",
-                    Some(false) => "电池供电",
-                    None => "未知",
-                };
-                let chg = match s.charging {
-                    Some(true) => "充电中",
-                    Some(false) => "未充电",
-                    None => "未知",
-                };
-                format!("系统状态：{soc} · {ac} · {chg}")
-            })
-            .unwrap_or_else(|| "系统状态：点击刷新电量读取（不加载 EC 驱动）".into());
-        let ec_summary = self.battery_ec_snapshot.as_ref().map(|ec| {
-            let flow = if ec.charging {
-                "充电中"
-            } else if ec.discharging {
-                "放电中"
-            } else {
-                "未充放"
-            };
-            format!(
-                "EC {} · {} · {} · 电量 {}% · 生效阈值 {}/{}% · 邮箱 {:02X}/{:02X}",
-                ec.version_text(),
-                ec.mode_label(),
-                flow,
-                ec.soc_percent,
-                ec.native_low,
-                ec.native_high,
-                ec.mailbox_command,
-                ec.mailbox_result
-            )
-        });
-        let flag_summary = self.battery_power_flag.as_ref().map(|f| {
-            let ver_note = if f.is_verified_version() {
-                "已核对版本"
-            } else {
-                "未核对版本，谨慎写入"
-            };
-            format!(
-                "0x83C1 = 0x{:02X} · bit 4 = {}（EC {}，{}）",
-                f.raw_byte,
-                u8::from(f.bit4),
-                f.version_text(),
-                ver_note
-            )
-        });
-        let mut card = self
-            .panel()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(self.heading("电池电量阈值"))
-                    .child(self.caption("可选功能，默认关闭")),
-            )
-            .child(self.config_toggle(
-                "battery-optional-enabled",
-                "电池电量阈值控制（实验性 · 蛟龙 16 PRO 2023 / BM5235）",
-                b.enabled,
-                "battery.enabled",
-                cx,
-            ));
-        if !b.enabled {
-            return card.child(self.caption(
-                "启用后可手动控制 0x62/0x66 原生充电阈值与 0x83C1 bit 4 关机标志；感谢 哦啵啵啵oo 授权集成。",
-            ));
-        }
-        let start = b.start_percent;
-        let stop = b.stop_percent;
-        let allow_discharge = b.allow_initial_discharge;
-        card = card
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(self.caption(os_summary))
-                    .child(self.step_button(
-                        "battery-refresh-os",
-                        "刷新电量",
-                        |this, cx| {
-                            this.battery_os_status =
-                                crate::modules::battery_threshold::windows_status().ok();
-                            cx.notify();
-                        },
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(if available >= 650. { 2 } else { 1 })
-                    .gap_2()
-                    .child(
-                        self.cell()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().child("开始充电阈值"))
-                            .child(format!("{start}%"))
-                            .child(self.step_button(
-                                "battery-start-dec",
-                                "-5%",
-                                |this, cx| this.adjust_battery_threshold(true, -5, cx),
-                                cx,
-                            ))
-                            .child(self.step_button(
-                                "battery-start-inc",
-                                "+5%",
-                                |this, cx| this.adjust_battery_threshold(true, 5, cx),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        self.cell()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().child("停止充电阈值"))
-                            .child(format!("{stop}%"))
-                            .child(self.step_button(
-                                "battery-stop-dec",
-                                "-5%",
-                                |this, cx| this.adjust_battery_threshold(false, -5, cx),
-                                cx,
-                            ))
-                            .child(self.step_button(
-                                "battery-stop-inc",
-                                "+5%",
-                                |this, cx| this.adjust_battery_threshold(false, 5, cx),
-                                cx,
-                            )),
-                    ),
-            )
-            .child(self.config_toggle(
-                "battery-allow-discharge",
-                "允许高电量初始化放电（电量高于停止阈值时可能放电）",
-                allow_discharge,
-                "battery.allow_initial_discharge",
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("battery-read-ec")
-                            .px_4()
-                            .py_2()
-                            .rounded(px(9.))
-                            .border_1()
-                            .border_color(self.border_color())
-                            .bg(self.sidebar_color())
-                            .cursor_pointer()
-                            .when(self.battery_busy, |d| d.opacity(0.5))
-                            .hover(|d| d.bg(self.tinted()))
-                            .on_click(cx.listener(|this, _, _, cx| this.battery_read_ec(cx)))
-                            .child("读取 EC 状态"),
-                    )
-                    .child(
-                        div()
-                            .id("battery-enable-threshold")
-                            .px_4()
-                            .py_2()
-                            .rounded(px(9.))
-                            .bg(self.accent_color())
-                            .text_color(self.on_accent())
-                            .cursor_pointer()
-                            .when(self.battery_busy, |d| d.opacity(0.5))
-                            .hover(|d| d.opacity(0.88))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.battery_enable_threshold(cx)),
-                            )
-                            .child("启用充电阈值"),
-                    )
-                    .child(
-                        div()
-                            .id("battery-disable-threshold")
-                            .px_4()
-                            .py_2()
-                            .rounded(px(9.))
-                            .border_1()
-                            .border_color(self.border_color())
-                            .bg(self.sidebar_color())
-                            .cursor_pointer()
-                            .when(self.battery_busy, |d| d.opacity(0.5))
-                            .hover(|d| d.bg(self.tinted()))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.battery_disable_threshold(cx)),
-                            )
-                            .child("恢复默认充电"),
-                    ),
-            )
-            .when_some(ec_summary, |d, line| d.child(self.caption(line)))
-            .child(self.caption(self.battery_message.clone()))
-            .child(
-                self.cell()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child("EC 关机标志（0x83C1 bit 4）")
-                            .child(self.caption(flag_summary.unwrap_or_else(|| {
-                                "使用原生 F0/04（置 0）与 F0/03（置 1），不整字节写入。".into()
-                            }))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(self.step_button(
-                                "battery-flag-read",
-                                "读取",
-                                |this, cx| this.battery_flag_read(cx),
-                                cx,
-                            ))
-                            .child(self.step_button(
-                                "battery-flag-0",
-                                "设为 0",
-                                |this, cx| this.battery_flag_set(false, cx),
-                                cx,
-                            ))
-                            .child(self.step_button(
-                                "battery-flag-1",
-                                "设为 1",
-                                |this, cx| this.battery_flag_set(true, cx),
-                                cx,
-                            )),
-                    ),
-            )
-            .child(self.caption(
-                "注意：仅适配 BM5235 / MRID6（实验性）；需要管理员权限。不会在启动时自动加载 EC 驱动或自动写入，失败不会自动重试。",
-            ));
-        card
-    }
-
-    fn adjust_battery_threshold(&mut self, is_start: bool, delta: i16, cx: &mut Context<Self>) {
-        if is_start {
-            let max_start = self.config.battery.stop_percent.saturating_sub(1).max(1);
-            let next = (self.config.battery.start_percent as i16 + delta)
-                .clamp(1, i16::from(max_start)) as u8;
-            self.config.battery.start_percent = next;
-        } else {
-            let min_stop = self.config.battery.start_percent.saturating_add(1).min(100);
-            let next = (self.config.battery.stop_percent as i16 + delta)
-                .clamp(i16::from(min_stop), 100) as u8;
-            self.config.battery.stop_percent = next;
-        }
-        let _ = self.config.save();
-        cx.notify();
-    }
-
-    fn battery_read_ec(&mut self, cx: &mut Context<Self>) {
-        if self.battery_busy {
-            return;
-        }
-        self.battery_busy = true;
-        self.battery_message = "正在读取 EC 电池状态…".into();
-        cx.notify();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let os = crate::modules::battery_threshold::windows_status().ok();
-            let ec = crate::modules::battery_threshold::inspect_ec();
-            let _ = tx.send((os, ec));
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok((os, ec)) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.battery_busy = false;
-                if os.is_some() {
-                    this.battery_os_status = os;
-                }
-                match ec {
-                    Ok(snap) => {
-                        this.battery_message = format!("已读取 EC 状态：{}", snap.mode_label());
-                        this.battery_ec_snapshot = Some(snap);
-                    }
-                    Err(err) => {
-                        this.battery_message = err.clone();
-                        this.notice = Some(format!("读取电池 EC 失败：{err}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn battery_enable_threshold(&mut self, cx: &mut Context<Self>) {
-        if self.battery_busy {
-            return;
-        }
-        let low = self.config.battery.start_percent;
-        let high = self.config.battery.stop_percent;
-        let allow_discharge = self.config.battery.allow_initial_discharge;
-        self.battery_busy = true;
-        self.battery_message = format!("正在启用充电阈值 {low}% / {high}%…");
-        cx.notify();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let res =
-                crate::modules::battery_threshold::enable_native(low, high, allow_discharge);
-            let _ = tx.send(res);
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.battery_busy = false;
-                this.battery_os_status =
-                    crate::modules::battery_threshold::windows_status().ok();
-                match res {
-                    Ok(snap) => {
-                        let msg = if snap.configuration_reused {
-                            format!("已复用生效中的充电阈值 {low}% / {high}%")
-                        } else {
-                            format!("已提交充电阈值 {low}% / {high}%（{}）", snap.mode_label())
-                        };
-                        this.battery_message = msg.clone();
-                        this.notice = Some(msg);
-                        this.battery_ec_snapshot = Some(snap);
-                    }
-                    Err(err) => {
-                        this.battery_message = err.clone();
-                        this.notice = Some(format!("启用充电阈值失败：{err}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn battery_disable_threshold(&mut self, cx: &mut Context<Self>) {
-        if self.battery_busy {
-            return;
-        }
-        self.battery_busy = true;
-        self.battery_message = "正在恢复默认充电…".into();
-        cx.notify();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::modules::battery_threshold::disable_native());
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.battery_busy = false;
-                this.battery_os_status =
-                    crate::modules::battery_threshold::windows_status().ok();
-                match res {
-                    Ok(snap) => {
-                        let msg = "已恢复默认充电策略".to_owned();
-                        this.battery_message = msg.clone();
-                        this.notice = Some(msg);
-                        this.battery_ec_snapshot = Some(snap);
-                    }
-                    Err(err) => {
-                        this.battery_message = err.clone();
-                        this.notice = Some(format!("恢复默认充电失败：{err}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn battery_flag_read(&mut self, cx: &mut Context<Self>) {
-        if self.battery_busy {
-            return;
-        }
-        self.battery_busy = true;
-        self.battery_message = "正在读取 0x83C1 关机标志…".into();
-        cx.notify();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::modules::battery_threshold::read_power_flag());
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.battery_busy = false;
-                match res {
-                    Ok(flag) => {
-                        this.battery_message = format!(
-                            "已读取 0x83C1 = 0x{:02X}（bit 4 = {}）",
-                            flag.raw_byte,
-                            u8::from(flag.bit4)
-                        );
-                        this.battery_power_flag = Some(flag);
-                    }
-                    Err(err) => {
-                        this.battery_message = err.clone();
-                        this.notice = Some(format!("读取关机标志失败：{err}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn battery_flag_set(&mut self, value: bool, cx: &mut Context<Self>) {
-        if self.battery_busy {
-            return;
-        }
-        self.battery_busy = true;
-        self.battery_message = format!("正在将 0x83C1 bit 4 设为 {}…", u8::from(value));
-        cx.notify();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::modules::battery_threshold::set_power_flag_bit4(value));
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.battery_busy = false;
-                match res {
-                    Ok(flag) => {
-                        let msg = format!(
-                            "0x83C1 bit 4 已确认设为 {}（字节 0x{:02X}）",
-                            u8::from(flag.bit4),
-                            flag.raw_byte
-                        );
-                        this.battery_message = msg.clone();
-                        this.notice = Some(msg);
-                        this.battery_power_flag = Some(flag);
-                    }
-                    Err(err) => {
-                        this.battery_message = err.clone();
-                        this.notice = Some(format!("设置关机标志失败：{err}"));
-                    }
-                }
-                cx.notify();
             });
         })
         .detach();
@@ -5213,6 +4636,31 @@ impl ControlForgeApp {
             return;
         }
         match field {
+            "animation.window_transition" => {
+                let next = !self.window_transition_enabled();
+                self.config.animation.window_transition = Some(next);
+                window_motion::configure(
+                    next && motion::windows_animations_enabled(),
+                    self.config.animation.entry_fade,
+                );
+            }
+            "animation.window_follow_system" => {
+                self.config.animation.window_transition = None;
+                let sys = motion::windows_animations_enabled();
+                window_motion::configure(sys, self.config.animation.entry_fade);
+            }
+            "animation.entry_fade" => {
+                self.config.animation.entry_fade = !self.config.animation.entry_fade;
+                window_motion::configure(
+                    self.window_transition_enabled(),
+                    self.config.animation.entry_fade,
+                );
+            }
+            "animation.ui_animation" => {
+                let next = !self.ui_animation_enabled();
+                self.config.animation.ui_animation = Some(next);
+            }
+            "animation.ui_follow_system" => self.config.animation.ui_animation = None,
             "osd.enabled" => self.config.osd.enabled = !self.config.osd.enabled,
             "osd.show_volume" => self.config.osd.show_volume = !self.config.osd.show_volume,
             "osd.show_lock_keys" => {
@@ -5274,17 +4722,6 @@ impl ControlForgeApp {
             "startup.gpu_use_advanced_offsets" => {
                 self.config.startup.gpu_use_advanced_offsets =
                     !self.config.startup.gpu_use_advanced_offsets
-            }
-            "battery.enabled" => {
-                self.config.battery.enabled = !self.config.battery.enabled;
-                if self.config.battery.enabled {
-                    self.battery_os_status =
-                        crate::modules::battery_threshold::windows_status().ok();
-                }
-            }
-            "battery.allow_initial_discharge" => {
-                self.config.battery.allow_initial_discharge =
-                    !self.config.battery.allow_initial_discharge;
             }
             _ => return,
         }
@@ -5349,7 +4786,7 @@ impl ControlForgeApp {
                     (self.config.osd.opacity as i32 + delta).clamp(30, 100) as u8
             }
             "scale" => {
-                self.config.osd.scale = (self.config.osd.scale as i32 + delta).clamp(100, 200) as u8
+                self.config.osd.scale = (self.config.osd.scale as i32 + delta).clamp(60, 200) as u8
             }
             _ => return,
         }
@@ -5359,6 +4796,16 @@ impl ControlForgeApp {
 
     fn set_osd_position(&mut self, position: &'static str, cx: &mut Context<Self>) {
         self.config.osd.position = position.into();
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    fn set_osd_style(&mut self, style: OsdStyle, cx: &mut Context<Self>) {
+        self.config.osd.style = style;
+        self.notice = Some(format!(
+            "OSD 浮窗样式已切换为「{}」，可点「预览浮窗」查看效果",
+            style.label()
+        ));
         let _ = self.config.save();
         cx.notify();
     }
@@ -5399,21 +4846,86 @@ impl ControlForgeApp {
             )
     }
 
-    fn apply_theme_preset(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        let preset = brand::preset_by_key(key);
+    /// 恢复 Windows 11 原生默认外观：保持当前深浅色模式，重置为 Win11 配色 + 云母。
+    fn restore_default_appearance(&mut self, cx: &mut Context<Self>) {
+        let mode: &'static str = match self.config.appearance.theme.as_str() {
+            "light" => "light",
+            "system" => "system",
+            _ => "dark",
+        };
+        self.apply_win11_native(mode, cx);
+    }
+
+    /// Windows 11 原生风三档：浅色（内置浅色盘）、深色（写入 Win11 深色盘）、
+    /// 跟随系统（浅色用内置盘、深色用写入的深色盘，随 Windows 深浅色自动切换）。
+    /// 深色盘对齐 Argus 观感：深灰背景 + 略浅卡片 + 发丝描边。
+    fn apply_win11_native(&mut self, mode: &'static str, cx: &mut Context<Self>) {
+        let preset = brand::preset_by_key("win11");
+        let appearance = &mut self.config.appearance;
+        appearance.theme = mode.into();
+        appearance.preset = preset.key.into();
+        appearance.accent_color = if mode == "light" { "#0067C0" } else { "#4CC2FF" }.into();
+        appearance.background_color = "#1F1F1F".into();
+        appearance.sidebar_color = "#1A1A1A".into();
+        appearance.panel_color = "#2B2B2B".into();
+        appearance.text_color = "#FFFFFF".into();
+        appearance.muted_text_color = "#9D9D9D".into();
+        appearance.background_opacity = preset.opacity;
+        appearance.set_material(BackdropMaterial::Mica);
+        appearance.background_tint = BackgroundTint::Default;
+        appearance.background_image = None;
+        appearance.hero_image = None;
+        self.reset_hero_colors();
+        if mode == "system" {
+            self.system_theme_light = crate::modules::system_info::system_prefers_light_theme();
+        }
+        self.save_appearance(cx);
+        self.notice = Some(match mode {
+            "system" => "Windows 11 原生风（跟随系统）已应用：随 Windows 深浅色自动切换".into(),
+            "dark" => "Windows 11 原生风深色已应用：深色卡片 + 无壁纸 + Mica 材质".into(),
+            _ => "Windows 11 原生风浅色已应用：浅色卡片 + 无壁纸 + Mica 材质".into(),
+        });
+        cx.notify();
+    }
+
+    fn reset_hero_colors(&mut self) {
+        let appearance = &mut self.config.appearance;
+        appearance.hero_cpu_color.clear();
+        appearance.hero_gpu_color.clear();
+        appearance.hero_mode_color.clear();
+        appearance.hero_title_color.clear();
+    }
+
+    fn apply_custom_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(pack) = self.theme_packs.iter().find(|pack| pack.id == id).cloned() else {
+            self.notice = Some(format!("未找到主题包：{id}"));
+            cx.notify();
+            return;
+        };
         let appearance = &mut self.config.appearance;
         appearance.theme = "custom".into();
-        appearance.preset = preset.key.into();
-        appearance.accent_color = preset.accent.into();
-        appearance.background_color = preset.background.into();
-        appearance.sidebar_color = preset.sidebar.into();
-        appearance.panel_color = preset.panel.into();
-        appearance.text_color = preset.text.into();
-        appearance.muted_text_color = preset.muted.into();
-        appearance.background_opacity = preset.opacity;
-        // Selecting a built-in preset restores its paired built-in background.
-        appearance.background_image = None;
+        appearance.preset = format!("custom:{}", pack.id);
+        appearance.accent_color = pack.accent_color;
+        appearance.background_color = pack.background_color;
+        appearance.sidebar_color = pack.sidebar_color;
+        appearance.panel_color = pack.panel_color;
+        appearance.text_color = pack.text_color;
+        appearance.muted_text_color = pack.muted_text_color;
+        appearance.background_opacity = pack.background_opacity;
+        appearance.background_image = pack.background_image;
+        appearance.hero_image = pack.hero_image;
+        appearance.hero_cpu_color = pack.hero_cpu_color;
+        appearance.hero_gpu_color = pack.hero_gpu_color;
+        appearance.hero_mode_color = pack.hero_mode_color;
+        appearance.hero_title_color = pack.hero_title_color;
         self.save_appearance(cx);
+    }
+
+    fn reload_theme_packs(&mut self, cx: &mut Context<Self>) {
+        theme::ensure_theme_template();
+        self.theme_packs = theme::load_theme_packs();
+        self.notice = Some(format!("已加载 {} 个自定义主题包", self.theme_packs.len()));
+        cx.notify();
     }
 
     fn open_smu_input(
@@ -5773,67 +5285,43 @@ impl ControlForgeApp {
             .child(label.to_owned())
     }
 
-    fn pick_background(&mut self, cx: &mut Context<Self>) {
-        if self.native_dialog_open {
-            return;
-        }
-        self.native_dialog_open = true;
-        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
-        let filter = "Images and GIF (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp|All files (*.*)|*.*";
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='{filter}'; if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write((-join ([Text.Encoding]::UTF8.GetBytes($d.FileName) | ForEach-Object {{ $_.ToString('X2') }})))}}"
-        );
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let output = crate::modules::background_command("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
-                .output();
-            let _ = sender.send(output);
-        });
-        cx.spawn(async move |this, cx| {
-            let result = receiver.await;
-            let _ = this.update(cx, |this, cx| {
-                this.native_dialog_open = false;
-                match result {
-                    Ok(Ok(output)) if output.status.success() => {
-                        let path = decode_hex_utf8(String::from_utf8_lossy(&output.stdout).trim())
-                            .unwrap_or_default();
-                        if !path.is_empty() {
-                            let file_path = std::path::PathBuf::from(&path);
-                            if file_path.is_file() {
-                                this.config.appearance.background_image = Some(file_path);
-                                this.save_appearance(cx);
-                            } else {
-                                this.notice = Some(format!("所选背景文件不存在或无法读取：{path}"));
-                                cx.notify();
-                            }
-                        }
-                    }
-                    Ok(Ok(output)) => {
-                        this.notice = Some(format!(
-                            "打开文件选择器失败：{}",
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        ));
-                        cx.notify();
-                    }
-                    Ok(Err(error)) => {
-                        this.notice = Some(format!("无法打开文件选择器：{error}"));
-                        cx.notify();
-                    }
-                    Err(_) => {
-                        this.notice = Some("文件选择器任务中断".into());
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
     fn save_appearance(&mut self, cx: &mut Context<Self>) {
         self.notice = Some(match self.config.save() {
             Ok(()) => "外观设置已保存".into(),
             Err(error) => format!("保存外观设置失败：{error}"),
+        });
+        cx.notify();
+    }
+
+    /// 「恢复默认背景」：回到当前主题包自带的壁纸与不透明度；未选主题包时
+    /// 回到内置 Win11 预设（无壁纸）。只动背景字段，不改配色与主题归属。
+    fn restore_default_background(&mut self, cx: &mut Context<Self>) {
+        let active_pack = self
+            .config
+            .appearance
+            .preset
+            .strip_prefix("custom:")
+            .and_then(|id| self.theme_packs.iter().find(|pack| pack.id == id))
+            .cloned();
+        if let Some(pack) = active_pack {
+            self.config.appearance.background_image = pack.background_image;
+            self.config.appearance.background_opacity = pack.background_opacity;
+        } else {
+            self.config.appearance.background_image = None;
+            self.config.appearance.background_opacity =
+                brand::preset_by_key(&self.config.appearance.preset).opacity;
+        }
+        self.save_appearance(cx);
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        let collapsed = !self.config.appearance.sidebar_collapsed;
+        self.config.appearance.sidebar_collapsed = collapsed;
+        let result = self.config.save();
+        self.notice = Some(match result {
+            Ok(()) if collapsed => "侧栏已折叠，仅显示图标".into(),
+            Ok(()) => "侧栏已展开".into(),
+            Err(error) => format!("侧栏状态已切换，但保存失败：{error}"),
         });
         cx.notify();
     }
@@ -5843,56 +5331,71 @@ impl ControlForgeApp {
             return;
         }
         self.native_dialog_open = true;
+        let accent_hex = {
+            let c = self.accent_color();
+            format!(
+                "#{:02X}{:02X}{:02X}",
+                (c.r * 255.).round() as u8,
+                (c.g * 255.).round() as u8,
+                (c.b * 255.).round() as u8
+            )
+        };
         let current = match field {
-            0 => &self.config.appearance.accent_color,
-            1 => &self.config.appearance.background_color,
-            2 => &self.config.appearance.sidebar_color,
-            3 => &self.config.appearance.panel_color,
-            _ => &self.config.appearance.text_color,
+            0 => self.config.appearance.accent_color.clone(),
+            1 => self.config.appearance.background_color.clone(),
+            2 => self.config.appearance.sidebar_color.clone(),
+            3 => self.config.appearance.panel_color.clone(),
+            4 => self.config.appearance.text_color.clone(),
+            5 if self.config.appearance.hero_cpu_color.is_empty() => "#3B82F6".into(),
+            5 => self.config.appearance.hero_cpu_color.clone(),
+            6 if self.config.appearance.hero_gpu_color.is_empty() => "#10B981".into(),
+            6 => self.config.appearance.hero_gpu_color.clone(),
+            7 if self.config.appearance.hero_mode_color.is_empty() => accent_hex,
+            7 => self.config.appearance.hero_mode_color.clone(),
+            8 if self.config.appearance.hero_title_color.is_empty() => accent_hex,
+            8 => self.config.appearance.hero_title_color.clone(),
+            _ => self.config.appearance.text_color.clone(),
         };
         let initial = current.trim_start_matches('#');
-        let initial = if initial.len() == 6 && initial.chars().all(|c| c.is_ascii_hexdigit()) {
-            initial.to_owned()
+        let initial_rgb = if initial.len() == 6 && initial.chars().all(|c| c.is_ascii_hexdigit()) {
+            [
+                u8::from_str_radix(&initial[0..2], 16).unwrap_or(255),
+                u8::from_str_radix(&initial[2..4], 16).unwrap_or(255),
+                u8::from_str_radix(&initial[4..6], 16).unwrap_or(255),
+            ]
         } else {
-            "FFFFFF".into()
+            [255, 255, 255]
         };
         let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; Add-Type -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location) -TypeDefinition 'using System; using System.Windows.Forms; public sealed class GpuiWindowOwner : IWin32Window {{ private readonly IntPtr handle; public IntPtr Handle {{ get {{ return handle; }} }} public GpuiWindowOwner(IntPtr value) {{ handle = value; }} }}'; $owner=[GpuiWindowOwner]::new([IntPtr]::new({hwnd})); $d=New-Object System.Windows.Forms.ColorDialog; $d.Color=[System.Drawing.Color]::FromArgb([Convert]::ToInt32('{initial}',16)); if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){{[Console]::Write(('#{{0:X2}}{{1:X2}}{{2:X2}}' -f $d.Color.R,$d.Color.G,$d.Color.B))}}"
-        );
         let (sender, receiver) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let output = crate::modules::background_command("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
-                .output();
-            let _ = sender.send(output);
+            let _ = sender.send(native_dialogs::pick_color(Some(initial_rgb), hwnd));
         });
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             let _ = this.update(cx, |this, cx| {
                 this.native_dialog_open = false;
                 match result {
-                    Ok(Ok(output)) if output.status.success() => {
-                        let color = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                        if color.len() == 7 && color.starts_with('#') {
+                    Ok(Ok(Some([r, g, b]))) => {
+                        let color = format!("#{r:02X}{g:02X}{b:02X}");
+                        // Hero 配色不影响整体深浅模式，其余色仍切换到自定义主题。
+                        if field < 5 {
                             this.config.appearance.theme = "custom".into();
-                            match field {
-                                0 => this.config.appearance.accent_color = color,
-                                1 => this.config.appearance.background_color = color,
-                                2 => this.config.appearance.sidebar_color = color,
-                                3 => this.config.appearance.panel_color = color,
-                                _ => this.config.appearance.text_color = color,
-                            }
-                            this.save_appearance(cx);
                         }
+                        match field {
+                            0 => this.config.appearance.accent_color = color,
+                            1 => this.config.appearance.background_color = color,
+                            2 => this.config.appearance.sidebar_color = color,
+                            3 => this.config.appearance.panel_color = color,
+                            5 => this.config.appearance.hero_cpu_color = color,
+                            6 => this.config.appearance.hero_gpu_color = color,
+                            7 => this.config.appearance.hero_mode_color = color,
+                            8 => this.config.appearance.hero_title_color = color,
+                            _ => this.config.appearance.text_color = color,
+                        }
+                        this.save_appearance(cx);
                     }
-                    Ok(Ok(output)) => {
-                        this.notice = Some(format!(
-                            "颜色选择器打开失败：{}",
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        ));
-                        cx.notify();
-                    }
+                    Ok(Ok(None)) => {}
                     Ok(Err(error)) => {
                         this.notice = Some(format!("无法打开颜色选择器：{error}"));
                         cx.notify();
@@ -5913,10 +5416,308 @@ impl ControlForgeApp {
         self.save_appearance(cx);
     }
 
+    /// 切换「背景质感」：写入配置并立即应用到窗口（渲染时检测到变化会调用 DWM/GPUI）。
+    fn set_backdrop_material(&mut self, material: BackdropMaterial, cx: &mut Context<Self>) {
+        self.material_menu_open = false;
+        self.config.appearance.set_material(material);
+        let effective = self.effective_material();
+        self.notice = Some(if material == BackdropMaterial::Solid {
+            "背景质感已切换为纯色".into()
+        } else if effective == material {
+            format!("背景质感已切换为 {}（即时生效）", material.label())
+        } else {
+            format!(
+                "当前系统低于 Windows 11 22H2，{} 不可用，已回退纯色",
+                material.label()
+            )
+        });
+        if let Err(error) = self.config.save() {
+            self.notice = Some(format!("保存背景质感失败：{error}"));
+        }
+        cx.notify();
+    }
+
+    /// 切换「背景色调」：决定侧边栏与顶栏是否按强调色 / 面板色 / 纯白着色。
+    fn set_background_tint(&mut self, tint: BackgroundTint, cx: &mut Context<Self>) {
+        self.tint_menu_open = false;
+        self.config.appearance.background_tint = tint;
+        self.notice = Some(if tint == BackgroundTint::White && !self.is_light_theme() {
+            "纯白色调仅适用于浅色主题，深色主题下保持默认配色".into()
+        } else {
+            format!("背景色调已切换为 {}", tint.label())
+        });
+        if let Err(error) = self.config.save() {
+            self.notice = Some(format!("保存背景色调失败：{error}"));
+        }
+        cx.notify();
+    }
+
     fn adjust_ui_scale(&mut self, delta: i8, cx: &mut Context<Self>) {
         self.config.appearance.ui_scale =
             (self.config.appearance.ui_scale as i16 + delta as i16).clamp(80, 160) as u8;
         self.save_appearance(cx);
+    }
+
+    fn adjust_battery_low(&mut self, delta: i8, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        let max_low = i16::from(self.battery_high).saturating_sub(1).max(1);
+        self.battery_low =
+            (i16::from(self.battery_low) + i16::from(delta)).clamp(1, max_low) as u8;
+        cx.notify();
+    }
+
+    fn adjust_battery_high(&mut self, delta: i8, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        let min_high = i16::from(self.battery_low).saturating_add(1).min(100);
+        self.battery_high =
+            (i16::from(self.battery_high) + i16::from(delta)).clamp(min_high, 100) as u8;
+        cx.notify();
+    }
+
+    fn export_ec_snapshot(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = "正在导出 EC 只读证据快照（仅 0x92 读事务）…".into();
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::diag::export_ec_readonly_snapshot());
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("EC 只读快照任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                this.battery_message = match result {
+                    Ok(path) => format!("EC 只读快照已导出：{}", path.display()),
+                    Err(error) => format!("导出 EC 只读快照失败：{error}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn read_battery_status(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = "正在读取 EC 电池状态（只读 0x92 事务）…".into();
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::battery::read_status());
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("电池状态读取任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match result {
+                    Ok(status) => {
+                        if status.native_low >= 1
+                            && status.native_high > status.native_low
+                            && status.native_high <= 100
+                        {
+                            this.battery_low = status.native_low;
+                            this.battery_high = status.native_high;
+                        }
+                        this.battery_message = if status.supported {
+                            format!(
+                                "只读状态已更新：EC {}，电量 {}",
+                                status.version_text(),
+                                battery_soc_text(&status)
+                            )
+                        } else {
+                            format!(
+                                "EC 版本 {}（原始字节 {}）不在已验证列表，仅显示只读状态，不允许写入",
+                                status.version_text(),
+                                status.version_raw()
+                            )
+                        };
+                        this.battery = Some(status);
+                    }
+                    Err(error) => this.battery_message = format!("读取失败：{error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_battery_threshold(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        let low = self.battery_low;
+        let high = self.battery_high;
+        let allow_initial_discharge = self.battery_allow_initial_discharge;
+        if low == 0 || low >= high || high > 100 {
+            self.battery_message = "阈值需满足 0 < 低阈值 < 高阈值 <= 100".into();
+            cx.notify();
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = if allow_initial_discharge {
+            format!("正在写入原生充电阈值 {low}-{high}%（允许高电量初始化放电）…")
+        } else {
+            format!("正在写入原生充电阈值 {low}-{high}%…")
+        };
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::battery::enable_native(
+                low,
+                high,
+                allow_initial_discharge,
+            ));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("电池阈值写入任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match result {
+                    Ok(status) => {
+                        this.battery_message = format!(
+                            "已启用原生阈值 {low}-{high}%（{}，电量 {}）",
+                            status.mode_text(),
+                            battery_soc_text(&status)
+                        );
+                        this.battery = Some(status);
+                    }
+                    Err(error) => this.battery_message = format!("启用失败：{error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restore_battery_default(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = "正在恢复默认充电策略…".into();
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::battery::disable_native());
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("恢复默认充电任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match result {
+                    Ok(status) => {
+                        this.battery_message = format!(
+                            "已恢复默认充电策略（{}，电量 {}）",
+                            status.mode_text(),
+                            battery_soc_text(&status)
+                        );
+                        this.battery = Some(status);
+                    }
+                    Err(error) => this.battery_message = format!("恢复失败：{error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn read_power_flag(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.flag_message = "正在读取 EC 0x83C1（只读 0x92 事务）…".into();
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::battery::read_power_flag());
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("网络唤醒标志读取任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match result {
+                    Ok(status) => {
+                        this.flag_message = format!(
+                            "读取 EC 0x83C1 = 0x{}，bit 4 = {}（EC {}）",
+                            status.raw_hex(),
+                            status.bit4_value(),
+                            status.version_text()
+                        );
+                        this.power_flag = Some(status);
+                    }
+                    Err(error) => {
+                        this.power_flag = None;
+                        this.flag_message = format!("读取失败：{error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_power_flag(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.flag_message = format!(
+            "正在{}网络唤醒（只修改 0x83C1 bit 4 并回读确认）…",
+            if enable { "开启" } else { "关闭" }
+        );
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::battery::set_power_flag(enable));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("网络唤醒标志写入任务意外结束".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match result {
+                    Ok(status) => {
+                        this.flag_message = format!(
+                            "EC bit 4 已设为 {}，并回读确认（0x83C1 = 0x{}）",
+                            status.bit4_value(),
+                            status.raw_hex()
+                        );
+                        this.power_flag = Some(status);
+                    }
+                    Err(error) => {
+                        // 与参考实现一致：失败后旧快照不能证明当前状态，要求重新读取。
+                        this.power_flag = None;
+                        this.flag_message = format!(
+                            "{}失败：{error}；请点击「读取当前值」核对实际标志",
+                            if enable { "开启网络唤醒" } else { "关闭网络唤醒" }
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle_extreme_performance(&mut self, cx: &mut Context<Self>) {
@@ -5937,6 +5738,11 @@ impl ControlForgeApp {
                 if self.extreme_performance {
                     self.telemetry_sampler.stop();
                     self.telemetry_polling = false;
+                    // 保留最后一帧数据并立即把模式切换为“极速模式”，随后由托盘专用低频采样刷新。
+                    crate::modules::tray::update_snapshot(tray_snapshot_from(
+                        self.telemetry.as_ref(),
+                        true,
+                    ));
                     self.telemetry = None;
                     self.telemetry_history.clear();
                     self.cpu_power_history.clear();
@@ -5946,8 +5752,17 @@ impl ControlForgeApp {
                         "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
                     crate::modules::keyboard_hook::set_monitoring(false);
                     crate::modules::keyboard_hook::set_volume_suppression(false);
+                    self.start_extreme_tray_telemetry();
+                    // 极致性能模式启用后直接收起到任务栏托盘，减少界面占用；
+                    // 需要关闭时从托盘“显示主窗口”打开控制台再切换。
+                    crate::modules::tray::hide_main_window();
                 } else {
+                    EXTREME_TRAY_TELEMETRY_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
                     self.telemetry_message = "正在恢复实时硬件采样…".into();
+                    crate::modules::tray::update_snapshot(tray_snapshot_from(
+                        self.telemetry.as_ref(),
+                        false,
+                    ));
                     self.start_telemetry_polling(cx);
                     self.start_osd_polling(cx);
                     self.start_media_session_polling(cx);
@@ -5979,12 +5794,35 @@ impl ControlForgeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let a = &self.config.appearance;
+        let accent_hex = {
+            let c = self.accent_color();
+            format!(
+                "#{:02X}{:02X}{:02X}",
+                (c.r * 255.).round() as u8,
+                (c.g * 255.).round() as u8,
+                (c.b * 255.).round() as u8
+            )
+        };
         let color = match field {
-            0 => &a.accent_color,
-            1 => &a.background_color,
-            2 => &a.sidebar_color,
-            3 => &a.panel_color,
-            _ => &a.text_color,
+            0 => a.accent_color.clone(),
+            1 => a.background_color.clone(),
+            2 => a.sidebar_color.clone(),
+            3 => a.panel_color.clone(),
+            4 => a.text_color.clone(),
+            5 if a.hero_cpu_color.is_empty() => "#3B82F6".into(),
+            5 => a.hero_cpu_color.clone(),
+            6 if a.hero_gpu_color.is_empty() => "#10B981".into(),
+            6 => a.hero_gpu_color.clone(),
+            7 => {
+                if a.hero_mode_color.is_empty() {
+                    accent_hex.clone()
+                } else {
+                    a.hero_mode_color.clone()
+                }
+            }
+            8 if a.hero_title_color.is_empty() => accent_hex,
+            8 => a.hero_title_color.clone(),
+            _ => a.text_color.clone(),
         };
         self.cell()
             .id(format!("choose-color-{field}"))
@@ -5999,14 +5837,14 @@ impl ControlForgeApp {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(self.border_color())
-                    .bg(parse_hex(color)),
+                    .bg(parse_hex(&color)),
             )
             .child(
                 div().flex().flex_col().child(title).child(
                     div()
                         .text_xs()
                         .text_color(self.muted_text_color())
-                        .child(color.clone()),
+                        .child(color),
                 ),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.pick_color(field, cx)))
@@ -6014,181 +5852,501 @@ impl ControlForgeApp {
 
     fn appearance_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let appearance = &self.config.appearance;
-        let active_preset = brand::preset_by_key(&appearance.preset);
-        let is_custom_bg = appearance.background_image.is_some();
-        let image = appearance
+        let theme_packs = self.theme_packs.clone();
+        let active_pack = theme_packs
+            .iter()
+            .find(|pack| appearance.preset == format!("custom:{}", pack.id))
+            .cloned();
+        // 主题行当前选中档：自定义配色视同深色（深色分支读配置色）。
+        let theme_key = match appearance.theme.as_str() {
+            "light" => "light",
+            "system" => "system",
+            _ => "dark",
+        };
+        let image_desc = appearance
             .background_image
             .as_ref()
             .map(|path| path.display().to_string())
-            .unwrap_or_else(|| {
-                format!(
-                    "内置默认背景：{}（{}）",
-                    active_preset.label, active_preset.bg_file
-                )
-            });
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(self.page_title("外观", "内置 JiaoLong FORGE 品牌主题预设，支持自定义背景图片或 GIF。"))
+            .unwrap_or_else(|| "无壁纸（纯色 / 系统材质背景）".to_owned());
+
+        // 主题行：跟随系统 / 浅色 / 深色 三档分段 + 恢复默认。
+        let theme_row = self
+            .setting_row(
+                Icon::Color,
+                "界面主题",
+                "浅色 / 深色 / 跟随 Windows 深浅色自动切换（浅色为 Win11 原生盘）",
+            )
             .child(
-                self.panel()
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(self.section_label(Icon::Color, "主题预设与界面配色"))
-                            .child(self.step_button(
-                                "appearance-reset-default",
-                                "恢复默认主题",
-                                |this, cx| this.apply_theme_preset(brand::DEFAULT_PRESET_KEY, cx),
-                                cx,
-                            )),
+                            .gap_1()
+                            .p_1()
+                            .rounded(px(10.))
+                            .bg(self.sidebar_color())
+                            .border_1()
+                            .border_color(self.border_color())
+                            .children(
+                                [
+                                    ("system", "跟随系统"),
+                                    ("light", "浅色"),
+                                    ("dark", "深色"),
+                                ]
+                                .into_iter()
+                                .map(|(mode, label)| {
+                                    let selected = theme_key == mode;
+                                    div()
+                                        .id(format!("appearance-theme-{mode}"))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(8.))
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(self.tinted()))
+                                        .when(selected, |d| {
+                                            d.bg(self.tinted())
+                                                .text_color(self.accent_color())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_theme(mode, cx)
+                                        }))
+                                }),
+                            ),
                     )
+                    .child(self.step_button(
+                        "appearance-restore-default",
+                        "恢复默认",
+                        |this, cx| this.restore_default_appearance(cx),
+                        cx,
+                    )),
+            );
+
+        // 主题包行 + 下拉展开菜单（容纳大量主题包，点击展开/收起）。
+        let pack_desc = match &active_pack {
+            Some(pack) => format!(
+                "当前：{}（{}）· 覆盖配色、壁纸、Hero 插图与图标色",
+                pack.name, pack.id
+            ),
+            None => "当前：无（内置 Win11 配色或自定义取色）".to_owned(),
+        };
+        let pack_row = self
+            .setting_row(Icon::List, "主题包", &pack_desc)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(self.step_button(
+                        "appearance-theme-pack-open",
+                        "打开文件夹",
+                        |_this, _cx| theme::open_themes_dir(),
+                        cx,
+                    ))
+                    .child(self.step_button(
+                        "appearance-theme-pack-refresh",
+                        "刷新",
+                        |this, cx| this.reload_theme_packs(cx),
+                        cx,
+                    ))
                     .child(
                         div()
-                            .grid()
-                            .grid_cols(if available >= 720. { 4 } else { 2 })
+                            .id("appearance-theme-menu-toggle")
+                            .px_3()
+                            .py_1()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(if self.theme_menu_open {
+                                self.tinted()
+                            } else {
+                                self.sidebar_color()
+                            })
+                            .cursor_pointer()
+                            .hover(|d| d.bg(self.tinted()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.theme_menu_open = !this.theme_menu_open;
+                                cx.notify();
+                            }))
+                            .child(if self.theme_menu_open {
+                                "收起列表 ▴"
+                            } else {
+                                "选择主题包 ▾"
+                            }),
+                    ),
+            );
+        let mut pack_block = div().flex().flex_col().gap_1().min_w_0().child(pack_row);
+        if self.theme_menu_open {
+            let menu = if theme_packs.is_empty() {
+                self.cell()
+                    .id("appearance-theme-pack-empty")
+                    .child(self.caption(format!(
+                        "未找到主题包：在 {} 下新建 <id>/theme.json 后点击刷新。",
+                        theme::themes_dir_display()
+                    )))
+            } else {
+                div()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(self.panel_color())
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .max_h(px(280.))
+                    .id("appearance-theme-pack-menu")
+                    .overflow_y_scroll()
+                    .children(theme_packs.iter().map(|pack| {
+                        let selected = appearance.preset == format!("custom:{}", pack.id);
+                        let swatch = parse_hex(&pack.accent_color);
+                        let pack_id = pack.id.clone();
+                        div()
+                            .id(format!("appearance-theme-pack-{}", pack.id))
+                            .flex()
+                            .items_center()
                             .gap_2()
-                            .children(brand::THEME_PRESETS.iter().map(|preset| {
-                                let selected = active_preset.key == preset.key && !is_custom_bg;
-                                let key = preset.key;
-                                let swatch = parse_hex(preset.accent);
+                            .px_3()
+                            .py_2()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(self.tinted()))
+                            .when(selected, |d| d.bg(self.tinted()))
+                            .child(div().size(px(14.)).rounded_full().bg(swatch))
+                            .child(
                                 div()
-                                    .id(format!("appearance-preset-{key}"))
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(pack.name.clone()),
+                                    )
+                                    .child(
+                                        self.caption(format!("主题包 · {}", pack.id))
+                                            .overflow_hidden()
+                                            .text_ellipsis(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_color(self.accent_color())
+                                    .when(selected, |d| d.child("✓")),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.theme_menu_open = false;
+                                this.apply_custom_theme(&pack_id, cx);
+                            }))
+                    }))
+            };
+            pack_block = pack_block.child(menu);
+        }
+
+        let colors_card = self
+            .setting_card(Icon::Color, "自定义配色", "微调界面各区域颜色，点击色块打开系统取色器")
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(if available >= 720. {
+                        5
+                    } else if available >= 500. {
+                        3
+                    } else {
+                        2
+                    })
+                    .gap_2()
+                    .child(self.color_button("主色", 0, cx))
+                    .child(self.color_button("背景色", 1, cx))
+                    .child(self.color_button("侧栏色", 2, cx))
+                    .child(self.color_button("面板色", 3, cx))
+                    .child(self.color_button("文字色", 4, cx))
+                    .child(self.color_button("Hero CPU", 5, cx))
+                    .child(self.color_button("Hero GPU", 6, cx))
+                    .child(self.color_button("Hero 模式", 7, cx))
+                    .child(self.color_button("Hero 标题", 8, cx)),
+            );
+
+        let scale_row = self
+            .setting_row(Icon::Display, "界面缩放", "整体调整文字、图标与控件，范围 60%–200%")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.step_button(
+                        "appearance-scale-down",
+                        "−",
+                        |this, cx| this.adjust_ui_scale(-5, cx),
+                        cx,
+                    ))
+                    .child(format!("{}%", appearance.ui_scale))
+                    .child(self.step_button(
+                        "appearance-scale-up",
+                        "+",
+                        |this, cx| this.adjust_ui_scale(5, cx),
+                        cx,
+                    )),
+            );
+
+        let opacity_row = self
+            .setting_row(Icon::Display, "背景不透明度", "壁纸在桌面背景上的显示透明度")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.step_button(
+                        "appearance-opacity-down",
+                        "−",
+                        |this, cx| this.adjust_background_opacity(-0.1, cx),
+                        cx,
+                    ))
+                    .child(format!("{:.0}%", appearance.background_opacity * 100.))
+                    .child(self.step_button(
+                        "appearance-opacity-up",
+                        "+",
+                        |this, cx| this.adjust_background_opacity(0.1, cx),
+                        cx,
+                    )),
+            );
+
+        // 背景质感（Mica / Mica Alt / 亚克力 / 纯色）与背景色调（侧边栏与顶栏着色）。
+        let material = self.config.appearance.material();
+        let effective_material = self.effective_material();
+        let material_desc = if material == BackdropMaterial::Solid {
+            "侧边栏和顶栏 · 不使用系统材质（纯色底）".to_owned()
+        } else if effective_material == material {
+            format!("侧边栏和顶栏 · {}，切换即时生效", material.label())
+        } else {
+            format!(
+                "侧边栏和顶栏 · 当前系统低于 Windows 11 22H2，{} 不可用，已回退纯色",
+                material.label()
+            )
+        };
+        let material_row = self
+            .setting_row(Icon::Display, "背景质感", &material_desc)
+            .child(
+                div()
+                    .id("appearance-material-toggle")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(if self.material_menu_open {
+                        self.tinted()
+                    } else {
+                        self.sidebar_color()
+                    })
+                    .cursor_pointer()
+                    .hover(|d| d.bg(self.tinted()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.material_menu_open = !this.material_menu_open;
+                        this.tint_menu_open = false;
+                        cx.notify();
+                    }))
+                    .child(material.label())
+                    .child(if self.material_menu_open { "▴" } else { "▾" }),
+            );
+        let mut material_block =
+            div().flex().flex_col().gap_1().min_w_0().child(material_row);
+        if self.material_menu_open {
+            material_block = material_block.child(
+                div()
+                    .id("appearance-material-menu")
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(self.panel_color())
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .children(
+                        BackdropMaterial::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, option)| {
+                                let selected = material == option;
+                                div()
+                                    .id(("appearance-material-option", index))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
                                     .px_3()
                                     .py_2()
                                     .rounded(px(9.))
-                                    .border_1()
-                                    .border_color(if selected {
-                                        swatch
-                                    } else {
-                                        self.border_color()
-                                    })
-                                    .bg(if selected {
-                                        self.tinted()
-                                    } else {
-                                        self.sidebar_color()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
                                     .cursor_pointer()
                                     .hover(|d| d.bg(self.tinted()))
-                                    .child(div().size(px(14.)).rounded_full().bg(swatch))
+                                    .when(selected, |d| d.bg(self.tinted()))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().font_weight(FontWeight::SEMIBOLD).child(preset.label))
-                                            .child(self.caption(if key == brand::DEFAULT_PRESET_KEY {
-                                                "默认 · 纯黑极简"
-                                            } else if preset.bg_file == "bg_watermark.jpg" {
-                                                "暗纹水印背景"
-                                            } else {
-                                                "纯黑极简背景"
-                                            })),
+                                            .flex_1()
+                                            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                            .child(option.label()),
                                     )
+                                    .when(selected, |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(self.accent_color())
+                                                .child("✓"),
+                                        )
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.apply_theme_preset(key, cx)
+                                        this.set_backdrop_material(option, cx)
                                     }))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(if available >= 720. {
-                                5
-                            } else if available >= 500. {
-                                3
-                            } else {
-                                2
-                            })
-                            .gap_2()
-                            .child(self.color_button("主色", 0, cx))
-                            .child(self.color_button("背景色", 1, cx))
-                            .child(self.color_button("侧栏色", 2, cx))
-                            .child(self.color_button("面板色", 3, cx))
-                            .child(self.color_button("文字色", 4, cx)),
+                            }),
                     ),
-            )
+            );
+        }
+
+        let tint = self.config.appearance.background_tint;
+        let tint_desc = match tint {
+            BackgroundTint::Default => "侧边栏和顶栏 · 跟随主题原色",
+            BackgroundTint::Accent => "侧边栏和顶栏 · 按当前强调色着色",
+            BackgroundTint::Panel => "侧边栏和顶栏 · 按卡片面板色着色",
+            BackgroundTint::White if self.is_light_theme() => "侧边栏和顶栏 · 浅色主题纯白",
+            BackgroundTint::White => "侧边栏和顶栏 · 纯白仅适用于浅色主题，当前保持默认",
+        };
+        let tint_row = self
+            .setting_row(Icon::Display, "背景色调", tint_desc)
             .child(
-                self.panel()
-                    .child(self.section_label(Icon::Display, "背景图片或 GIF"))
-                    .child(self.cell().overflow_hidden().text_ellipsis().child(image))
-                    .when(
-                        appearance
-                            .background_image
-                            .as_ref()
-                            .is_some_and(|path| !path.is_file()),
-                        |d| {
-                            d.child(
+                div()
+                    .id("appearance-tint-toggle")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(if self.tint_menu_open {
+                        self.tinted()
+                    } else {
+                        self.sidebar_color()
+                    })
+                    .cursor_pointer()
+                    .hover(|d| d.bg(self.tinted()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tint_menu_open = !this.tint_menu_open;
+                        this.material_menu_open = false;
+                        cx.notify();
+                    }))
+                    .child(tint.label())
+                    .child(if self.tint_menu_open { "▴" } else { "▾" }),
+            );
+        let mut tint_block = div().flex().flex_col().gap_1().min_w_0().child(tint_row);
+        if self.tint_menu_open {
+            tint_block = tint_block.child(
+                div()
+                    .id("appearance-tint-menu")
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(self.panel_color())
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .children(
+                        BackgroundTint::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, option)| {
+                                let selected = tint == option;
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(0xF87171))
-                                    .child("找不到自定义背景文件，已回退显示当前主题的内置背景。"),
-                            )
-                        },
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(self.step_button(
-                                        "appearance-pick-image",
-                                        "选择自定义图片或 GIF",
-                                        Self::pick_background,
-                                        cx,
-                                    ))
-                                    .child(self.step_button(
-                                        "appearance-clear-media",
-                                        "恢复默认背景",
-                                        |this, cx| {
-                                            this.config.appearance.background_image = None;
-                                            this.config.appearance.background_opacity =
-                                                brand::preset_by_key(
-                                                    &this.config.appearance.preset,
-                                                )
-                                                .opacity;
-                                            this.save_appearance(cx)
-                                        },
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
+                                    .id(("appearance-tint-option", index))
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(self.caption("背景不透明度"))
-                                    .child(self.step_button(
-                                        "appearance-opacity-down",
-                                        "−",
-                                        |this, cx| this.adjust_background_opacity(-0.1, cx),
-                                        cx,
-                                    ))
-                                    .child(div().w_12().text_center().child(format!(
-                                        "{:.0}%",
-                                        appearance.background_opacity * 100.
-                                    )))
-                                    .child(self.step_button(
-                                        "appearance-opacity-up",
-                                        "+",
-                                        |this, cx| this.adjust_background_opacity(0.1, cx),
-                                        cx,
-                                    )),
-                            ),
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(self.tinted()))
+                                    .when(selected, |d| d.bg(self.tinted()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                            .child(option.label()),
+                                    )
+                                    .when(selected, |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(self.accent_color())
+                                                .child("✓"),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_background_tint(option, cx)
+                                    }))
+                            }),
                     ),
+            );
+        }
+
+        let bg_row = self
+            .setting_row(Icon::Display, "背景图片或 GIF", &image_desc)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(self.step_button(
+                        "appearance-pick-image",
+                        "选择自定义图片或 GIF",
+                        Self::pick_background,
+                        cx,
+                    ))
+                    .child(self.step_button(
+                        "appearance-clear-media",
+                        "恢复默认背景",
+                        Self::restore_default_background,
+                        cx,
+                    )),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0()
+            .child(self.page_title("外观", "主题、壁纸与窗口外观；官方 Logo 不可替换。"))
+            .child(theme_row)
+            .child(pack_block)
+            .child(colors_card)
+            .child(scale_row)
+            .child(opacity_row)
+            .child(material_block)
+            .child(tint_block)
+            .child(bg_row)
+            .when(
+                appearance
+                    .background_image
+                    .as_ref()
+                    .is_some_and(|path| !path.is_file()),
+                |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xF87171))
+                            .child("找不到自定义背景文件，已回退显示当前主题的默认背景。"),
+                    )
+                },
             )
             .child(self.caption("支持 PNG、JPG、BMP、GIF 和 WebP；恢复默认背景或主题不会替换官方 JiaoLong FORGE Logo。"))
     }
@@ -6226,8 +6384,113 @@ impl ControlForgeApp {
         self.effective_background_path().is_some()
     }
 
+    /// 实际生效的窗口背景材质（Windows 11 22H2 以下回退纯色）。
+    fn effective_material(&self) -> BackdropMaterial {
+        backdrop::effective(self.config.appearance.material())
+    }
+
+    fn material_active(&self) -> bool {
+        self.effective_material().translucent()
+    }
+
+    /// 窗口过渡动画是否生效：手动设置优先，未设置时跟随 Windows「动画效果」。
+    fn window_transition_enabled(&self) -> bool {
+        motion::windows_animations_enabled()
+            && self
+                .config
+                .animation
+                .window_transition
+                .unwrap_or_else(motion::windows_animations_enabled)
+    }
+
+    fn entry_fade_enabled(&self) -> bool {
+        self.window_transition_enabled() && self.config.animation.entry_fade
+    }
+
+    fn ui_animation_enabled(&self) -> bool {
+        motion::windows_animations_enabled()
+            && self
+                .config
+                .animation
+                .ui_animation
+                .unwrap_or_else(motion::windows_animations_enabled)
+    }
+
+    /// 纯白色调只适用于浅色主题；深色主题下该选项回退为默认。
+    fn frame_tint_active(&self) -> bool {
+        match self.config.appearance.background_tint {
+            BackgroundTint::Default => false,
+            BackgroundTint::White => self.is_light_theme(),
+            BackgroundTint::Accent | BackgroundTint::Panel => true,
+        }
+    }
+
+    /// 侧边栏 / 顶栏基色（叠加「背景色调」后仍为不透明色）。
+    fn frame_color(&self) -> gpui::Rgba {
+        let base = self.sidebar_color();
+        match self.config.appearance.background_tint {
+            BackgroundTint::Default => base,
+            BackgroundTint::Accent => base.blend(gpui::Rgba {
+                a: 0.24,
+                ..self.accent_color()
+            }),
+            BackgroundTint::Panel => base.blend(gpui::Rgba {
+                a: 0.32,
+                ..self.panel_color()
+            }),
+            BackgroundTint::White if self.is_light_theme() => rgb(0xFFFFFF),
+            BackgroundTint::White => base,
+        }
+    }
+
+    /// 卡片表面色：壁纸或材质模式下带透明度（让背景 / 系统材质隐约透出），纯色模式不透明。
+    fn panel_surface(&self) -> gpui::Rgba {
+        let alpha = if self.has_background_image() {
+            0.86
+        } else if self.material_active() {
+            backdrop::panel_wash(self.effective_material())
+        } else {
+            1.0
+        };
+        if alpha >= 1.0 {
+            self.panel_color()
+        } else {
+            ui::surface_alpha(self.panel_color(), alpha)
+        }
+    }
+
+    /// 侧边栏 / 顶栏的最终表面色：材质模式下半透明让系统材质透出，着色时提高不透明度保色。
+    fn frame_surface(&self) -> gpui::Rgba {
+        if self.material_active() {
+            let material = self.effective_material();
+            let alpha = if self.frame_tint_active() {
+                backdrop::TINTED_FRAME_WASH
+            } else {
+                backdrop::frame_wash(material)
+            };
+            ui::surface_alpha(self.frame_color(), alpha)
+        } else {
+            self.frame_color()
+        }
+    }
+
+    /// 主题包附带的 Hero 右侧插图；文件缺失或极致性能模式下不渲染。
+    fn hero_image_path(&self) -> Option<std::path::PathBuf> {
+        if self.extreme_performance {
+            return None;
+        }
+        self.config
+            .appearance
+            .hero_image
+            .as_ref()
+            .filter(|path| path.is_file())
+            .cloned()
+    }
+
     fn background_layer(&self) -> gpui::AnyElement {
         if let Some(path) = self.effective_background_path() {
+            // 稳定 id：GPUI 重新渲染时沿用同一个图片元素状态，GIF 帧动画才能继续播放
+            //（无 id 时每帧重建元素，GIF 停在首帧）。同时吸收上游 v0.2.3 的 GIF 修复。
             let id = SharedString::from(format!("app-bg-{}", path.display()));
             return img(path)
                 .id(id)
@@ -6237,14 +6500,48 @@ impl ControlForgeApp {
                 .into_any_element();
         }
 
-        div()
-            .size_full()
-            .bg(self.background_color())
-            .into_any_element()
+        // 底色由根容器统一铺设（材质模式为半透明底色，系统材质从这里透出），
+        // 该层不再重复绘制，避免盖住窗口材质。
+        div().size_full().into_any_element()
     }
 
     fn accent_color(&self) -> gpui::Rgba {
+        // Win11 原生浅色盘跟随内置色：浅色模式下使用 Win11 系统强调蓝，
+        // 与写入的深色盘强调色（#4CC2FF）在白色卡片上互相兼容。
+        if self.config.appearance.preset == "win11" && self.is_light_theme() {
+            return rgb(0x0067C0);
+        }
         parse_hex(&self.config.appearance.accent_color)
+    }
+
+    fn hero_slot_color(&self, raw: &str, fallback: gpui::Rgba) -> gpui::Rgba {
+        if raw.is_empty() {
+            fallback
+        } else {
+            parse_hex(raw)
+        }
+    }
+
+    fn hero_cpu_color(&self) -> gpui::Rgba {
+        self.hero_slot_color(&self.config.appearance.hero_cpu_color, rgb(0x3B82F6))
+    }
+
+    fn hero_gpu_color(&self) -> gpui::Rgba {
+        self.hero_slot_color(&self.config.appearance.hero_gpu_color, rgb(0x10B981))
+    }
+
+    fn hero_mode_color(&self) -> gpui::Rgba {
+        self.hero_slot_color(
+            &self.config.appearance.hero_mode_color,
+            self.accent_color(),
+        )
+    }
+
+    fn hero_title_color(&self) -> gpui::Rgba {
+        self.hero_slot_color(
+            &self.config.appearance.hero_title_color,
+            self.accent_color(),
+        )
     }
 
     fn is_light_theme(&self) -> bool {
@@ -6364,10 +6661,21 @@ impl Render for ControlForgeApp {
         window.set_rem_size(px(16.0
             * self.config.appearance.ui_scale.clamp(80, 160) as f32
             / 100.0));
+        // 背景材质（Mica / Mica Alt / 亚克力 / 纯色）与深浅色：变化时立即应用到窗口，无需重启。
+        let desired_material = self.effective_material();
+        let dark = !self.is_light_theme();
+        if self.applied_backdrop != Some((desired_material, dark)) {
+            self.applied_backdrop = Some((desired_material, dark));
+            backdrop::apply(window, desired_material, dark);
+        }
+        let ui_anim = self.ui_animation_enabled();
+        self.motion.note_modal(self.file_picker.is_some());
+        let (page_alpha, page_shift) = self.motion.page_transition(window, ui_anim);
+        let modal_alpha = self.motion.modal_opacity(window, ui_anim);
         let scale = self.config.appearance.ui_scale.clamp(80, 160) as f32 / 100.0;
         let width = window.viewport_size().width.as_f32();
         let compact_layout = width < 1100.0;
-        let rail = if width / scale < 850.0 {
+        let rail = if self.config.appearance.sidebar_collapsed || width / scale < 850.0 {
             68.0
         } else if compact_layout {
             168.0
@@ -6392,12 +6700,13 @@ impl Render for ControlForgeApp {
             Page::Cpu => self.cpu_page(available, cx).into_any_element(),
             Page::Gpu => self.gpu_page(available, cx).into_any_element(),
             Page::RyzenSmu => self.ryzen_smu_page(available, cx).into_any_element(),
-            Page::FanCurve => self.fan_curve_page(available, cx).into_any_element(),
-            Page::Fan => self.fan_page(available, cx).into_any_element(),
+            Page::Fan => match section {
+                Some(Section::FanCurve) => self.fan_curve_page(available, cx).into_any_element(),
+                _ => self.fan_page(available, cx).into_any_element(),
+            },
+            Page::Battery => self.battery_page(available, cx).into_any_element(),
             Page::Keyboard => self.keyboard_page(available, cx).into_any_element(),
             Page::Osd => self.osd_page(available, cx).into_any_element(),
-            Page::Battery => self.battery_page(available, cx).into_any_element(),
-            Page::General => self.general_page(available, cx).into_any_element(),
             Page::Settings => self.settings_page(available, cx).into_any_element(),
             Page::Appearance => self.appearance_page(available, cx).into_any_element(),
         };
@@ -6409,7 +6718,16 @@ impl Render for ControlForgeApp {
             .relative()
             .font(ui_font())
             .text_sm()
-            .bg(self.background_color())
+            // 根背景始终铺设：纯色 / 壁纸下作为不透明底色（吸收上游 v0.2.3 的泛白修复），
+            // 材质模式下改为半透明底色让系统材质透出。
+            .bg(if self.material_active() {
+                ui::surface_alpha(
+                    self.background_color(),
+                    backdrop::base_wash(desired_material),
+                )
+            } else {
+                self.background_color()
+            })
             .text_color(self.text_color())
             .child(div().absolute().inset_0().child(self.background_layer()))
             .child(self.title_bar(window, cx))
@@ -6420,7 +6738,7 @@ impl Render for ControlForgeApp {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.sidebar(rail, cx))
+                    .child(self.sidebar(rail, window, cx))
                     .child(
                         div()
                             .flex_1()
@@ -6473,6 +6791,11 @@ impl Render for ControlForgeApp {
                                             .justify_center()
                                             .child(
                                                 div()
+                                                    .relative()
+                                                    .when(page_alpha < 0.999, |d| {
+                                                        d.top(px(page_shift))
+                                                            .opacity(page_alpha)
+                                                    })
                                                     .w_full()
                                                     .min_w_0()
                                                     .max_w(px(if self.page == Page::Dashboard {
@@ -6487,7 +6810,17 @@ impl Render for ControlForgeApp {
                     ),
             )
             .when_some(self.fan_node_editor.clone(), |d, editor| {
-                d.child(self.fan_node_editor_modal(&editor, cx))
+                d.child(
+                    div()
+                        .when(modal_alpha < 0.999, |d| d.opacity(modal_alpha))
+                        .child(self.fan_node_editor_modal(&editor, cx)),
+                )
+            })
+            .when(self.file_picker.is_some(), |d| {
+                d.child(
+                    self.picker_modal(cx)
+                        .when(modal_alpha < 0.999, |d| d.opacity(modal_alpha)),
+                )
             })
             .when_some(
                 self.notification_toast
@@ -6816,6 +7149,17 @@ fn surface_alpha_app(mut color: gpui::Rgba, alpha: f32) -> gpui::Rgba {
     color
 }
 
+/// 电池状态里的电量文本：EC 与系统电量计读数不同时同时给出两者，
+/// 避免界面只显示 EC 80% 而 Windows 任务栏显示 93% 造成困惑。
+fn battery_soc_text(status: &crate::modules::battery::BatteryStatus) -> String {
+    match status.os_soc {
+        Some(os_soc) if os_soc != status.soc => {
+            format!("EC {}% / 系统 {}%", status.soc, os_soc)
+        }
+        _ => format!("{}%", status.soc),
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn win32_hwnd(window: &Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -6904,84 +7248,6 @@ pub(super) fn toggle_window_maximize(window: &Window) {
     window.zoom_window();
 }
 
-/// Remove the 1px DWM top line/border Windows 11 draws on popup windows.
-fn strip_osd_window_chrome(window: &Window) {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(hwnd) = win32_hwnd(window) {
-            unsafe {
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
-                    fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
-                    fn SetWindowPos(
-                        hwnd: isize,
-                        after: isize,
-                        x: i32,
-                        y: i32,
-                        cx: i32,
-                        cy: i32,
-                        flags: u32,
-                    ) -> i32;
-                }
-                #[link(name = "dwmapi")]
-                unsafe extern "system" {
-                    fn DwmSetWindowAttribute(
-                        hwnd: isize,
-                        attribute: u32,
-                        value: *const std::ffi::c_void,
-                        size: u32,
-                    ) -> i32;
-                }
-                const GWL_STYLE: i32 = -16;
-                const WS_BORDER: isize = 0x0080_0000;
-                const WS_DLGFRAME: isize = 0x0040_0000;
-                const WS_THICKFRAME: isize = 0x0004_0000;
-                const WS_CAPTION: isize = 0x00C0_0000;
-                const WS_POPUP: isize = 0x8000_0000_u32 as isize;
-                const SWP_NOSIZE: u32 = 0x0001;
-                const SWP_NOMOVE: u32 = 0x0002;
-                const SWP_NOZORDER: u32 = 0x0004;
-                const SWP_NOACTIVATE: u32 = 0x0010;
-                const SWP_FRAMECHANGED: u32 = 0x0020;
-                const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-                const DWMWA_BORDER_COLOR: u32 = 34;
-                const DWMWCP_DONOTROUND: u32 = 1;
-                const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
-
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                let clean =
-                    (style & !(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME)) | WS_POPUP;
-                SetWindowLongPtrW(hwnd, GWL_STYLE, clean);
-                let border_none = DWMWA_COLOR_NONE;
-                DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_BORDER_COLOR,
-                    (&border_none as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                );
-                let no_round = DWMWCP_DONOTROUND;
-                DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    (&no_round as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                );
-                SetWindowPos(
-                    hwnd,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = window;
-}
 
 struct ReleaseInfo {
     tag: String,
@@ -7170,20 +7436,6 @@ fn append_debug_log(message: &str) {
             message.replace(['\r', '\n'], " ")
         );
     }
-}
-
-fn decode_hex_utf8(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    if bytes.len() % 2 != 0 {
-        return None;
-    }
-    let mut decoded = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let high = (pair[0] as char).to_digit(16)?;
-        let low = (pair[1] as char).to_digit(16)?;
-        decoded.push(((high << 4) | low) as u8);
-    }
-    String::from_utf8(decoded).ok()
 }
 
 fn estimated_noise_db(rpm: f64) -> u8 {
@@ -7428,60 +7680,39 @@ fn format_performance_mode(value: Option<u8>) -> String {
     }
 }
 
+fn tray_snapshot_from(
+    telemetry: Option<&TelemetrySnapshot>,
+    extreme: bool,
+) -> crate::modules::tray::TraySnapshot {
+    let Some(telemetry) = telemetry else {
+        return crate::modules::tray::TraySnapshot {
+            extreme,
+            ..Default::default()
+        };
+    };
+    crate::modules::tray::TraySnapshot {
+        online: true,
+        extreme,
+        performance_mode: telemetry.performance_mode,
+        cpu_temp_c: telemetry.cpu_temperature_c,
+        cpu_power_w: telemetry.cpu_package_power_watts,
+        gpu_temp_c: telemetry.gpu_temperature_c,
+        gpu_power_w: telemetry.gpu_power_watts,
+        fan_rpm: telemetry.cpu_fan_rpm.or(telemetry.gpu_fan_rpm),
+        max_fan_enabled: telemetry.max_fan_enabled,
+    }
+}
+
 #[cfg(test)]
-mod osd_tests {
-    use super::osd_anim_state;
-
-    #[test]
-    fn osd_expands_from_center_fades_text_and_reverses_on_exit() {
-        let anim = 0.5;
-        let hold = 2.0;
-
-        // Start: narrow closed ribbon, invisible text
-        let s0 = osd_anim_state(0.0, anim, hold);
-        assert_eq!(s0.expand_t, 0.0);
-        assert_eq!(s0.content_alpha, 0.0);
-        assert_eq!(s0.hold_remaining, 1.0);
-        assert!(!s0.finished);
-
-        // Early enter: ribbon expands before text starts fading in
-        let s_early = osd_anim_state(0.15, anim, hold);
-        assert!(s_early.expand_t > 0.5);
-        assert_eq!(s_early.content_alpha, 0.0);
-
-        // Hold midpoint: fully expanded, 50% progress bar remaining
-        let s_hold = osd_anim_state(anim + hold * 0.5, anim, hold);
-        assert_eq!(s_hold.expand_t, 1.0);
-        assert_eq!(s_hold.content_alpha, 1.0);
-        assert!((s_hold.hold_remaining - 0.5).abs() < 1e-4);
-
-        // Late exit mirrors early enter: text fades out before ribbon fully collapses
-        let s_exit = osd_anim_state(anim + hold + (anim - 0.15), anim, hold);
-        assert!((s_exit.expand_t - s_early.expand_t).abs() < 1e-4);
-        assert!((s_exit.content_alpha - s_early.content_alpha).abs() < 1e-4);
-        assert!(!s_exit.finished);
-
-        // After total duration: finished triggers window close
-        let s_done = osd_anim_state(anim * 2.0 + hold + 0.05, anim, hold);
-        assert!(s_done.finished);
-    }
-
-    #[test]
-    fn formats_media_time_and_clamps_progress() {
-        assert_eq!(super::format_media_time(102_000), "01:42");
-        assert_eq!(super::format_media_time(3_725_000), "1:02:05");
-        let (_, dur, ratio) =
-            super::live_media_position(Some(60_000), Some(120_000), false, None).unwrap();
-        assert_eq!(dur, 120_000);
-        assert!((ratio - 0.5).abs() < 1e-4);
-    }
+mod app_tests {
+    use super::is_suppressed_notification;
 
     #[test]
     fn suppresses_legacy_startup_notifications() {
-        assert!(super::is_suppressed_notification("正在后台应用启动设置…"));
-        assert!(super::is_suppressed_notification("正在后台应用启动设置..."));
-        assert!(super::is_suppressed_notification("启动设置已应用"));
-        assert!(!super::is_suppressed_notification("启动设置部分失败：SMU 驱动未安装"));
+        assert!(is_suppressed_notification("正在后台应用启动设置…"));
+        assert!(is_suppressed_notification("正在后台应用启动设置..."));
+        assert!(is_suppressed_notification("启动设置已应用"));
+        assert!(!is_suppressed_notification("启动设置部分失败：SMU 驱动未安装"));
     }
 }
 

@@ -15,26 +15,113 @@ pub struct AppConfig {
     pub smu: SmuConfig,
     pub osd: OsdConfig,
     pub startup: StartupConfig,
-    pub battery: BatteryConfig,
+    #[serde(default)]
+    pub animation: AnimationConfig,
+    #[serde(default)]
+    pub tray: TrayConfig,
+    /// 全局功能快捷键绑定（RegisterHotKey，空闲零开销）。
+    #[serde(default = "default_hotkeys")]
+    pub hotkeys: Vec<HotkeyBinding>,
     pub debug_logging: bool,
+}
+
+/// 单条全局快捷键：action 对应 `crate::modules::hotkeys::HotkeyEvent::id()`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    pub action: String,
+    /// 修饰键位掩码：1=Alt 2=Ctrl 4=Shift 8=Win。
+    #[serde(default)]
+    pub modifiers: u8,
+    /// Win32 虚拟键码；0 表示未绑定。
+    #[serde(default)]
+    pub key: u16,
+}
+
+fn default_hotkeys() -> Vec<HotkeyBinding> {
+    use crate::modules::hotkeys::{MOD_ALT, MOD_CONTROL};
+    let ctrl_alt = MOD_ALT | MOD_CONTROL;
+    vec![
+        HotkeyBinding {
+            action: "cycle_performance_mode".into(),
+            modifiers: ctrl_alt,
+            key: 0x50, // P
+        },
+        HotkeyBinding {
+            action: "toggle_extreme".into(),
+            modifiers: ctrl_alt,
+            key: 0x45, // E
+        },
+        HotkeyBinding {
+            action: "keyboard_brightness_up".into(),
+            modifiers: ctrl_alt,
+            key: 0x26, // ↑
+        },
+        HotkeyBinding {
+            action: "keyboard_brightness_down".into(),
+            modifiers: ctrl_alt,
+            key: 0x28, // ↓
+        },
+    ]
+}
+
+/// 动画偏好：窗口过渡、入口淡入与界面动效互不依赖；前两项与界面动画
+/// 默认跟随 Windows「动画效果」设置，未手动指定时由系统决定。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimationConfig {
+    /// 窗口显示 / 隐藏 / 最小化 / 还原时的淡入淡出；None 表示跟随系统。
+    pub window_transition: Option<bool>,
+    /// 从托盘图标、全局快捷键或开机恢复等入口打开窗口时淡入；
+    /// 关闭时立即完全显示，仅在窗口过渡动画开启时生效。
+    pub entry_fade: bool,
+    /// 页面与弹窗过渡、侧栏选中标记滑动、图标微动效；None 表示跟随系统。
+    pub ui_animation: Option<bool>,
+}
+
+impl Default for AnimationConfig {
+    fn default() -> Self {
+        Self {
+            window_transition: None,
+            entry_fade: true,
+            ui_animation: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct BatteryConfig {
-    pub enabled: bool,
-    pub start_percent: u8,
-    pub stop_percent: u8,
-    pub allow_initial_discharge: bool,
+pub struct TrayConfig {
+    /// 托盘右键菜单启用的可选条目：performance_mode / max_fan / extreme_mode。
+    /// 未列出的条目不会出现在菜单中；显示主窗口、设备信息与退出始终保留。
+    /// 旧配置里的 `autostart` 仍按 `extreme_mode` 处理。
+    pub menu_items: Vec<String>,
+    /// 从托盘恢复控制台窗口时自动关闭极致性能模式并恢复完整遥测（默认开启）。
+    #[serde(default = "default_disable_extreme_on_show")]
+    pub disable_extreme_on_show: bool,
+    /// 托盘图标悬浮提示与右键菜单显示温度/功耗/风扇数据（默认开启）。
+    /// 关闭后不再格式化托盘数据、不再调用 NIM_MODIFY 刷新提示，
+    /// 并停止极致性能模式下的托盘低频硬件采样；菜单操作项保持可用。
+    #[serde(default = "default_show_icon_data")]
+    pub show_icon_data: bool,
 }
 
-impl Default for BatteryConfig {
+fn default_disable_extreme_on_show() -> bool {
+    true
+}
+
+fn default_show_icon_data() -> bool {
+    true
+}
+
+impl Default for TrayConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            start_percent: 60,
-            stop_percent: 80,
-            allow_initial_discharge: false,
+            menu_items: ["performance_mode", "max_fan", "extreme_mode"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            disable_extreme_on_show: default_disable_extreme_on_show(),
+            show_icon_data: default_show_icon_data(),
         }
     }
 }
@@ -71,10 +158,40 @@ impl Default for StartupConfig {
     }
 }
 
+/// OSD 浮窗外形样式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdStyle {
+    /// 经典棱形金属飘带（原有样式）。
+    #[default]
+    Ribbon,
+    /// 灵动胶囊：圆角药丸外形，表面为亚克力半透明质感（固定，不随背景质感变化）。
+    Capsule,
+}
+
+impl OsdStyle {
+    pub const ALL: [Self; 2] = [Self::Ribbon, Self::Capsule];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ribbon => "经典棱形",
+            Self::Capsule => "灵动胶囊",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Ribbon => "金属斜切飘带，带顶部刻度条与图标",
+            Self::Capsule => "圆角药丸浮窗，亚克力半透明质感",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OsdConfig {
     pub enabled: bool,
+    pub style: OsdStyle,
     pub show_volume: bool,
     pub show_lock_keys: bool,
     pub show_keyboard_backlight: bool,
@@ -98,6 +215,7 @@ impl Default for OsdConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            style: OsdStyle::Ribbon,
             show_volume: true,
             show_lock_keys: true,
             show_keyboard_backlight: true,
@@ -353,6 +471,69 @@ impl Default for CpuConfig {
     }
 }
 
+/// 窗口背景材质（Windows 11 22H2 / build 22621+ 才真正生效，其余系统回退纯色）。
+///
+/// 序列化名：`mica` / `mica_alt` / `acrylic` / `solid`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropMaterial {
+    /// 云母（DWMSBT_MAINWINDOW）：桌面壁纸的柔化采样。
+    #[default]
+    Mica,
+    /// 云母 Alt（DWMSBT_TABBEDWINDOW）：更明显的壁纸色差。
+    MicaAlt,
+    /// 亚克力（DWMSBT_TRANSIENTWINDOW）：桌面与后方窗口一起模糊。
+    Acrylic,
+    /// 纯色：不启用系统材质。
+    Solid,
+}
+
+impl BackdropMaterial {
+    pub const ALL: [Self; 4] = [Self::Mica, Self::MicaAlt, Self::Acrylic, Self::Solid];
+
+    /// 下拉选项显示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mica => "Mica",
+            Self::MicaAlt => "Mica Alt",
+            Self::Acrylic => "亚克力（半透明）",
+            Self::Solid => "纯色",
+        }
+    }
+
+    pub fn translucent(self) -> bool {
+        self != Self::Solid
+    }
+}
+
+/// 背景色调：给侧边栏与顶栏着色（叠加在主题原色之上）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTint {
+    /// 默认：沿用主题自身的侧栏 / 顶栏配色。
+    #[default]
+    Default,
+    /// 强调色：按当前强调色着色。
+    Accent,
+    /// 面板色：按卡片面板色着色。
+    Panel,
+    /// 纯白：浅色主题下使用纯白侧栏 / 顶栏（深色主题不适用，回退默认）。
+    White,
+}
+
+impl BackgroundTint {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Accent, Self::Panel, Self::White];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "默认",
+            Self::Accent => "强调色",
+            Self::Panel => "面板色",
+            Self::White => "纯白",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
@@ -364,10 +545,33 @@ pub struct AppearanceConfig {
     pub muted_text_color: String,
     pub button_text_color: String,
     pub background_image: Option<PathBuf>,
+    /// 主题包附带的 Hero 右侧插图（仅由主题包写入，空 = 使用波浪装饰）。
+    #[serde(default)]
+    pub hero_image: Option<PathBuf>,
     pub background_opacity: f32,
     pub preset: String,
     pub ui_scale: u8,
     pub theme: String,
+    /// Windows 11 Mica 云母背景（旧字段，保留读写兼容；新配置请使用 `backdrop_material`）。
+    #[serde(default)]
+    pub mica_backdrop: bool,
+    /// 背景材质：`mica` / `mica_alt` / `acrylic` / `solid`；缺省时由旧字段 `mica_backdrop` 推导。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_material: Option<BackdropMaterial>,
+    /// 背景色调：侧边栏与顶栏的着色方式。
+    #[serde(default)]
+    pub background_tint: BackgroundTint,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    /// 主页 Hero 区图标 chip 配色（空串 = 使用默认派生色）。
+    #[serde(default)]
+    pub hero_cpu_color: String,
+    #[serde(default)]
+    pub hero_gpu_color: String,
+    #[serde(default)]
+    pub hero_mode_color: String,
+    #[serde(default)]
+    pub hero_title_color: String,
     pub window_width: u32,
     pub window_height: u32,
 }
@@ -388,6 +592,7 @@ impl Default for PerformanceMode {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            animation: AnimationConfig::default(),
             appearance: AppearanceConfig::default(),
             performance_mode: PerformanceMode::Normal,
             cpu: CpuConfig::default(),
@@ -396,7 +601,8 @@ impl Default for AppConfig {
             smu: SmuConfig::default(),
             osd: OsdConfig::default(),
             startup: StartupConfig::default(),
-            battery: BatteryConfig::default(),
+            tray: TrayConfig::default(),
+            hotkeys: default_hotkeys(),
             debug_logging: false,
         }
     }
@@ -405,21 +611,48 @@ impl Default for AppConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            accent_color: "#2F86CE".into(),
-            background_color: "#000000".into(),
-            sidebar_color: "#08090C".into(),
-            panel_color: "#101217".into(),
-            text_color: "#F5F7FA".into(),
-            muted_text_color: "#8C96A6".into(),
+            // 默认外观 = Windows 11 原生深色：卡片 + 发丝描边 + 云母，无壁纸。
+            accent_color: "#4CC2FF".into(),
+            background_color: "#1E1E1E".into(),
+            sidebar_color: "#1A1A1A".into(),
+            panel_color: "#2A2A2A".into(),
+            text_color: "#FFFFFF".into(),
+            muted_text_color: "#9D9D9D".into(),
             button_text_color: "#FFFFFF".into(),
             background_image: None,
-            background_opacity: 0.85,
-            preset: "minimal".into(),
+            hero_image: None,
+            background_opacity: 1.0,
+            preset: "win11".into(),
             ui_scale: 100,
-            theme: "custom".into(),
+            theme: "dark".into(),
+            mica_backdrop: true,
+            backdrop_material: None,
+            background_tint: BackgroundTint::Default,
+            sidebar_collapsed: false,
+            hero_cpu_color: String::new(),
+            hero_gpu_color: String::new(),
+            hero_mode_color: String::new(),
+            hero_title_color: String::new(),
             window_width: 1180,
             window_height: 760,
         }
+    }
+}
+
+impl AppearanceConfig {
+    /// 当前生效的背景材质：优先新字段，旧配置缺失时按 `mica_backdrop` 推导。
+    pub fn material(&self) -> BackdropMaterial {
+        self.backdrop_material.unwrap_or(if self.mica_backdrop {
+            BackdropMaterial::Mica
+        } else {
+            BackdropMaterial::Solid
+        })
+    }
+
+    /// 选择背景材质，并同步旧字段 `mica_backdrop`（旧版本读回时不丢语义）。
+    pub fn set_material(&mut self, material: BackdropMaterial) {
+        self.backdrop_material = Some(material);
+        self.mica_backdrop = material.translucent();
     }
 }
 
@@ -433,6 +666,7 @@ impl AppConfig {
         };
         config.migrate_builtin_palette();
         config.sanitize_smu_limits();
+        config.osd.scale = config.osd.scale.clamp(60, 200);
         config
     }
 
@@ -783,6 +1017,12 @@ impl AppConfig {
                 };
             }
             copy_osd_bool!("Enabled", enabled);
+            if let Some(value) = yaml_string(osd, "Style") {
+                config.osd.style = match value.trim().to_ascii_lowercase().as_str() {
+                    "capsule" | "island" | "灵动胶囊" => OsdStyle::Capsule,
+                    _ => OsdStyle::Ribbon,
+                };
+            }
             copy_osd_bool!("ShowVolume", show_volume);
             copy_osd_bool!("ShowLockKeys", show_lock_keys);
             copy_osd_bool!("ShowKeyboardBacklight", show_keyboard_backlight);

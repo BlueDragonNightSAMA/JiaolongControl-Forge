@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Mutex};
 #[cfg(target_os = "windows")]
 use std::{
     ffi::c_void,
@@ -48,10 +48,20 @@ const IDM_SHOW: usize = 1001;
 #[cfg(target_os = "windows")]
 const IDM_EXIT: usize = 1002;
 #[cfg(target_os = "windows")]
+const IDM_PERF_BASE: usize = 1100;
+#[cfg(target_os = "windows")]
+const IDM_PERF_MODE_COUNT: usize = 3;
+#[cfg(target_os = "windows")]
+const IDM_MAX_FAN: usize = 1200;
+#[cfg(target_os = "windows")]
+const IDM_EXTREME: usize = 1201;
+#[cfg(target_os = "windows")]
 const TRAY_UID: u32 = 1;
 
 #[cfg(target_os = "windows")]
 const NIM_ADD: u32 = 0x0000_0000;
+#[cfg(target_os = "windows")]
+const NIM_MODIFY: u32 = 0x0000_0001;
 #[cfg(target_os = "windows")]
 const NIM_DELETE: u32 = 0x0000_0002;
 #[cfg(target_os = "windows")]
@@ -77,6 +87,14 @@ const SW_SHOW: i32 = 5;
 const SW_RESTORE: i32 = 9;
 #[cfg(target_os = "windows")]
 const MF_STRING: u32 = 0x0000_0000;
+#[cfg(target_os = "windows")]
+const MF_GRAYED: u32 = 0x0000_0001;
+#[cfg(target_os = "windows")]
+const MF_DISABLED: u32 = 0x0000_0002;
+#[cfg(target_os = "windows")]
+const MF_CHECKED: u32 = 0x0000_0008;
+#[cfg(target_os = "windows")]
+const MF_POPUP: u32 = 0x0000_0010;
 #[cfg(target_os = "windows")]
 const MF_SEPARATOR: u32 = 0x0000_0800;
 #[cfg(target_os = "windows")]
@@ -177,6 +195,249 @@ unsafe extern "system" {
     fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconDataW) -> i32;
 }
 
+/// 托盘显示的只读遥测快照，由主程序在遥测更新时写入。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TraySnapshot {
+    pub online: bool,
+    pub extreme: bool,
+    pub performance_mode: Option<u8>,
+    pub cpu_temp_c: Option<f64>,
+    pub cpu_power_w: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub gpu_power_w: Option<f64>,
+    pub fan_rpm: Option<f64>,
+    pub max_fan_enabled: Option<bool>,
+}
+
+static SNAPSHOT: Mutex<Option<TraySnapshot>> = Mutex::new(None);
+static LAST_TIP: Mutex<String> = Mutex::new(String::new());
+/// 最近一次由固件确认的 OEM 性能模式（0 平衡 / 1 高性能 / 2 静音，255 表示尚无）。
+/// 仅作单次采样失败时的提示兜底，不记录"已请求但未确认"的模式，避免误报。
+static LAST_CONFIRMED_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+static OPT_PERFORMANCE_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static OPT_MAX_FAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static OPT_EXTREME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static SHOW_ICON_DATA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// 托盘请求切换极致性能模式的通道：-1 无请求，0 关闭，1 开启。
+/// 实际切换由主程序低频轮询（700ms）后在界面线程执行，避免跨线程操作 GPUI 状态。
+static PENDING_EXTREME: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+/// 托盘恢复主窗口（左键/双击/显示主窗口）的通知，主程序轮询后按需关闭极致性能模式。
+static PENDING_WINDOW_RESTORE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_window_restore() {
+    PENDING_WINDOW_RESTORE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn take_window_restore_request() -> bool {
+    PENDING_WINDOW_RESTORE.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn request_extreme_toggle(target: bool) {
+    PENDING_EXTREME.store(i8::from(target), std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn take_extreme_toggle_request() -> Option<bool> {
+    match PENDING_EXTREME.swap(-1, std::sync::atomic::Ordering::SeqCst) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// 配置托盘右键菜单中启用的可选条目（performance_mode / max_fan / extreme_mode）。
+/// 旧配置里的 `autostart` 视作 `extreme_mode` 的兼容别名。
+pub fn set_menu_options(items: &[String]) {
+    let has = |key: &str| items.iter().any(|item| item.eq_ignore_ascii_case(key));
+    OPT_PERFORMANCE_MODE.store(has("performance_mode"), std::sync::atomic::Ordering::Relaxed);
+    OPT_MAX_FAN.store(has("max_fan"), std::sync::atomic::Ordering::Relaxed);
+    OPT_EXTREME.store(
+        has("extreme_mode") || has("autostart"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn icon_data_enabled() -> bool {
+    SHOW_ICON_DATA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 开关托盘图标悬浮提示与右键菜单的数据显示。
+/// 关闭时仅保留菜单勾选所需状态位，并立即把托盘提示恢复为静态文本；
+/// 重新开启时清空提示缓存，下次快照即可刷新动态数据。
+pub fn set_icon_data_enabled(enabled: bool) {
+    SHOW_ICON_DATA.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut last) = LAST_TIP.lock() {
+        last.clear();
+    }
+    refresh_tooltip();
+}
+
+/// 关闭数据显示时，只保留右键菜单勾选状态，不缓存任何遥测数值。
+fn effective_snapshot(snapshot: TraySnapshot, show_data: bool) -> TraySnapshot {
+    if show_data {
+        snapshot
+    } else {
+        TraySnapshot {
+            extreme: snapshot.extreme,
+            performance_mode: snapshot.performance_mode,
+            max_fan_enabled: snapshot.max_fan_enabled,
+            ..Default::default()
+        }
+    }
+}
+
+/// 主程序写入最新遥测快照；只有内容变化时才刷新托盘提示。
+pub fn update_snapshot(snapshot: TraySnapshot) {
+    if let Some(mode @ 0..=2) = snapshot.performance_mode {
+        LAST_CONFIRMED_MODE.store(mode, Ordering::Relaxed);
+    }
+    let snapshot = effective_snapshot(snapshot, icon_data_enabled());
+    let changed = {
+        let Ok(mut current) = SNAPSHOT.lock() else {
+            return;
+        };
+        if *current == Some(snapshot) {
+            false
+        } else {
+            *current = Some(snapshot);
+            true
+        }
+    };
+    if changed {
+        refresh_tooltip();
+    }
+}
+
+fn format_temp(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.0}°C"))
+        .unwrap_or_else(|| "--".into())
+}
+
+fn format_power_short(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.0}W"))
+        .unwrap_or_else(|| "--".into())
+}
+
+fn format_power(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.1} W"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_fan(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.0} RPM"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn last_confirmed_mode() -> Option<u8> {
+    match LAST_CONFIRMED_MODE.load(Ordering::Relaxed) {
+        mode @ 0..=2 => Some(mode),
+        _ => None,
+    }
+}
+
+/// 托盘提示中的模式名始终与界面三档（平衡 / 高性能 / 静音）一致：
+/// 极致性能模式只作为后缀补充，不掩盖当前真实档位。
+fn mode_label(snapshot: &TraySnapshot, fallback: Option<u8>) -> String {
+    let base = match snapshot.performance_mode.filter(|mode| *mode <= 2).or(fallback) {
+        Some(0) => "平衡模式",
+        Some(1) => "高性能模式",
+        Some(2) => "静音模式",
+        _ if snapshot.extreme => return "极速模式".to_owned(),
+        _ => "标准模式",
+    };
+    if snapshot.extreme {
+        format!("{base} · 极速")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn tooltip_text_with(snapshot: &TraySnapshot, fallback: Option<u8>) -> String {
+    let label = mode_label(snapshot, fallback);
+    if !snapshot.online && snapshot.extreme {
+        return format!("JiaoLong Control-Forge - {label}");
+    }
+    format!(
+        "JiaoLong Control-Forge - {} CPU {} {} GPU {} {} 风扇 {}",
+        label,
+        format_temp(snapshot.cpu_temp_c),
+        format_power_short(snapshot.cpu_power_w),
+        format_temp(snapshot.gpu_temp_c),
+        format_power_short(snapshot.gpu_power_w),
+        format_fan(snapshot.fan_rpm),
+    )
+}
+
+fn tooltip_text(snapshot: &TraySnapshot) -> String {
+    tooltip_text_with(snapshot, None)
+}
+
+fn current_tooltip_with(snapshot: Option<TraySnapshot>, show_data: bool) -> String {
+    if !show_data {
+        return "JiaoLong Control-Forge".into();
+    }
+    match snapshot {
+        Some(snapshot) if snapshot.online || snapshot.extreme => {
+            tooltip_text_with(&snapshot, last_confirmed_mode())
+        }
+        _ => "JiaoLong Control-Forge".into(),
+    }
+}
+
+fn current_tooltip() -> String {
+    let snapshot = SNAPSHOT.lock().ok().and_then(|snapshot| *snapshot);
+    current_tooltip_with(snapshot, icon_data_enabled())
+}
+
+fn menu_info_lines_with(snapshot: &TraySnapshot, show_data: bool) -> Vec<String> {
+    if !show_data {
+        return Vec::new();
+    }
+    vec![
+        format!("CPU温度: {}", format_temp(snapshot.cpu_temp_c)),
+        format!("GPU温度: {}", format_temp(snapshot.gpu_temp_c)),
+        format!("CPU功耗: {}", format_power(snapshot.cpu_power_w)),
+        format!("GPU功耗: {}", format_power(snapshot.gpu_power_w)),
+        format!("风扇转速: {}", format_fan(snapshot.fan_rpm)),
+    ]
+}
+
+fn menu_info_lines(snapshot: &TraySnapshot) -> Vec<String> {
+    menu_info_lines_with(snapshot, icon_data_enabled())
+}
+
+#[cfg(target_os = "windows")]
+fn refresh_tooltip() {
+    let hwnd = TRAY_HWND.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+    let tip = current_tooltip();
+    let Ok(mut last) = LAST_TIP.lock() else {
+        return;
+    };
+    if *last == tip {
+        return;
+    }
+    *last = tip.clone();
+    drop(last);
+    let mut nid = make_notify_data(hwnd, 0);
+    nid.u_flags = NIF_TIP;
+    nid.sz_tip = encode_wide_fixed(&tip);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn refresh_tooltip() {}
+
 fn encode_wide_fixed<const N: usize>(text: &str) -> [u16; N] {
     let mut out = [0u16; N];
     if N == 0 {
@@ -217,6 +478,9 @@ pub fn hide_main_window() -> bool {
     {
         let hwnd = MAIN_HWND.load(Ordering::SeqCst);
         if hwnd != 0 && TRAY_ACTIVE.load(Ordering::SeqCst) {
+            if crate::app::window_motion::request_fade_out_then_hide(hwnd) {
+                return true;
+            }
             unsafe {
                 ShowWindowAsync(hwnd, SW_HIDE);
             }
@@ -232,6 +496,7 @@ pub fn hide_main_window() -> bool {
 
 /// Restore and focus the main window from the system tray.
 pub fn restore_main_window() {
+    request_window_restore();
     #[cfg(target_os = "windows")]
     {
         let hwnd = MAIN_HWND.load(Ordering::SeqCst);
@@ -245,6 +510,7 @@ pub fn restore_main_window() {
             }
             SetForegroundWindow(hwnd);
         }
+        crate::app::window_motion::request_fade_in(hwnd);
     }
 }
 
@@ -273,7 +539,7 @@ fn make_notify_data(hwnd: isize, h_icon: isize) -> NotifyIconDataW {
         u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         u_callback_message: WM_TRAY_ICON,
         h_icon,
-        sz_tip: encode_wide_fixed("JiaoLong Control-Forge"),
+        sz_tip: encode_wide_fixed(&current_tooltip()),
         dw_state: 0,
         dw_state_mask: 0,
         sz_info: [0u16; 256],
@@ -308,6 +574,12 @@ fn add_tray_icon(tray_hwnd: isize) -> (isize, bool) {
         let mut nid = make_notify_data(tray_hwnd, h_icon);
         let ok = Shell_NotifyIconW(NIM_ADD, &mut nid) != 0;
         TRAY_ACTIVE.store(ok, Ordering::SeqCst);
+        if ok {
+            let tip = current_tooltip();
+            if let Ok(mut last) = LAST_TIP.lock() {
+                *last = tip;
+            }
+        }
     }
     (h_icon, owned)
 }
@@ -323,15 +595,72 @@ fn exit_application() {
 
 #[cfg(target_os = "windows")]
 fn show_context_menu(tray_hwnd: isize) {
+    let snapshot = SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|value| *value)
+        .unwrap_or_default();
     unsafe {
         let menu = CreatePopupMenu();
         if menu == 0 {
             return;
         }
-        let show_label = wide_null("显示主界面");
-        let exit_label = wide_null("退出程序");
+        let show_label = wide_null("显示主窗口");
         AppendMenuW(menu, MF_STRING, IDM_SHOW, show_label.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+
+        let info_lines = menu_info_lines(&snapshot);
+        if !info_lines.is_empty() {
+            for line in info_lines {
+                let label = wide_null(&line);
+                AppendMenuW(
+                    menu,
+                    MF_STRING | MF_DISABLED | MF_GRAYED,
+                    0,
+                    label.as_ptr(),
+                );
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        }
+
+        if OPT_PERFORMANCE_MODE.load(Ordering::Relaxed) {
+            let submenu = CreatePopupMenu();
+            if submenu != 0 {
+                // 按 静音 → 平衡 → 高性能 排列；命令 ID 仍映射到 OEM 模式值（0 平衡 / 1 高性能 / 2 静音）。
+                for (label, mode) in [("静音", 2usize), ("平衡", 0usize), ("高性能", 1usize)] {
+                    let checked = if snapshot.performance_mode == Some(mode as u8) {
+                        MF_CHECKED
+                    } else {
+                        0
+                    };
+                    let wide = wide_null(label);
+                    AppendMenuW(
+                        submenu,
+                        MF_STRING | checked,
+                        IDM_PERF_BASE + mode,
+                        wide.as_ptr(),
+                    );
+                }
+                let perf_label = wide_null("性能模式");
+                AppendMenuW(menu, MF_POPUP, submenu as usize, perf_label.as_ptr());
+            }
+        }
+        if OPT_MAX_FAN.load(Ordering::Relaxed) {
+            let checked = if snapshot.max_fan_enabled == Some(true) {
+                MF_CHECKED
+            } else {
+                0
+            };
+            let label = wide_null("最大风扇转速");
+            AppendMenuW(menu, MF_STRING | checked, IDM_MAX_FAN, label.as_ptr());
+        }
+        if OPT_EXTREME.load(Ordering::Relaxed) {
+            let checked = if snapshot.extreme { MF_CHECKED } else { 0 };
+            let label = wide_null("极致性能模式");
+            AppendMenuW(menu, MF_STRING | checked, IDM_EXTREME, label.as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let exit_label = wide_null("退出");
         AppendMenuW(menu, MF_STRING, IDM_EXIT, exit_label.as_ptr());
 
         let mut pt = Point { x: 0, y: 0 };
@@ -349,11 +678,38 @@ fn show_context_menu(tray_hwnd: isize) {
         PostMessageW(tray_hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
 
-        match cmd {
-            IDM_SHOW => restore_main_window(),
-            IDM_EXIT => exit_application(),
-            _ => {}
+        handle_menu_command(cmd, &snapshot);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn handle_menu_command(cmd: usize, snapshot: &TraySnapshot) {
+    match cmd {
+        IDM_SHOW => restore_main_window(),
+        IDM_EXIT => exit_application(),
+        id if (IDM_PERF_BASE..IDM_PERF_BASE + IDM_PERF_MODE_COUNT).contains(&id) => {
+            let mode = (id - IDM_PERF_BASE) as u8;
+            let _ = thread::Builder::new()
+                .name("jiaolong-tray-mode".into())
+                .spawn(move || {
+                    let _ = crate::modules::oem::set_performance_mode(mode);
+                });
         }
+        IDM_MAX_FAN => {
+            let next = snapshot.max_fan_enabled != Some(true);
+            let _ = thread::Builder::new()
+                .name("jiaolong-tray-fan".into())
+                .spawn(move || {
+                    // Match the in-app max-fan action: release manual fan control first.
+                    let _ = crate::modules::fan_control::stop()
+                        .and_then(|()| crate::modules::oem::set_max_fan(next));
+                });
+        }
+        IDM_EXTREME => {
+            // 交给界面线程切换：需要保存配置并启停遥测、OSD、媒体监听等任务。
+            request_extreme_toggle(!snapshot.extreme);
+        }
+        _ => {}
     }
 }
 
@@ -496,5 +852,159 @@ mod tests {
     #[test]
     fn notify_icon_data_matches_win64_abi_size() {
         assert_eq!(size_of::<NotifyIconDataW>(), 976);
+    }
+
+    #[test]
+    fn tooltip_summarizes_latest_snapshot() {
+        let snapshot = TraySnapshot {
+            online: true,
+            performance_mode: Some(0),
+            cpu_temp_c: Some(57.4),
+            cpu_power_w: Some(26.2),
+            gpu_temp_c: Some(36.0),
+            gpu_power_w: Some(19.4),
+            fan_rpm: Some(1300.0),
+            max_fan_enabled: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            tooltip_text(&snapshot),
+            "JiaoLong Control-Forge - 平衡模式 CPU 57°C 26W GPU 36°C 19W 风扇 1300 RPM"
+        );
+        assert_eq!(
+            tooltip_text(&TraySnapshot {
+                extreme: true,
+                ..Default::default()
+            }),
+            "JiaoLong Control-Forge - 极速模式"
+        );
+        assert_eq!(
+            tooltip_text(&TraySnapshot::default()),
+            "JiaoLong Control-Forge - 标准模式 CPU -- -- GPU -- -- 风扇 —"
+        );
+    }
+
+    #[test]
+    fn tooltip_mode_matches_three_modes_even_in_extreme() {
+        let extreme = TraySnapshot {
+            extreme: true,
+            performance_mode: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            tooltip_text(&extreme),
+            "JiaoLong Control-Forge - 高性能模式 · 极速"
+        );
+        assert_eq!(
+            tooltip_text(&TraySnapshot {
+                extreme: true,
+                performance_mode: Some(2),
+                ..Default::default()
+            }),
+            "JiaoLong Control-Forge - 静音模式 · 极速"
+        );
+        assert_eq!(
+            tooltip_text_with(
+                &TraySnapshot {
+                    online: true,
+                    performance_mode: None,
+                    ..Default::default()
+                },
+                Some(0),
+            ),
+            "JiaoLong Control-Forge - 平衡模式 CPU -- -- GPU -- -- 风扇 —"
+        );
+        assert_eq!(
+            tooltip_text(&TraySnapshot {
+                extreme: true,
+                ..Default::default()
+            }),
+            "JiaoLong Control-Forge - 极速模式"
+        );
+    }
+
+    #[test]
+    fn menu_info_lines_report_values_without_connection_status() {
+        let offline = menu_info_lines(&TraySnapshot::default());
+        assert_eq!(offline[0], "CPU温度: --");
+        assert_eq!(offline.len(), 5);
+
+        let online = menu_info_lines(&TraySnapshot {
+            online: true,
+            cpu_temp_c: Some(57.0),
+            gpu_temp_c: Some(36.0),
+            cpu_power_w: Some(26.1),
+            gpu_power_w: Some(19.4),
+            fan_rpm: Some(1300.0),
+            ..Default::default()
+        });
+        assert_eq!(
+            online,
+            vec![
+                "CPU温度: 57°C",
+                "GPU温度: 36°C",
+                "CPU功耗: 26.1 W",
+                "GPU功耗: 19.4 W",
+                "风扇转速: 1300 RPM",
+            ]
+        );
+    }
+
+    #[test]
+    fn disabling_icon_data_keeps_menu_state_and_suppresses_values() {
+        let full = TraySnapshot {
+            online: true,
+            extreme: true,
+            performance_mode: Some(1),
+            max_fan_enabled: Some(true),
+            cpu_temp_c: Some(70.0),
+            cpu_power_w: Some(40.0),
+            gpu_temp_c: Some(55.0),
+            gpu_power_w: Some(25.0),
+            fan_rpm: Some(3200.0),
+        };
+        let minimal = effective_snapshot(full, false);
+        assert!(minimal.extreme);
+        assert_eq!(minimal.performance_mode, Some(1));
+        assert_eq!(minimal.max_fan_enabled, Some(true));
+        assert_eq!(minimal.cpu_temp_c, None);
+        assert_eq!(minimal.fan_rpm, None);
+
+        assert_eq!(
+            current_tooltip_with(Some(full), false),
+            "JiaoLong Control-Forge"
+        );
+        assert!(menu_info_lines_with(&full, false).is_empty());
+        assert_eq!(menu_info_lines_with(&full, true).len(), 5);
+    }
+
+    #[test]
+    fn menu_options_follow_config_list() {
+        set_menu_options(&["max_fan".to_owned()]);
+        assert!(!OPT_PERFORMANCE_MODE.load(Ordering::Relaxed));
+        assert!(OPT_MAX_FAN.load(Ordering::Relaxed));
+        assert!(!OPT_EXTREME.load(Ordering::Relaxed));
+
+        set_menu_options(&[
+            "performance_mode".to_owned(),
+            "max_fan".to_owned(),
+            "extreme_mode".to_owned(),
+        ]);
+        assert!(OPT_PERFORMANCE_MODE.load(Ordering::Relaxed));
+        assert!(OPT_MAX_FAN.load(Ordering::Relaxed));
+        assert!(OPT_EXTREME.load(Ordering::Relaxed));
+
+        // 旧配置中的 autostart 兼容映射到极致性能模式开关。
+        set_menu_options(&["autostart".to_owned()]);
+        assert!(OPT_EXTREME.load(Ordering::Relaxed));
+
+        request_extreme_toggle(true);
+        assert_eq!(take_extreme_toggle_request(), Some(true));
+        assert_eq!(take_extreme_toggle_request(), None);
+
+        assert!(!take_window_restore_request());
+        request_window_restore();
+        assert!(take_window_restore_request());
+        assert!(!take_window_restore_request());
     }
 }

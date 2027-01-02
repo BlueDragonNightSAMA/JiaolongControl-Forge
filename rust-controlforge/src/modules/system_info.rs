@@ -160,6 +160,58 @@ impl Drop for TelemetrySampler {
     }
 }
 
+/// 极致性能模式专用的低频托盘采样器：只采集托盘提示/菜单需要的字段
+/// （CPU/GPU 温度与功耗、风扇转速、性能模式、最大风扇），不计算 CPU 使用率、
+/// 不保留历史曲线，避免重新启动完整的界面遥测。
+pub struct TrayTelemetrySampler {
+    gpu_index: u32,
+    #[cfg(target_os = "windows")]
+    msr: crate::modules::ryzen_smu::CpuMsrTelemetry,
+    #[cfg(target_os = "windows")]
+    nvml: Option<native_nvml::NvmlClient>,
+}
+
+impl TrayTelemetrySampler {
+    pub fn new(gpu_index: u32) -> Self {
+        Self {
+            gpu_index,
+            #[cfg(target_os = "windows")]
+            msr: crate::modules::ryzen_smu::CpuMsrTelemetry::default(),
+            #[cfg(target_os = "windows")]
+            nvml: native_nvml::NvmlClient::load(),
+        }
+    }
+
+    pub fn sample(&mut self) -> TelemetrySnapshot {
+        let mut snapshot = TelemetrySnapshot::default();
+        #[cfg(target_os = "windows")]
+        {
+            snapshot.cpu_temperature_c = crate::modules::wmi::mi_read(22)
+                .ok()
+                .filter(|temperature| (20..=120).contains(temperature))
+                .map(f64::from)
+                .or_else(crate::modules::wmi::query_acpi_thermal_c);
+            snapshot.cpu_package_power_watts = self.msr.sample(None).package_power_watts;
+            let (cpu_fan_rpm, gpu_fan_rpm) =
+                crate::modules::wmi::mi_read_fans().unwrap_or((None, None));
+            snapshot.cpu_fan_rpm = cpu_fan_rpm;
+            snapshot.gpu_fan_rpm = gpu_fan_rpm;
+            snapshot.performance_mode = crate::modules::wmi::mi_read(8).ok();
+            snapshot.max_fan_enabled = crate::modules::wmi::mi_read(20).ok().map(|value| value == 1);
+            let gpu = match self.nvml.as_ref() {
+                Some(client) => client.sample(self.gpu_index),
+                None => native_nvml::GpuSample::default(),
+            };
+            snapshot.gpu_temperature_c = gpu
+                .temperature_c
+                .or_else(|| crate::modules::nvapi::read_gpu_temperature_c(self.gpu_index));
+            snapshot.gpu_power_watts = gpu.power_watts;
+        }
+        let _ = self.gpu_index;
+        snapshot
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn system_prefers_light_theme() -> bool {
     #[link(name = "advapi32")]
