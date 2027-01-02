@@ -619,85 +619,254 @@ fn write_if_missing(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(path, bytes).map_err(|error| format!("写入驱动文件失败：{error}"))
 }
 
+// 直接通过 Win32 服务控制管理器（SCM）管理内核驱动服务，不再派生 sc.exe 子进程。
+// 子进程启动在受限/沙箱环境下会直接返回「拒绝访问 (os error 5)」，即使服务本身
+// 已经存在且可查询；SCM API 既避免误报，也能给出准确的 Win32 错误原因。
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct ServiceStatus {
+    service_type: u32,
+    current_state: u32,
+    controls_accepted: u32,
+    win32_exit_code: u32,
+    service_exit_code: u32,
+    check_point: u32,
+    wait_hint: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> isize;
+    fn OpenServiceW(manager: isize, name: *const u16, access: u32) -> isize;
+    fn CreateServiceW(
+        manager: isize,
+        name: *const u16,
+        display: *const u16,
+        access: u32,
+        service_type: u32,
+        start_type: u32,
+        error_control: u32,
+        binary_path: *const u16,
+        load_order_group: *const u16,
+        tag_id: *mut u32,
+        dependencies: *const u16,
+        service_start_name: *const u16,
+        password: *const u16,
+    ) -> isize;
+    fn QueryServiceStatus(service: isize, status: *mut ServiceStatus) -> i32;
+    fn StartServiceW(service: isize, argc: u32, argv: *const *const u16) -> i32;
+    fn ControlService(service: isize, control: u32, status: *mut ServiceStatus) -> i32;
+    fn DeleteService(service: isize) -> i32;
+    fn CloseServiceHandle(handle: isize) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+const SC_MANAGER_CONNECT: u32 = 0x0001;
+#[cfg(target_os = "windows")]
+const SC_MANAGER_CREATE_SERVICE: u32 = 0x0002;
+#[cfg(target_os = "windows")]
+const SERVICE_DELETE: u32 = 0x0001;
+#[cfg(target_os = "windows")]
+const SERVICE_QUERY_STATUS: u32 = 0x0004;
+#[cfg(target_os = "windows")]
+const SERVICE_START: u32 = 0x0010;
+#[cfg(target_os = "windows")]
+const SERVICE_STOP: u32 = 0x0020;
+#[cfg(target_os = "windows")]
+const SERVICE_KERNEL_DRIVER: u32 = 0x0000_0001;
+#[cfg(target_os = "windows")]
+const SERVICE_DEMAND_START: u32 = 0x0000_0003;
+#[cfg(target_os = "windows")]
+const SERVICE_ERROR_NORMAL: u32 = 0x0000_0001;
+#[cfg(target_os = "windows")]
+const SERVICE_RUNNING: u32 = 0x0000_0004;
+#[cfg(target_os = "windows")]
+const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
+#[cfg(target_os = "windows")]
+const ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(target_os = "windows")]
+const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
+#[cfg(target_os = "windows")]
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+#[cfg(target_os = "windows")]
+fn wide_service_name() -> Vec<u16> {
+    std::ffi::OsStr::new(DRIVER_SERVICE)
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn last_win32_error() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+#[cfg(target_os = "windows")]
+fn sc_error(action: &str, code: i32) -> String {
+    match code {
+        ERROR_ACCESS_DENIED => format!(
+            "{action} JiaoLong 内核驱动服务失败：拒绝访问，请以管理员身份运行应用，或检查安全软件是否拦截服务控制。"
+        ),
+        ERROR_SERVICE_ALREADY_RUNNING => String::new(),
+        1275 | 577 => format!(
+            "{action} JiaoLong 内核驱动失败：Windows 驱动签名或内存完整性（HVCI）设置阻止了驱动加载。"
+        ),
+        ERROR_SERVICE_DOES_NOT_EXIST => {
+            format!("{action} JiaoLong 内核驱动服务失败：服务不存在。")
+        }
+        _ => format!(
+            "{action} JiaoLong 内核驱动服务失败（Win32 错误 {code}）：{}",
+            std::io::Error::from_raw_os_error(code)
+        ),
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn ensure_driver_service(sys_path: &Path) -> Result<(bool, bool), String> {
-    let status = crate::modules::background_command("sc.exe")
-        .args(["query", DRIVER_SERVICE])
-        .output()
-        .map_err(|error| format!("无法查询内核驱动服务：{error}"))?;
-    let service_exists = status.status.success();
-    let was_running = String::from_utf8_lossy(&status.stdout).contains("RUNNING");
-    let mut created = false;
-    if !service_exists {
-        let create = crate::modules::background_command("sc.exe")
-            .args([
-                "create",
-                DRIVER_SERVICE,
-                "type=",
-                "kernel",
-                "start=",
-                "demand",
-                "binPath=",
-            ])
-            .arg(sys_path)
-            .output()
-            .map_err(|error| format!("无法创建内核驱动服务：{error}"))?;
-        if !create.status.success() {
-            return Err(sc_error("创建", &create.stdout, &create.stderr));
+    let name = wide_service_name();
+    let manager = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if manager == 0 {
+        return Err(sc_error("连接", last_win32_error()));
+    }
+
+    let service = unsafe {
+        OpenServiceW(
+            manager,
+            name.as_ptr(),
+            SERVICE_QUERY_STATUS | SERVICE_START,
+        )
+    };
+    if service != 0 {
+        let mut status = ServiceStatus::default();
+        let query_result = unsafe { QueryServiceStatus(service, &mut status) };
+        if query_result == 0 {
+            let code = last_win32_error();
+            unsafe {
+                CloseServiceHandle(service);
+                CloseServiceHandle(manager);
+            }
+            return Err(sc_error("查询", code));
         }
-        created = true;
-    }
-    if was_running {
-        return Ok((false, created));
-    }
-    let start = crate::modules::background_command("sc.exe")
-        .args(["start", DRIVER_SERVICE])
-        .output()
-        .map_err(|error| format!("无法启动内核驱动服务：{error}"))?;
-    let output = format!(
-        "{}{}",
-        String::from_utf8_lossy(&start.stdout),
-        String::from_utf8_lossy(&start.stderr)
-    );
-    if !start.status.success() && !output.contains("1056") {
-        if created {
-            let _ = crate::modules::background_command("sc.exe")
-                .args(["delete", DRIVER_SERVICE])
-                .output();
+        let mut started = false;
+        if status.current_state != SERVICE_RUNNING {
+            let start_result = unsafe { StartServiceW(service, 0, std::ptr::null()) };
+            let code = last_win32_error();
+            if start_result == 0 && code != ERROR_SERVICE_ALREADY_RUNNING {
+                unsafe {
+                    CloseServiceHandle(service);
+                    CloseServiceHandle(manager);
+                }
+                return Err(sc_error("启动", code));
+            }
+            started = true;
         }
-        return Err(sc_error("启动", &start.stdout, &start.stderr));
+        unsafe {
+            CloseServiceHandle(service);
+            CloseServiceHandle(manager);
+        }
+        return Ok((started, false));
     }
-    Ok((true, created))
+    let open_code = last_win32_error();
+    unsafe { CloseServiceHandle(manager) };
+    if open_code != ERROR_SERVICE_DOES_NOT_EXIST {
+        return Err(sc_error("查询", open_code));
+    }
+
+    let manager = unsafe {
+        OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
+        )
+    };
+    if manager == 0 {
+        return Err(sc_error("创建（需管理员权限）", last_win32_error()));
+    }
+    let binary: Vec<u16> = sys_path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let service = unsafe {
+        CreateServiceW(
+            manager,
+            name.as_ptr(),
+            name.as_ptr(),
+            SERVICE_START | SERVICE_DELETE,
+            SERVICE_KERNEL_DRIVER,
+            SERVICE_DEMAND_START,
+            SERVICE_ERROR_NORMAL,
+            binary.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if service == 0 {
+        let code = last_win32_error();
+        unsafe { CloseServiceHandle(manager) };
+        return Err(sc_error("创建", code));
+    }
+    let start_result = unsafe { StartServiceW(service, 0, std::ptr::null()) };
+    let code = last_win32_error();
+    if start_result == 0 && code != ERROR_SERVICE_ALREADY_RUNNING {
+        unsafe {
+            DeleteService(service);
+            CloseServiceHandle(service);
+            CloseServiceHandle(manager);
+        }
+        return Err(sc_error("启动", code));
+    }
+    unsafe {
+        CloseServiceHandle(service);
+        CloseServiceHandle(manager);
+    }
+    Ok((true, true))
 }
 
+#[cfg(target_os = "windows")]
 fn cleanup_driver_service(started_here: bool, created_here: bool) {
-    if started_here {
-        let _ = crate::modules::background_command("sc.exe")
-            .args(["stop", DRIVER_SERVICE])
-            .output();
+    if !started_here && !created_here {
+        return;
     }
-    if created_here {
-        let _ = crate::modules::background_command("sc.exe")
-            .args(["delete", DRIVER_SERVICE])
-            .output();
+    let name = wide_service_name();
+    unsafe {
+        let manager =
+            OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if manager == 0 {
+            return;
+        }
+        let service = OpenServiceW(
+            manager,
+            name.as_ptr(),
+            SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_DELETE,
+        );
+        if service != 0 {
+            if started_here {
+                let mut status = ServiceStatus::default();
+                let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+            }
+            if created_here {
+                let _ = DeleteService(service);
+            }
+            CloseServiceHandle(service);
+        }
+        CloseServiceHandle(manager);
     }
 }
 
-fn sc_error(action: &str, stdout: &[u8], stderr: &[u8]) -> String {
-    let output = format!(
-        "{}{}",
-        String::from_utf8_lossy(stdout).trim(),
-        String::from_utf8_lossy(stderr).trim()
-    );
-    if output.is_empty() {
-        format!("{action} JiaoLong 内核驱动失败。请检查管理员权限和 Windows 驱动签名设置。")
-    } else if output.contains("拒绝访问") || output.contains("Access is denied") {
-        format!("{action} JiaoLong 内核驱动失败：请以管理员身份运行应用。")
-    } else if output.contains("1275") {
-        format!("{action} JiaoLong 内核驱动失败：Windows 驱动签名或内存完整性设置阻止了驱动。")
-    } else {
-        format!("{action} JiaoLong 内核驱动失败：{output}")
-    }
+#[cfg(not(target_os = "windows"))]
+fn ensure_driver_service(_sys_path: &Path) -> Result<(bool, bool), String> {
+    Err("内核驱动服务管理仅支持 Windows".into())
 }
+
+#[cfg(not(target_os = "windows"))]
+fn cleanup_driver_service(_started_here: bool, _created_here: bool) {}
 
 unsafe fn get_export<T: Copy>(module: *mut c_void, name: &str) -> Result<T, String> {
     let name = CString::new(name).map_err(|error| error.to_string())?;
@@ -831,5 +1000,20 @@ mod tests {
         assert_eq!(speed_byte(1600.0), 16);
         assert_eq!(speed_byte(6800.0), 68);
         assert_eq!(speed_byte(8000.0), 68);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn service_error_messages_are_actionable() {
+        assert!(sc_error("查询", 5).contains("管理员"));
+        assert!(sc_error("启动", 1275).contains("驱动签名"));
+        assert!(sc_error("查询", 1056).is_empty());
+        assert!(sc_error("查询", 1060).contains("服务不存在"));
+        let name = wide_service_name();
+        assert_eq!(name.last(), Some(&0));
+        assert_eq!(
+            String::from_utf16_lossy(&name[..name.len() - 1]),
+            DRIVER_SERVICE
+        );
     }
 }

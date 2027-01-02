@@ -554,7 +554,10 @@ impl OsdOverlay {
         let width = capsule_h + (capsule_w - capsule_h) * expand_t.clamp(0.0, 1.0);
         let alpha = base_opacity * (0.35 + 0.65 * (expand_t * 2.2).clamp(0.0, 1.0));
         let palette = capsule_palette();
-        let track_w = (capsule_w - 56.0 * scale).max(0.0);
+        let radius = capsule_h * 0.5;
+        // 进度条两端收进药丸圆弧内，避免在圆角处伸出胶囊轮廓
+        let track_inset = radius + 6.0 * scale;
+        let track_w = (capsule_w - 2.0 * track_inset).max(0.0);
         let fill_w = track_w * bar_fill_ratio.clamp(0.0, 1.0);
         div()
             .size_full()
@@ -566,12 +569,13 @@ impl OsdOverlay {
                     .relative()
                     .w(px(width))
                     .h(px(capsule_h))
-                    .rounded(px(capsule_h * 0.5))
+                    .rounded(px(radius))
                     .overflow_hidden()
                     .border_1()
                     .border_color(palette.rim)
                     .shadow_lg()
-                    // 亚克力半透明玻璃底：仅底色随动画淡入，文字层独立叠加保持清晰
+                    // 亚克力半透明玻璃底：底色层自身也必须带药丸圆角并裁切高光，
+                    // 否则 GPUI 会把渐变背景绘制成矩形，导致胶囊看起来变方
                     .child(
                         div()
                             .absolute()
@@ -579,6 +583,8 @@ impl OsdOverlay {
                             .top(px(0.0))
                             .w_full()
                             .h_full()
+                            .rounded(px(radius))
+                            .overflow_hidden()
                             .opacity(alpha)
                             .bg(linear_gradient(
                                 180.0,
@@ -592,6 +598,8 @@ impl OsdOverlay {
                                     .top(px(0.0))
                                     .w_full()
                                     .h(px(capsule_h * 0.52))
+                                    .rounded(px(radius))
+                                    .overflow_hidden()
                                     .bg(linear_gradient(
                                         180.0,
                                         linear_color_stop(palette.sheen, 0.0),
@@ -602,8 +610,8 @@ impl OsdOverlay {
                     .child(
                         div()
                             .absolute()
-                            .left(px(18.0 * scale))
-                            .right(px(18.0 * scale))
+                            .left(px(radius))
+                            .right(px(radius))
                             .top(px(1.0))
                             .h(px(1.0))
                             .bg(palette.highlight),
