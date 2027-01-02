@@ -4347,7 +4347,7 @@ impl ControlForgeApp {
     }
 
     /// 功能快捷键面板：每个动作一行，支持自定义组合键录制与清除。
-    fn hotkeys_panel(&mut self, cx: &mut Context<Self>) -> Div {
+    fn hotkeys_panel(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let mut rows = Vec::new();
         for event in crate::modules::hotkeys::all_events() {
             rows.push(self.hotkey_row(event, cx));
@@ -4364,7 +4364,7 @@ impl ControlForgeApp {
         &mut self,
         event: crate::modules::hotkeys::HotkeyEvent,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> gpui::Div {
         let binding_text = self.hotkey_binding_text(event);
         let capturing = self
             .hotkey_capture
@@ -6009,6 +6009,7 @@ impl ControlForgeApp {
                     .flex()
                     .flex_col()
                     .max_h(px(280.))
+                    .id("appearance-theme-pack-menu")
                     .overflow_y_scroll()
                     .children(theme_packs.iter().map(|pack| {
                         let selected = appearance.preset == format!("custom:{}", pack.id);

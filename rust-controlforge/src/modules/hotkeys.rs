@@ -185,7 +185,7 @@ pub fn apply_bindings(bindings: &[(u8, u16, HotkeyEvent)]) -> Vec<String> {
         windows_impl::apply_bindings(
             bindings
                 .iter()
-                .map(|(mods, key, event)| (*mods, u32::from(*key), *event))
+                .map(|(mods, key, event)| (u32::from(*mods), u32::from(*key), *event))
                 .collect(),
         )
     }
@@ -413,10 +413,11 @@ mod windows_impl {
             return Vec::new();
         }
         let (sender, receiver) = mpsc::channel();
-        if let Some(lock) = RELOAD_RESULT.get_or_init(|| Mutex::new(None)) {
-            if let Ok(mut guard) = lock.lock() {
-                *guard = Some(sender);
-            }
+        if let Ok(mut guard) = RELOAD_RESULT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *guard = Some(sender);
         }
         unsafe {
             PostThreadMessageW(thread_id, WM_APP_RELOAD, 0, 0);
