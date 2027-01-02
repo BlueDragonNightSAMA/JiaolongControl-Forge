@@ -478,6 +478,9 @@ pub fn hide_main_window() -> bool {
     {
         let hwnd = MAIN_HWND.load(Ordering::SeqCst);
         if hwnd != 0 && TRAY_ACTIVE.load(Ordering::SeqCst) {
+            if crate::app::window_motion::request_fade_out_then_hide(hwnd) {
+                return true;
+            }
             unsafe {
                 ShowWindowAsync(hwnd, SW_HIDE);
             }
@@ -507,6 +510,7 @@ pub fn restore_main_window() {
             }
             SetForegroundWindow(hwnd);
         }
+        crate::app::window_motion::request_fade_in(hwnd);
     }
 }
 

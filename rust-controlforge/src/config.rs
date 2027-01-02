@@ -16,6 +16,8 @@ pub struct AppConfig {
     pub osd: OsdConfig,
     pub startup: StartupConfig,
     #[serde(default)]
+    pub animation: AnimationConfig,
+    #[serde(default)]
     pub tray: TrayConfig,
     /// 全局功能快捷键绑定（RegisterHotKey，空闲零开销）。
     #[serde(default = "default_hotkeys")]
@@ -60,6 +62,30 @@ fn default_hotkeys() -> Vec<HotkeyBinding> {
             key: 0x28, // ↓
         },
     ]
+}
+
+/// 动画偏好：窗口过渡、入口淡入与界面动效互不依赖；前两项与界面动画
+/// 默认跟随 Windows「动画效果」设置，未手动指定时由系统决定。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimationConfig {
+    /// 窗口显示 / 隐藏 / 最小化 / 还原时的淡入淡出；None 表示跟随系统。
+    pub window_transition: Option<bool>,
+    /// 从托盘图标、全局快捷键或开机恢复等入口打开窗口时淡入；
+    /// 关闭时立即完全显示，仅在窗口过渡动画开启时生效。
+    pub entry_fade: bool,
+    /// 页面与弹窗过渡、侧栏选中标记滑动、图标微动效；None 表示跟随系统。
+    pub ui_animation: Option<bool>,
+}
+
+impl Default for AnimationConfig {
+    fn default() -> Self {
+        Self {
+            window_transition: None,
+            entry_fade: true,
+            ui_animation: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

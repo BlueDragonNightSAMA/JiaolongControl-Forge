@@ -323,16 +323,15 @@ impl ControlForgeApp {
             }),
         )
     }
-    pub(super) fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn sidebar(
+        &mut self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let compact = width < 100.;
-        let mut nav = div()
-            .id("navigation")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(4.));
+        let ui_anim = self.ui_animation_enabled();
+        let row_h = if compact { 56.0 } else { 40.0 };
         let items = [
             (Page::Dashboard, Icon::Home, "主页"),
             (Page::Cpu, Icon::Cpu, "中央处理器"),
@@ -344,8 +343,50 @@ impl ControlForgeApp {
             (Page::Osd, Icon::Display, "OSD"),
             (Page::Appearance, Icon::Color, "外观"),
         ];
-        let button = |page: Page, k: Icon, title: &'static str, cx: &mut Context<Self>| {
+        // 计算当前选中项在导航容器中的纵向位置，用于滑动选中标记。
+        let mut cursor_y = 0.0;
+        let mut selected_y = 0.0;
+        for (page, _, _) in items {
+            if self.extreme_performance && page != Page::Dashboard {
+                continue;
+            }
+            if page == Page::Appearance {
+                cursor_y += 17.0 + 4.0; // my_2 (8 + 8) + 1px 分隔线 + 4px 间距
+            }
+            if self.page == page {
+                selected_y = cursor_y + (row_h - 18.0) * 0.5;
+            }
+            cursor_y += row_h + 4.0;
+        }
+        self.motion.note_marker(selected_y);
+        let marker_top = self.motion.marker_top(window, ui_anim);
+        let mut nav = div()
+            .id("navigation")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(marker_top))
+                    .w(px(3.))
+                    .h(px(18.))
+                    .rounded_full()
+                    .bg(self.accent_color()),
+            );
+        let accent = self.accent_color();
+        let muted = self.muted_text_color();
+        let tinted = self.tinted();
+        let panel = self.panel_color();
+        let mut button = |page: Page, k: Icon, title: &'static str, cx: &mut Context<Self>| {
             let selected = self.page == page;
+            let hover_key = format!("nav-{page:?}");
+            let icon_scale = self.motion.icon_scale(&hover_key, window, ui_anim);
             let label = if compact {
                 match page {
                     Page::Cpu => "CPU",
@@ -377,28 +418,28 @@ impl ControlForgeApp {
                         .gap_1()
                         .text_size(px(11.))
                 })
-                .when(selected, |d| {
-                    d.bg(self.tinted()).font_weight(FontWeight::SEMIBOLD).child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .w(px(3.))
-                            .h(px(18.))
-                            .rounded_full()
-                            .bg(self.accent_color()),
-                    )
-                })
-                .when(!selected, |d| d.hover(|h| h.bg(self.panel_color())))
-                .child(icon(
-                    k,
-                    18.,
-                    if selected {
-                        self.accent_color()
-                    } else {
-                        self.muted_text_color()
-                    },
-                ))
+                .when(selected, |d| d.bg(tinted).font_weight(FontWeight::SEMIBOLD))
+                .when(!selected, |d| d.hover(|h| h.bg(panel)))
+                .child(
+                    div()
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            k,
+                            18. * icon_scale,
+                            if selected { accent } else { muted },
+                        )),
+                )
                 .child(label)
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    this.motion
+                        .note_hover((*over).then(|| format!("nav-{page:?}")));
+                    cx.notify();
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| this.select_page(page, cx)))
         };
         for (page, k, title) in items {

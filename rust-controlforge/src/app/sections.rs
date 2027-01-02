@@ -13,6 +13,7 @@ pub(super) enum Section {
     Preview,
     Startup,
     General,
+    Animation,
     Performance,
     FanControls,
     FanCurve,
@@ -62,6 +63,7 @@ impl Selection {
                 &[
                     (Startup, "启动设置"),
                     (General, "常规设置"),
+                    (Animation, "动画"),
                     (Performance, "性能模式"),
                 ],
                 self.settings,
@@ -135,13 +137,16 @@ impl ControlForgeApp {
                             .hover(|h| h.bg(self.sidebar_color()).text_color(self.text_color()))
                     })
                     .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.sections.select(page, key);
-                        if page == Page::Settings && key == General {
-                            this.refresh_lock_states(cx);
-                        }
-                        cx.notify();
-                    }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.sections.current(page) != Some(key) {
+                                this.motion.note_page_change();
+                            }
+                            this.sections.select(page, key);
+                            if page == Page::Settings && key == General {
+                                this.refresh_lock_states(cx);
+                            }
+                            cx.notify();
+                        }))
             }));
         div()
             .flex_shrink_0()
@@ -1262,6 +1267,125 @@ impl ControlForgeApp {
             )
     }
 
+    /// 动画设置：窗口过渡、入口淡入与界面动效，默认跟随 Windows「动画效果」。
+    pub(super) fn animation_settings_body(&self, _available: f32, cx: &mut Context<Self>) -> Div {
+        let sys = motion::windows_animations_enabled();
+        let win_on = self.window_transition_enabled();
+        let ui_on = self.ui_animation_enabled();
+        let entry_on = self.entry_fade_enabled();
+        let win_follow = self.config.animation.window_transition.is_none();
+        let ui_follow = self.config.animation.ui_animation.is_none();
+        let toggle_row = |kind: Icon,
+                          title: &'static str,
+                          desc: &'static str,
+                          action: &'static str,
+                          on: bool,
+                          follow: bool,
+                          cx: &mut Context<Self>| {
+            self.setting_row(kind, title, desc)
+                .cursor_pointer()
+                .hover(|d| d.opacity(0.92))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(self.caption(if follow {
+                            "跟随 Windows（开）"
+                        } else if on {
+                            "开"
+                        } else {
+                            "关"
+                        }))
+                        .child(self.switch(on)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_config_bool(action, cx);
+                    cx.notify();
+                }))
+        };
+        let mut body = self
+            .section_stack()
+            .child(
+                self.panel()
+                    .child(self.section_label(Icon::Pulse, "动画"))
+                    .child(self.caption(format!(
+                        "Windows「动画效果」当前为{}；窗口过渡与界面动画默认跟随系统设置，修改后立即生效。",
+                        if sys { "开启" } else { "关闭" }
+                    ))),
+            )
+            .child(toggle_row(
+                Icon::Display,
+                "窗口过渡动画",
+                "窗口显示、隐藏、最小化与还原时的淡入淡出。跟随 Windows 的「动画效果」设置。",
+                "animation.window_transition",
+                win_on,
+                win_follow,
+                cx,
+            ))
+            .child(toggle_row(
+                Icon::Rocket,
+                "入口淡入",
+                "从托盘图标、全局快捷键或开机恢复等入口打开控制台时淡入；关闭时直接显示，系统卡顿时也能尽快看到。仅在窗口过渡动画开启时生效。",
+                "animation.entry_fade",
+                entry_on,
+                false,
+                cx,
+            ))
+            .child(toggle_row(
+                Icon::Color,
+                "界面动画",
+                "页面和弹窗的过渡、侧栏选中标记滑动，以及图标的悬停动效。默认跟随 Windows 的「动画效果」设置。",
+                "animation.ui_animation",
+                ui_on,
+                ui_follow,
+                cx,
+            ));
+        if !win_follow || !ui_follow {
+            let mut resets = div().flex().flex_wrap().gap_2();
+            if !win_follow {
+                resets = resets.child(
+                    div()
+                        .id("animation-window-follow-system")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(self.border_color())
+                        .bg(self.sidebar_color())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(self.tinted()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_config_bool("animation.window_follow_system", cx);
+                            cx.notify();
+                        }))
+                        .child(self.caption("窗口过渡：恢复跟随系统")),
+                );
+            }
+            if !ui_follow {
+                resets = resets.child(
+                    div()
+                        .id("animation-ui-follow-system")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(self.border_color())
+                        .bg(self.sidebar_color())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(self.tinted()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_config_bool("animation.ui_follow_system", cx);
+                            cx.notify();
+                        }))
+                        .child(self.caption("界面动画：恢复跟随系统")),
+                );
+            }
+            body = body.child(resets);
+        }
+        body
+    }
+
     pub(super) fn settings_page(&self, available: f32, cx: &mut Context<Self>) -> Div {
         let s = &self.config.startup;
         let release_url = self.latest_release_url.clone();
@@ -1586,6 +1710,7 @@ impl ControlForgeApp {
                     cx,
                 )),
             Some(General) => self.general_settings_body(available, cx),
+            Some(Animation) => self.animation_settings_body(available, cx),
             Some(Performance) => self
                 .panel()
                 .child(self.section_label(Icon::Bolt, "极致性能模式"))

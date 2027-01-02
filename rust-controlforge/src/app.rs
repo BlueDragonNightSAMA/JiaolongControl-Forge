@@ -3,7 +3,9 @@ mod brand;
 mod file_picker;
 mod limits;
 mod logo_vector;
+mod motion;
 mod native_dialogs;
+pub(crate) mod window_motion;
 mod osd;
 mod sections;
 mod theme;
@@ -144,6 +146,8 @@ pub struct ControlForgeApp {
     native_dialog_open: bool,
     /// 应用内背景图片 / GIF 选择浮层（替代系统 Shell 文件对话框）。
     file_picker: Option<file_picker::FilePicker>,
+    /// 页面 / 弹窗 / 选中标记与图标动效的补间状态。
+    motion: motion::UiMotion,
     system_overview: Option<SystemOverview>,
     system_info_loading: bool,
     system_info_message: String,
@@ -264,6 +268,14 @@ impl ControlForgeApp {
         }
         crate::modules::tray::set_menu_options(&config.tray.menu_items);
         crate::modules::tray::set_icon_data_enabled(config.tray.show_icon_data);
+        let sys_anim = motion::windows_animations_enabled();
+        window_motion::configure(
+            config.animation.window_transition.unwrap_or(sys_anim) && sys_anim,
+            config.animation.entry_fade,
+        );
+        if let Some(hwnd) = win32_hwnd(window) {
+            window_motion::install(hwnd);
+        }
         theme::ensure_theme_template();
         let theme_packs = theme::load_theme_packs();
         let extreme_performance =
@@ -311,6 +323,7 @@ impl ControlForgeApp {
             notification_scroll: ScrollHandle::new(),
             native_dialog_open: false,
             file_picker: None,
+            motion: motion::UiMotion::default(),
             system_overview: None,
             system_info_loading: false,
             system_info_message: "点击刷新，读取 CPU、GPU、Windows 和内存信息".into(),
@@ -1169,6 +1182,9 @@ impl ControlForgeApp {
     }
 
     fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.motion.note_page_change();
+        }
         self.page = page;
         self.notification_center_open = false;
         self.cpu_drag = None;
@@ -4620,6 +4636,31 @@ impl ControlForgeApp {
             return;
         }
         match field {
+            "animation.window_transition" => {
+                let next = !self.window_transition_enabled();
+                self.config.animation.window_transition = Some(next);
+                window_motion::configure(
+                    next && motion::windows_animations_enabled(),
+                    self.config.animation.entry_fade,
+                );
+            }
+            "animation.window_follow_system" => {
+                self.config.animation.window_transition = None;
+                let sys = motion::windows_animations_enabled();
+                window_motion::configure(sys, self.config.animation.entry_fade);
+            }
+            "animation.entry_fade" => {
+                self.config.animation.entry_fade = !self.config.animation.entry_fade;
+                window_motion::configure(
+                    self.window_transition_enabled(),
+                    self.config.animation.entry_fade,
+                );
+            }
+            "animation.ui_animation" => {
+                let next = !self.ui_animation_enabled();
+                self.config.animation.ui_animation = Some(next);
+            }
+            "animation.ui_follow_system" => self.config.animation.ui_animation = None,
             "osd.enabled" => self.config.osd.enabled = !self.config.osd.enabled,
             "osd.show_volume" => self.config.osd.show_volume = !self.config.osd.show_volume,
             "osd.show_lock_keys" => {
@@ -6352,6 +6393,29 @@ impl ControlForgeApp {
         self.effective_material().translucent()
     }
 
+    /// 窗口过渡动画是否生效：手动设置优先，未设置时跟随 Windows「动画效果」。
+    fn window_transition_enabled(&self) -> bool {
+        motion::windows_animations_enabled()
+            && self
+                .config
+                .animation
+                .window_transition
+                .unwrap_or_else(motion::windows_animations_enabled)
+    }
+
+    fn entry_fade_enabled(&self) -> bool {
+        self.window_transition_enabled() && self.config.animation.entry_fade
+    }
+
+    fn ui_animation_enabled(&self) -> bool {
+        motion::windows_animations_enabled()
+            && self
+                .config
+                .animation
+                .ui_animation
+                .unwrap_or_else(motion::windows_animations_enabled)
+    }
+
     /// 纯白色调只适用于浅色主题；深色主题下该选项回退为默认。
     fn frame_tint_active(&self) -> bool {
         match self.config.appearance.background_tint {
@@ -6604,6 +6668,10 @@ impl Render for ControlForgeApp {
             self.applied_backdrop = Some((desired_material, dark));
             backdrop::apply(window, desired_material, dark);
         }
+        let ui_anim = self.ui_animation_enabled();
+        self.motion.note_modal(self.file_picker.is_some());
+        let (page_alpha, page_shift) = self.motion.page_transition(window, ui_anim);
+        let modal_alpha = self.motion.modal_opacity(window, ui_anim);
         let scale = self.config.appearance.ui_scale.clamp(80, 160) as f32 / 100.0;
         let width = window.viewport_size().width.as_f32();
         let compact_layout = width < 1100.0;
@@ -6670,7 +6738,7 @@ impl Render for ControlForgeApp {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.sidebar(rail, cx))
+                    .child(self.sidebar(rail, window, cx))
                     .child(
                         div()
                             .flex_1()
@@ -6723,6 +6791,9 @@ impl Render for ControlForgeApp {
                                             .justify_center()
                                             .child(
                                                 div()
+                                                    .relative()
+                                                    .top(px(page_shift))
+                                                    .opacity(page_alpha)
                                                     .w_full()
                                                     .min_w_0()
                                                     .max_w(px(if self.page == Page::Dashboard {
@@ -6737,9 +6808,11 @@ impl Render for ControlForgeApp {
                     ),
             )
             .when_some(self.fan_node_editor.clone(), |d, editor| {
-                d.child(self.fan_node_editor_modal(&editor, cx))
+                d.child(self.fan_node_editor_modal(&editor, cx).opacity(modal_alpha))
             })
-            .when(self.file_picker.is_some(), |d| d.child(self.picker_modal(cx)))
+            .when(self.file_picker.is_some(), |d| {
+                d.child(self.picker_modal(cx).opacity(modal_alpha))
+            })
             .when_some(
                 self.notification_toast
                     .clone()
