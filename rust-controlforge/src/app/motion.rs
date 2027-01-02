@@ -218,8 +218,10 @@ impl UiMotion {
         IconAnim::None
     }
 
-    /// 关闭动效或动画结束后的复位：清空回落状态，所有图标回到 1.0。
+    /// 关闭动效或动画结束后的复位：清空悬停与回落状态，所有图标回到 1.0。
+    /// （悬停事件会在鼠标再次移动时重新触发，清空是安全的。）
     fn reset_hover(&mut self) {
+        self.hover_key = None;
         self.hover_started = None;
         self.prev_hover_key = None;
     }
