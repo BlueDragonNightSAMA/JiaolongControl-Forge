@@ -107,8 +107,47 @@ struct EcDriver {
     io_lock: Mutex<()>,
 }
 
-// The EC driver API is serialized through io_lock and used by one service thread.
+// The EC driver API is serialized through io_lock across threads.
 unsafe impl Send for EcDriver {}
+unsafe impl Sync for EcDriver {}
+
+pub(crate) struct EcDriverSession(Arc<EcDriver>);
+
+impl EcDriverSession {
+    pub(crate) fn with_io_lock<T>(
+        &self,
+        f: impl FnOnce(
+            &mut dyn FnMut(u16) -> Result<u8, String>,
+            &mut dyn FnMut(u16, u8) -> Result<(), String>,
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = self
+            .0
+            .io_lock
+            .lock()
+            .map_err(|_| "EC 控制锁异常".to_owned())?;
+        let mut read = |addr: u16| self.0.read_port(addr);
+        let mut write = |addr: u16, val: u8| self.0.write_port(addr, val);
+        f(&mut read, &mut write)
+    }
+}
+
+/// Share the active fan-control EC driver when running, otherwise load a temporary
+/// session for the duration of `f` (serialized via `io_lock`).
+pub(crate) fn with_ec_driver<T>(
+    f: impl FnOnce(&EcDriverSession) -> Result<T, String>,
+) -> Result<T, String> {
+    let existing = SERVICE
+        .get()
+        .and_then(|s| s.lock().ok())
+        .and_then(|guard| guard.as_ref().map(|svc| svc.driver.clone()));
+    let driver = match existing {
+        Some(driver) => driver,
+        None => Arc::new(EcDriver::load()?),
+    };
+    let session = EcDriverSession(driver);
+    f(&session)
+}
 
 impl EcDriver {
     fn load() -> Result<Self, String> {
@@ -239,6 +278,7 @@ impl Drop for EcDriver {
 
 struct FanService {
     running: Arc<AtomicBool>,
+    driver: Arc<EcDriver>,
     config: Arc<RwLock<FanConfig>>,
     manual_speed: Arc<RwLock<Option<u8>>>,
     last_error: Arc<RwLock<Option<String>>>,
@@ -303,7 +343,8 @@ fn start_with_mode(config: FanConfig, initial_manual_speed: Option<u8>) -> Resul
     }
     // Match FanController.cs: turn off MaxFanSpeedSwitch before taking manual/curve EC control.
     disable_max_fan_if_enabled();
-    let driver = EcDriver::load()?;
+    let driver = Arc::new(EcDriver::load()?);
+    let worker_driver = driver.clone();
     let running = Arc::new(AtomicBool::new(true));
     let shared_config = Arc::new(RwLock::new(config));
     let manual_speed = Arc::new(RwLock::new(initial_manual_speed));
@@ -375,7 +416,7 @@ fn start_with_mode(config: FanConfig, initial_manual_speed: Option<u8>) -> Resul
                     let cpu = ramp_speed(current_cpu, target_cpu, ramp_up);
                     let gpu = ramp_speed(current_gpu, target_gpu, ramp_up);
                     if last_applied != Some((cpu, gpu)) {
-                        if let Err(error) = driver.set_fans(cpu, gpu) {
+                        if let Err(error) = worker_driver.set_fans(cpu, gpu) {
                             if let Ok(mut current_error) = worker_error.write() {
                                 *current_error = Some(error);
                             }
@@ -389,12 +430,13 @@ fn start_with_mode(config: FanConfig, initial_manual_speed: Option<u8>) -> Resul
                 }
                 thread::sleep(Duration::from_secs(1));
             }
-            let _ = driver.release_fans();
+            let _ = worker_driver.release_fans();
             worker_running.store(false, Ordering::Relaxed);
         })
         .map_err(|error| format!("启动自动风扇线程失败: {error}"))?;
     *service = Some(FanService {
         running,
+        driver,
         config: shared_config,
         manual_speed,
         last_error,

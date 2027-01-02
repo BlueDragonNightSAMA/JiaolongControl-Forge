@@ -33,7 +33,7 @@ Copy-Item -LiteralPath $exe -Destination (Join-Path $Output "JiaoLongControl-For
 
 $assetsOut = Join-Path $Output "assets"
 New-Item -ItemType Directory -Path $assetsOut | Out-Null
-foreach ($assetName in @("logo_icon.png", "logo.ico", "bg_minimal.jpg", "bg_watermark.jpg", "author_upstream.jpg")) {
+foreach ($assetName in @("logo_icon.png", "logo.ico", "bg_minimal.jpg", "bg_watermark.jpg", "author_upstream.jpg", "author_battery.jpg")) {
     $src = Join-Path $rustProject "assets\$assetName"
     if (Test-Path -LiteralPath $src) {
         Copy-Item -LiteralPath $src -Destination $assetsOut

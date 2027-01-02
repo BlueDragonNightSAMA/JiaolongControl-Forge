@@ -72,6 +72,7 @@ const LOGO_ICO_BYTES: &[u8] = include_bytes!("../../assets/logo.ico");
 const BG_MINIMAL_BYTES: &[u8] = include_bytes!("../../assets/bg_minimal.jpg");
 const BG_WATERMARK_BYTES: &[u8] = include_bytes!("../../assets/bg_watermark.jpg");
 const UPSTREAM_AVATAR_BYTES: &[u8] = include_bytes!("../../assets/author_upstream.jpg");
+const BATTERY_AUTHOR_AVATAR_BYTES: &[u8] = include_bytes!("../../assets/author_battery.jpg");
 
 pub(crate) fn assets_dir() -> PathBuf {
     let base = std::env::current_exe()
@@ -93,6 +94,7 @@ pub(crate) fn ensure_brand_assets() {
         ("bg_minimal.jpg", BG_MINIMAL_BYTES),
         ("bg_watermark.jpg", BG_WATERMARK_BYTES),
         ("author_upstream.jpg", UPSTREAM_AVATAR_BYTES),
+        ("author_battery.jpg", BATTERY_AUTHOR_AVATAR_BYTES),
     ] {
         let path = dir.join(name);
         let needs_write = fs::metadata(&path)
@@ -112,6 +114,10 @@ pub(super) fn logo_icon_path() -> PathBuf {
 
 pub(super) fn upstream_avatar_path() -> PathBuf {
     assets_dir().join("author_upstream.jpg")
+}
+
+pub(super) fn battery_author_avatar_path() -> PathBuf {
+    assets_dir().join("author_battery.jpg")
 }
 
 pub(super) fn preset_by_key(key: &str) -> &'static ThemePreset {

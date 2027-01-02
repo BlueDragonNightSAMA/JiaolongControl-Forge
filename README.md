@@ -40,6 +40,7 @@
 - **CPU / GPU**：四档功耗与频率、混合 / 独显直连、NVAPI 偏移、开机自启应用
 - **Ryzen SMU**：Curve Optimizer（`−100` 至 `+100`）、15 项限制参数、键盘直输与独立开机应用
 - **外设与界面**：RGB 键盘灯效、Logo 灯与锁定同步、媒体进度悬浮 OSD、深色主题与矢量 Logo
+- **可选功能**：电池电量阈值控制（实验性，BM5235 / 蛟龙 16 PRO 2023，默认关闭）
 
 ## 构建
 
@@ -52,5 +53,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\发布-Rust-GPUI.ps1" -Ve
 
 - **Azurmardraco奈特萨玛**（Forge 重构）：[GitHub](https://github.com/BlueDragonNightSAMA) · [Bilibili](https://space.bilibili.com/168162766) · [QQ 群](https://qm.qq.com/q/4ase4LoAJi)
 - **GaoXanSheng（高旭生）**（原作者）：[GitHub](https://github.com/GaoXanSheng) · [原仓库](https://github.com/GaoXanSheng/JiaolongControl) · [QQ 群](https://qm.qq.com/q/4ase4LoAJi)
+- **哦啵啵啵oo**（蛟龙16Pro电池电量阀值控制作者）：[GitHub](https://github.com/Zcodeoooo) · [原仓库](https://github.com/Zcodeoooo/JiaoLong16Pro-Battery-threshold) · [Bilibili](https://space.bilibili.com/129467893)
 
 [MIT](LICENSE.md) · 非官方工具，与机械革命 / 清华同方无关联。

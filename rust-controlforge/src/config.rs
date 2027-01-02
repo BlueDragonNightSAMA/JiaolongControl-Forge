@@ -15,7 +15,28 @@ pub struct AppConfig {
     pub smu: SmuConfig,
     pub osd: OsdConfig,
     pub startup: StartupConfig,
+    pub battery: BatteryConfig,
     pub debug_logging: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BatteryConfig {
+    pub enabled: bool,
+    pub start_percent: u8,
+    pub stop_percent: u8,
+    pub allow_initial_discharge: bool,
+}
+
+impl Default for BatteryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_percent: 60,
+            stop_percent: 80,
+            allow_initial_discharge: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,6 +396,7 @@ impl Default for AppConfig {
             smu: SmuConfig::default(),
             osd: OsdConfig::default(),
             startup: StartupConfig::default(),
+            battery: BatteryConfig::default(),
             debug_logging: false,
         }
     }

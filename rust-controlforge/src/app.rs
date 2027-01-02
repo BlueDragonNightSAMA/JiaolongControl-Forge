@@ -29,6 +29,10 @@ const AUTHOR_BILIBILI_URL: &str = "https://space.bilibili.com/168162766";
 const COMMUNITY_QQ_GROUP_URL: &str = "https://qm.qq.com/q/4ase4LoAJi";
 const PAWNIO_DOWNLOAD_URL: &str = "https://pawnio.eu/";
 const UPSTREAM_AUTHOR_GITHUB_URL: &str = "https://github.com/GaoXanSheng";
+const BATTERY_AUTHOR_GITHUB_URL: &str = "https://github.com/Zcodeoooo";
+const BATTERY_AUTHOR_REPO_URL: &str =
+    "https://github.com/Zcodeoooo/JiaoLong16Pro-Battery-threshold";
+const BATTERY_AUTHOR_BILIBILI_URL: &str = "https://space.bilibili.com/129467893";
 
 #[derive(Clone)]
 struct SpecialNotification {
@@ -49,6 +53,7 @@ enum Page {
     Fan,
     Keyboard,
     Osd,
+    Battery,
     General,
     Settings,
     Appearance,
@@ -750,6 +755,11 @@ pub struct ControlForgeApp {
     fan_node_editor: Option<FanNodeEditor>,
     smu_input: Option<SmuNumberEditor>,
     smu_core_count: usize,
+    battery_os_status: Option<crate::modules::battery_threshold::WindowsBatteryStatus>,
+    battery_ec_snapshot: Option<crate::modules::battery_threshold::BatteryEcSnapshot>,
+    battery_power_flag: Option<crate::modules::battery_threshold::PowerFlagSnapshot>,
+    battery_busy: bool,
+    battery_message: String,
 }
 
 impl Drop for ControlForgeApp {
@@ -854,6 +864,11 @@ impl ControlForgeApp {
             fan_node_editor: None,
             smu_input: None,
             smu_core_count: crate::modules::ryzen_smu::detect_core_count(),
+            battery_os_status: None,
+            battery_ec_snapshot: None,
+            battery_power_flag: None,
+            battery_busy: false,
+            battery_message: "默认不会在启动时加载 EC 驱动或写入阈值。".into(),
         };
         app.cpu_draft = app.config.cpu.clone();
         if app.config.smu.curve_optimizer_per_core.len() < app.smu_core_count {
@@ -1192,6 +1207,10 @@ impl ControlForgeApp {
         }
         if page == Page::General {
             self.refresh_lock_states(cx);
+        }
+        if page == Page::Battery && self.config.battery.enabled {
+            self.battery_os_status =
+                crate::modules::battery_threshold::windows_status().ok();
         }
         if page == Page::Osd {
             self.refresh_osd_volume(cx);
@@ -4689,6 +4708,492 @@ impl ControlForgeApp {
             )
     }
 
+    fn battery_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.page_title(
+                "电池阈值",
+                "BM5235 / MRID6 原生充电阈值与关机标志控制（实验性）。",
+            ))
+            .child(self.battery_threshold_card(available, cx))
+    }
+
+    fn battery_threshold_card(&self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let b = &self.config.battery;
+        let os_summary = self
+            .battery_os_status
+            .map(|s| {
+                let soc = s
+                    .soc_percent
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "—".into());
+                let ac = match s.ac_online {
+                    Some(true) => "已接电源",
+                    Some(false) => "电池供电",
+                    None => "未知",
+                };
+                let chg = match s.charging {
+                    Some(true) => "充电中",
+                    Some(false) => "未充电",
+                    None => "未知",
+                };
+                format!("系统状态：{soc} · {ac} · {chg}")
+            })
+            .unwrap_or_else(|| "系统状态：点击刷新电量读取（不加载 EC 驱动）".into());
+        let ec_summary = self.battery_ec_snapshot.as_ref().map(|ec| {
+            let flow = if ec.charging {
+                "充电中"
+            } else if ec.discharging {
+                "放电中"
+            } else {
+                "未充放"
+            };
+            format!(
+                "EC {} · {} · {} · 电量 {}% · 生效阈值 {}/{}% · 邮箱 {:02X}/{:02X}",
+                ec.version_text(),
+                ec.mode_label(),
+                flow,
+                ec.soc_percent,
+                ec.native_low,
+                ec.native_high,
+                ec.mailbox_command,
+                ec.mailbox_result
+            )
+        });
+        let flag_summary = self.battery_power_flag.as_ref().map(|f| {
+            let ver_note = if f.is_verified_version() {
+                "已核对版本"
+            } else {
+                "未核对版本，谨慎写入"
+            };
+            format!(
+                "0x83C1 = 0x{:02X} · bit 4 = {}（EC {}，{}）",
+                f.raw_byte,
+                u8::from(f.bit4),
+                f.version_text(),
+                ver_note
+            )
+        });
+        let mut card = self
+            .panel()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(self.heading("电池电量阈值"))
+                    .child(self.caption("可选功能，默认关闭")),
+            )
+            .child(self.config_toggle(
+                "battery-optional-enabled",
+                "电池电量阈值控制（实验性 · 蛟龙 16 PRO 2023 / BM5235）",
+                b.enabled,
+                "battery.enabled",
+                cx,
+            ));
+        if !b.enabled {
+            return card.child(self.caption(
+                "启用后可手动控制 0x62/0x66 原生充电阈值与 0x83C1 bit 4 关机标志；感谢 哦啵啵啵oo 授权集成。",
+            ));
+        }
+        let start = b.start_percent;
+        let stop = b.stop_percent;
+        let allow_discharge = b.allow_initial_discharge;
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(self.caption(os_summary))
+                    .child(self.step_button(
+                        "battery-refresh-os",
+                        "刷新电量",
+                        |this, cx| {
+                            this.battery_os_status =
+                                crate::modules::battery_threshold::windows_status().ok();
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(if available >= 650. { 2 } else { 1 })
+                    .gap_2()
+                    .child(
+                        self.cell()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child("开始充电阈值"))
+                            .child(format!("{start}%"))
+                            .child(self.step_button(
+                                "battery-start-dec",
+                                "-5%",
+                                |this, cx| this.adjust_battery_threshold(true, -5, cx),
+                                cx,
+                            ))
+                            .child(self.step_button(
+                                "battery-start-inc",
+                                "+5%",
+                                |this, cx| this.adjust_battery_threshold(true, 5, cx),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        self.cell()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child("停止充电阈值"))
+                            .child(format!("{stop}%"))
+                            .child(self.step_button(
+                                "battery-stop-dec",
+                                "-5%",
+                                |this, cx| this.adjust_battery_threshold(false, -5, cx),
+                                cx,
+                            ))
+                            .child(self.step_button(
+                                "battery-stop-inc",
+                                "+5%",
+                                |this, cx| this.adjust_battery_threshold(false, 5, cx),
+                                cx,
+                            )),
+                    ),
+            )
+            .child(self.config_toggle(
+                "battery-allow-discharge",
+                "允许高电量初始化放电（电量高于停止阈值时可能放电）",
+                allow_discharge,
+                "battery.allow_initial_discharge",
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("battery-read-ec")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .cursor_pointer()
+                            .when(self.battery_busy, |d| d.opacity(0.5))
+                            .hover(|d| d.bg(self.tinted()))
+                            .on_click(cx.listener(|this, _, _, cx| this.battery_read_ec(cx)))
+                            .child("读取 EC 状态"),
+                    )
+                    .child(
+                        div()
+                            .id("battery-enable-threshold")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .bg(self.accent_color())
+                            .text_color(self.on_accent())
+                            .cursor_pointer()
+                            .when(self.battery_busy, |d| d.opacity(0.5))
+                            .hover(|d| d.opacity(0.88))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.battery_enable_threshold(cx)),
+                            )
+                            .child("启用充电阈值"),
+                    )
+                    .child(
+                        div()
+                            .id("battery-disable-threshold")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .cursor_pointer()
+                            .when(self.battery_busy, |d| d.opacity(0.5))
+                            .hover(|d| d.bg(self.tinted()))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.battery_disable_threshold(cx)),
+                            )
+                            .child("恢复默认充电"),
+                    ),
+            )
+            .when_some(ec_summary, |d, line| d.child(self.caption(line)))
+            .child(self.caption(self.battery_message.clone()))
+            .child(
+                self.cell()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child("EC 关机标志（0x83C1 bit 4）")
+                            .child(self.caption(flag_summary.unwrap_or_else(|| {
+                                "使用原生 F0/04（置 0）与 F0/03（置 1），不整字节写入。".into()
+                            }))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(self.step_button(
+                                "battery-flag-read",
+                                "读取",
+                                |this, cx| this.battery_flag_read(cx),
+                                cx,
+                            ))
+                            .child(self.step_button(
+                                "battery-flag-0",
+                                "设为 0",
+                                |this, cx| this.battery_flag_set(false, cx),
+                                cx,
+                            ))
+                            .child(self.step_button(
+                                "battery-flag-1",
+                                "设为 1",
+                                |this, cx| this.battery_flag_set(true, cx),
+                                cx,
+                            )),
+                    ),
+            )
+            .child(self.caption(
+                "注意：仅适配 BM5235 / MRID6（实验性）；需要管理员权限。不会在启动时自动加载 EC 驱动或自动写入，失败不会自动重试。",
+            ));
+        card
+    }
+
+    fn adjust_battery_threshold(&mut self, is_start: bool, delta: i16, cx: &mut Context<Self>) {
+        if is_start {
+            let max_start = self.config.battery.stop_percent.saturating_sub(1).max(1);
+            let next = (self.config.battery.start_percent as i16 + delta)
+                .clamp(1, i16::from(max_start)) as u8;
+            self.config.battery.start_percent = next;
+        } else {
+            let min_stop = self.config.battery.start_percent.saturating_add(1).min(100);
+            let next = (self.config.battery.stop_percent as i16 + delta)
+                .clamp(i16::from(min_stop), 100) as u8;
+            self.config.battery.stop_percent = next;
+        }
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    fn battery_read_ec(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = "正在读取 EC 电池状态…".into();
+        cx.notify();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let os = crate::modules::battery_threshold::windows_status().ok();
+            let ec = crate::modules::battery_threshold::inspect_ec();
+            let _ = tx.send((os, ec));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((os, ec)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                if os.is_some() {
+                    this.battery_os_status = os;
+                }
+                match ec {
+                    Ok(snap) => {
+                        this.battery_message = format!("已读取 EC 状态：{}", snap.mode_label());
+                        this.battery_ec_snapshot = Some(snap);
+                    }
+                    Err(err) => {
+                        this.battery_message = err.clone();
+                        this.notice = Some(format!("读取电池 EC 失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn battery_enable_threshold(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        let low = self.config.battery.start_percent;
+        let high = self.config.battery.stop_percent;
+        let allow_discharge = self.config.battery.allow_initial_discharge;
+        self.battery_busy = true;
+        self.battery_message = format!("正在启用充电阈值 {low}% / {high}%…");
+        cx.notify();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let res =
+                crate::modules::battery_threshold::enable_native(low, high, allow_discharge);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                this.battery_os_status =
+                    crate::modules::battery_threshold::windows_status().ok();
+                match res {
+                    Ok(snap) => {
+                        let msg = if snap.configuration_reused {
+                            format!("已复用生效中的充电阈值 {low}% / {high}%")
+                        } else {
+                            format!("已提交充电阈值 {low}% / {high}%（{}）", snap.mode_label())
+                        };
+                        this.battery_message = msg.clone();
+                        this.notice = Some(msg);
+                        this.battery_ec_snapshot = Some(snap);
+                    }
+                    Err(err) => {
+                        this.battery_message = err.clone();
+                        this.notice = Some(format!("启用充电阈值失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn battery_disable_threshold(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = "正在恢复默认充电…".into();
+        cx.notify();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::modules::battery_threshold::disable_native());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                this.battery_os_status =
+                    crate::modules::battery_threshold::windows_status().ok();
+                match res {
+                    Ok(snap) => {
+                        let msg = "已恢复默认充电策略".to_owned();
+                        this.battery_message = msg.clone();
+                        this.notice = Some(msg);
+                        this.battery_ec_snapshot = Some(snap);
+                    }
+                    Err(err) => {
+                        this.battery_message = err.clone();
+                        this.notice = Some(format!("恢复默认充电失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn battery_flag_read(&mut self, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = "正在读取 0x83C1 关机标志…".into();
+        cx.notify();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::modules::battery_threshold::read_power_flag());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match res {
+                    Ok(flag) => {
+                        this.battery_message = format!(
+                            "已读取 0x83C1 = 0x{:02X}（bit 4 = {}）",
+                            flag.raw_byte,
+                            u8::from(flag.bit4)
+                        );
+                        this.battery_power_flag = Some(flag);
+                    }
+                    Err(err) => {
+                        this.battery_message = err.clone();
+                        this.notice = Some(format!("读取关机标志失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn battery_flag_set(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.battery_busy {
+            return;
+        }
+        self.battery_busy = true;
+        self.battery_message = format!("正在将 0x83C1 bit 4 设为 {}…", u8::from(value));
+        cx.notify();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::modules::battery_threshold::set_power_flag_bit4(value));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.battery_busy = false;
+                match res {
+                    Ok(flag) => {
+                        let msg = format!(
+                            "0x83C1 bit 4 已确认设为 {}（字节 0x{:02X}）",
+                            u8::from(flag.bit4),
+                            flag.raw_byte
+                        );
+                        this.battery_message = msg.clone();
+                        this.notice = Some(msg);
+                        this.battery_power_flag = Some(flag);
+                    }
+                    Err(err) => {
+                        this.battery_message = err.clone();
+                        this.notice = Some(format!("设置关机标志失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn toggle_config_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
         if field == "startup.auto_start" {
             let enabled = !self.config.startup.auto_start;
@@ -4769,6 +5274,17 @@ impl ControlForgeApp {
             "startup.gpu_use_advanced_offsets" => {
                 self.config.startup.gpu_use_advanced_offsets =
                     !self.config.startup.gpu_use_advanced_offsets
+            }
+            "battery.enabled" => {
+                self.config.battery.enabled = !self.config.battery.enabled;
+                if self.config.battery.enabled {
+                    self.battery_os_status =
+                        crate::modules::battery_threshold::windows_status().ok();
+                }
+            }
+            "battery.allow_initial_discharge" => {
+                self.config.battery.allow_initial_discharge =
+                    !self.config.battery.allow_initial_discharge;
             }
             _ => return,
         }
@@ -5514,7 +6030,7 @@ impl ControlForgeApp {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.page_title("外观", "内置 JiaoLong FORGE 品牌主题预设，支持自定义背景图片或 GIF。官方 Logo 不可替换。"))
+            .child(self.page_title("外观", "内置 JiaoLong FORGE 品牌主题预设，支持自定义背景图片或 GIF。"))
             .child(
                 self.panel()
                     .child(
@@ -5712,7 +6228,9 @@ impl ControlForgeApp {
 
     fn background_layer(&self) -> gpui::AnyElement {
         if let Some(path) = self.effective_background_path() {
+            let id = SharedString::from(format!("app-bg-{}", path.display()));
             return img(path)
+                .id(id)
                 .size_full()
                 .object_fit(ObjectFit::Cover)
                 .opacity(self.config.appearance.background_opacity)
@@ -5878,6 +6396,7 @@ impl Render for ControlForgeApp {
             Page::Fan => self.fan_page(available, cx).into_any_element(),
             Page::Keyboard => self.keyboard_page(available, cx).into_any_element(),
             Page::Osd => self.osd_page(available, cx).into_any_element(),
+            Page::Battery => self.battery_page(available, cx).into_any_element(),
             Page::General => self.general_page(available, cx).into_any_element(),
             Page::Settings => self.settings_page(available, cx).into_any_element(),
             Page::Appearance => self.appearance_page(available, cx).into_any_element(),
@@ -5890,7 +6409,7 @@ impl Render for ControlForgeApp {
             .relative()
             .font(ui_font())
             .text_sm()
-            .when(!self.has_background_image(), |d| d.bg(self.background_color()))
+            .bg(self.background_color())
             .text_color(self.text_color())
             .child(div().absolute().inset_0().child(self.background_layer()))
             .child(self.title_bar(window, cx))

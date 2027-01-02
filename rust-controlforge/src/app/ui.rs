@@ -21,6 +21,7 @@ pub(super) enum Icon {
     Fan,
     Keys,
     Display,
+    Battery,
     Controls,
     Settings,
     Bolt,
@@ -53,6 +54,7 @@ pub(super) fn icon(kind: Icon, size: f32, color: Rgba) -> impl IntoElement {
         Fan=>"M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0M12 10C8 2 13 1 17 4L14 10M14 12C22 8 23 13 20 17L14 14M12 14C16 22 11 23 7 20L10 14M10 12C2 16 1 11 4 7L10 10",
         Keys=>"M2 5H22V19H2ZM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15H16",
         Display=>"M2 4H22V17H2ZM12 17V21M8 21H16M5 13 9 9 12 12 16 8 19 11",
+        Battery=>"M2 7H19V17H2ZM19 10H22V14H19ZM6 10V14M10 10V14",
         Controls=>"M3 7H6M10 7H21M3 17H14M18 17H21M10 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0M18 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0",
         Settings=>"M12 2 21 7V17L12 22 3 17V7ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0",
         Bolt=>"M14 2 4 14H11L10 22 20 10H13Z",
@@ -265,6 +267,7 @@ impl ControlForgeApp {
             (Page::Fan, Icon::Fan, "风扇"),
             (Page::Keyboard, Icon::Keys, "键盘"),
             (Page::Osd, Icon::Display, "OSD"),
+            (Page::Battery, Icon::Battery, "电池阈值"),
             (Page::General, Icon::Controls, "常规设置"),
             (Page::Appearance, Icon::Color, "外观"),
         ];
@@ -276,6 +279,7 @@ impl ControlForgeApp {
                     Page::Gpu => "GPU",
                     Page::RyzenSmu => "SMU",
                     Page::FanCurve => "曲线",
+                    Page::Battery => "电池",
                     Page::General => "常规",
                     _ => title,
                 }
