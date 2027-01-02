@@ -5995,10 +5995,12 @@ impl ControlForgeApp {
         let mut pack_block = div().flex().flex_col().gap_1().min_w_0().child(pack_row);
         if self.theme_menu_open {
             let menu = if theme_packs.is_empty() {
-                self.cell().child(self.caption(format!(
-                    "未找到主题包：在 {} 下新建 <id>/theme.json 后点击刷新。",
-                    theme::themes_dir_display()
-                )))
+                self.cell()
+                    .id("appearance-theme-pack-empty")
+                    .child(self.caption(format!(
+                        "未找到主题包：在 {} 下新建 <id>/theme.json 后点击刷新。",
+                        theme::themes_dir_display()
+                    )))
             } else {
                 div()
                     .rounded(px(12.))
