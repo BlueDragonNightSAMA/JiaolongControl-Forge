@@ -476,11 +476,14 @@ impl ControlForgeApp {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
+                                    .min_h_0()
                                     .overflow_y_scroll()
                                     .children(quick_buttons),
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_col()
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
