@@ -1253,6 +1253,21 @@ impl ControlForgeApp {
         let allow_discharge = self.battery_allow_initial_discharge;
         let status_body = match status {
             Some(value) => {
+                let ac_text = if value.ac {
+                    "已接电源"
+                } else {
+                    "未接电源"
+                };
+                let battery_text = match value.os_soc {
+                    Some(os_soc) if os_soc != value.soc => {
+                        format!("EC {}% · 系统 {}% · {}", value.soc, os_soc, ac_text)
+                    }
+                    Some(_) => format!("{}% · 系统电量计一致 · {}", value.soc, ac_text),
+                    None => format!("EC {}% · 系统读数未知 · {}", value.soc, ac_text),
+                };
+                let soc_divergence = value.os_soc.filter(|os_soc| {
+                    (i16::from(value.soc) - i16::from(*os_soc)).abs() > 5
+                });
                 let items = vec![
                     (
                         "EC 版本",
@@ -1266,18 +1281,7 @@ impl ControlForgeApp {
                             }
                         ),
                     ),
-                    (
-                        "电量 / 电源",
-                        format!(
-                            "{}%{}",
-                            value.soc,
-                            if value.ac {
-                                " · 已接电源"
-                            } else {
-                                " · 未接电源"
-                            }
-                        ),
-                    ),
+                    ("电量 / 电源", battery_text),
                     (
                         "充电状态",
                         if value.charging {
@@ -1291,17 +1295,30 @@ impl ControlForgeApp {
                     ("EC 策略", value.mode_text()),
                 ];
                 div()
-                    .grid()
-                    .grid_cols(2)
+                    .flex()
+                    .flex_col()
                     .gap_2()
-                    .children(items.into_iter().map(|(name, value)| {
-                        self.cell()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(self.caption(name))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
-                    }))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_2()
+                            .children(items.into_iter().map(|(name, value)| {
+                                self.cell()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(self.caption(name))
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
+                            })),
+                    )
+                    .when_some(soc_divergence, |d, os_soc| {
+                        let gap = (i16::from(value.soc) - i16::from(os_soc)).abs();
+                        d.child(self.caption(format!(
+                            "提示：EC 电量寄存器 {}% 与系统电量计 {}% 相差 {} 个百分点。电池容量重学习 / 老化或原生阈值把电量维持在上限时，两套百分比口径会不同；写入校验要求电源状态一致且 EC 版本 / 模式 / 邮箱自洽，高电量保护取两者较高值。",
+                            value.soc, os_soc, gap
+                        )))
+                    })
             }
             None => div().child(self.caption(
                 "尚未读取：点击「读取 EC 状态」仅执行 0x92 只读事务，不写入 EC。",

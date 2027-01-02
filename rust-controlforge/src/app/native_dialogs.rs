@@ -8,6 +8,9 @@
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use windows::core::w;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
     use windows::Win32::System::Com::{
@@ -20,12 +23,18 @@ mod windows_impl {
         FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, SetForegroundWindow, SetWindowPos, ShowWindow, GA_ROOT, HWND_NOTOPMOST,
-        HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW,
+        EnumThreadWindows, GetAncestor, GetClassNameW, IsWindowVisible, SetForegroundWindow,
+        SetWindowPos, ShowWindow, GA_ROOT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_SHOW,
     };
 
     /// HRESULT_FROM_WIN32(ERROR_CANCELLED)：用户在系统对话框里点了取消。
     const HRESULT_CANCELLED: i32 = 0x8007_04C7u32 as i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
 
     // 严格的 Win32 x64 结构体布局；单测断言 size_of 与关键字段偏移，
     // 避免类似 GetBLDPortVal 缓冲越界的问题。
@@ -148,15 +157,121 @@ mod windows_impl {
         ]))
     }
 
+    unsafe extern "system" fn find_dialog_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let found = &mut *(lparam.0 as *mut HWND);
+        let mut class = [0u16; 16];
+        let len = GetClassNameW(hwnd, &mut class);
+        if len == 6 && class[..6] == [0x23, 0x33, 0x32, 0x37, 0x37, 0x30] {
+            *found = hwnd;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    /// 实机复现：由 GPUI 主线程之外的工作线程弹出 `IFileOpenDialog` 时，
+    /// 系统会创建出完整的 `#32770` 模态对话框（控件齐全、主窗口被禁用），
+    /// 但窗口从未带上 `WS_VISIBLE`，用户看到的就是“点了按钮没反应”。
+    /// 独立 ctypes 对照实验（同样的 STA + COM 调用序列）无法复现，属于
+    /// 进程环境差异（推断与进程内首次 ShowWindow / 启动显示状态有关）。
+    ///
+    /// 因此 `Show()` 阻塞期间开一个观察线程：轮询对话框线程的顶层窗口，
+    /// 一旦发现 `#32770` 对话框当前不可见，就显式 `ShowWindow(SW_SHOW)`
+    /// 并置前（实测对外部调用立即生效）。对话框本来就可见时不作任何干预。
+    fn reveal_dialog_when_hidden(thread_id: u32, finished: &AtomicBool) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut attempts = 0u32;
+        while Instant::now() < deadline && !finished.load(Ordering::SeqCst) {
+            let mut dialog = HWND(std::ptr::null_mut());
+            unsafe {
+                let _ = EnumThreadWindows(
+                    thread_id,
+                    Some(find_dialog_window),
+                    LPARAM(&mut dialog as *mut HWND as isize),
+                );
+            }
+            if dialog.0.is_null() {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            if unsafe { IsWindowVisible(dialog).as_bool() } {
+                return;
+            }
+            if attempts == 0 {
+                crate::modules::diag::log_line(
+                    "dialog",
+                    &format!(
+                        "文件对话框已创建但不可见（hwnd=0x{:X}，线程 {thread_id}），主动显示",
+                        dialog.0 as usize
+                    ),
+                );
+            }
+            unsafe {
+                let _ = ShowWindow(dialog, SW_SHOW);
+                if !IsWindowVisible(dialog).as_bool() {
+                    let _ = SetWindowPos(
+                        dialog,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                    let _ = SetWindowPos(
+                        dialog,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                    let _ = ShowWindow(dialog, SW_SHOW);
+                }
+                if IsWindowVisible(dialog).as_bool() {
+                    let _ = SetForegroundWindow(dialog);
+                    crate::modules::diag::log_line(
+                        "dialog",
+                        &format!("文件对话框已强制显示（第 {} 次尝试）", attempts + 1),
+                    );
+                    return;
+                }
+            }
+            attempts += 1;
+            if attempts >= 200 {
+                crate::modules::diag::log_line(
+                    "dialog",
+                    "文件对话框在约 3 秒内仍不可见，停止强制显示尝试",
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
     /// 通过 Shell `IFileOpenDialog` 选择背景图。
     ///
     /// 不再使用 ComDlg32 `GetOpenFileNameW` + Explorer 钩子：在 GPUI 主线程之外的
     /// 工作线程里，该组合在本机实测会创建出始终不可见的 `#32770` 模态窗口
     /// （控件齐全但永远没有 WS_VISIBLE），用户表现为点击按钮毫无反应。
-    /// Common Item Dialog 是 Vista+ 官方推荐路径，在当前进程模型下能正常显示
-    /// 并置于所有者窗口之前。
+    /// Common Item Dialog 是 Vista+ 官方推荐路径，但本机实测在 GPUI 工作线程
+    /// 里同样会创建出不可见对话框，因此另开观察线程主动显示（见
+    /// [`reveal_dialog_when_hidden`]）。
     pub(crate) fn pick_image_path(owner: isize) -> Result<Option<String>, String> {
         let _apartment = ComApartment::enter();
+        let dialog_thread = unsafe { GetCurrentThreadId() };
+        let finished = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let finished = Arc::clone(&finished);
+            std::thread::spawn(move || reveal_dialog_when_hidden(dialog_thread, &finished))
+        };
+        let result = pick_image_path_inner(owner);
+        finished.store(true, Ordering::SeqCst);
+        let _ = watcher.join();
+        result
+    }
+
+    fn pick_image_path_inner(owner: isize) -> Result<Option<String>, String> {
         unsafe {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
