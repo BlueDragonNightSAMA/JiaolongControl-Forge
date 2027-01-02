@@ -6792,8 +6792,10 @@ impl Render for ControlForgeApp {
                                             .child(
                                                 div()
                                                     .relative()
-                                                    .top(px(page_shift))
-                                                    .opacity(page_alpha)
+                                                    .when(page_alpha < 0.999, |d| {
+                                                        d.top(px(page_shift))
+                                                            .opacity(page_alpha)
+                                                    })
                                                     .w_full()
                                                     .min_w_0()
                                                     .max_w(px(if self.page == Page::Dashboard {
@@ -6810,12 +6812,15 @@ impl Render for ControlForgeApp {
             .when_some(self.fan_node_editor.clone(), |d, editor| {
                 d.child(
                     div()
-                        .opacity(modal_alpha)
+                        .when(modal_alpha < 0.999, |d| d.opacity(modal_alpha))
                         .child(self.fan_node_editor_modal(&editor, cx)),
                 )
             })
             .when(self.file_picker.is_some(), |d| {
-                d.child(self.picker_modal(cx).opacity(modal_alpha))
+                d.child(
+                    self.picker_modal(cx)
+                        .when(modal_alpha < 0.999, |d| d.opacity(modal_alpha)),
+                )
             })
             .when_some(
                 self.notification_toast
