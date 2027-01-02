@@ -414,6 +414,69 @@ impl Default for CpuConfig {
     }
 }
 
+/// 窗口背景材质（Windows 11 22H2 / build 22621+ 才真正生效，其余系统回退纯色）。
+///
+/// 序列化名：`mica` / `mica_alt` / `acrylic` / `solid`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropMaterial {
+    /// 云母（DWMSBT_MAINWINDOW）：桌面壁纸的柔化采样。
+    #[default]
+    Mica,
+    /// 云母 Alt（DWMSBT_TABBEDWINDOW）：更明显的壁纸色差。
+    MicaAlt,
+    /// 亚克力（DWMSBT_TRANSIENTWINDOW）：桌面与后方窗口一起模糊。
+    Acrylic,
+    /// 纯色：不启用系统材质。
+    Solid,
+}
+
+impl BackdropMaterial {
+    pub const ALL: [Self; 4] = [Self::Mica, Self::MicaAlt, Self::Acrylic, Self::Solid];
+
+    /// 下拉选项显示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mica => "Mica",
+            Self::MicaAlt => "Mica Alt",
+            Self::Acrylic => "亚克力（半透明）",
+            Self::Solid => "纯色",
+        }
+    }
+
+    pub fn translucent(self) -> bool {
+        self != Self::Solid
+    }
+}
+
+/// 背景色调：给侧边栏与顶栏着色（叠加在主题原色之上）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTint {
+    /// 默认：沿用主题自身的侧栏 / 顶栏配色。
+    #[default]
+    Default,
+    /// 强调色：按当前强调色着色。
+    Accent,
+    /// 面板色：按卡片面板色着色。
+    Panel,
+    /// 纯白：浅色主题下使用纯白侧栏 / 顶栏（深色主题不适用，回退默认）。
+    White,
+}
+
+impl BackgroundTint {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Accent, Self::Panel, Self::White];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "默认",
+            Self::Accent => "强调色",
+            Self::Panel => "面板色",
+            Self::White => "纯白",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
@@ -432,9 +495,15 @@ pub struct AppearanceConfig {
     pub preset: String,
     pub ui_scale: u8,
     pub theme: String,
-    /// Windows 11 Mica 云母背景（需重启生效，纯 GPUI 原生能力，无额外依赖）。
+    /// Windows 11 Mica 云母背景（旧字段，保留读写兼容；新配置请使用 `backdrop_material`）。
     #[serde(default)]
     pub mica_backdrop: bool,
+    /// 背景材质：`mica` / `mica_alt` / `acrylic` / `solid`；缺省时由旧字段 `mica_backdrop` 推导。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_material: Option<BackdropMaterial>,
+    /// 背景色调：侧边栏与顶栏的着色方式。
+    #[serde(default)]
+    pub background_tint: BackgroundTint,
     #[serde(default)]
     pub sidebar_collapsed: bool,
     /// 主页 Hero 区图标 chip 配色（空串 = 使用默认派生色）。
@@ -499,6 +568,8 @@ impl Default for AppearanceConfig {
             ui_scale: 100,
             theme: "dark".into(),
             mica_backdrop: true,
+            backdrop_material: None,
+            background_tint: BackgroundTint::Default,
             sidebar_collapsed: false,
             hero_cpu_color: String::new(),
             hero_gpu_color: String::new(),
@@ -507,6 +578,23 @@ impl Default for AppearanceConfig {
             window_width: 1180,
             window_height: 760,
         }
+    }
+}
+
+impl AppearanceConfig {
+    /// 当前生效的背景材质：优先新字段，旧配置缺失时按 `mica_backdrop` 推导。
+    pub fn material(&self) -> BackdropMaterial {
+        self.backdrop_material.unwrap_or(if self.mica_backdrop {
+            BackdropMaterial::Mica
+        } else {
+            BackdropMaterial::Solid
+        })
+    }
+
+    /// 选择背景材质，并同步旧字段 `mica_backdrop`（旧版本读回时不丢语义）。
+    pub fn set_material(&mut self, material: BackdropMaterial) {
+        self.backdrop_material = Some(material);
+        self.mica_backdrop = material.translucent();
     }
 }
 

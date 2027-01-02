@@ -1222,6 +1222,89 @@ impl ControlForgeApp {
                             .child("QQ 群"),
                     ),
             );
+        // 电池阈值原作者致谢卡片（合并自上游 v0.2.3）。
+        let battery_author_card = self
+            .panel()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        img(brand::battery_author_avatar_path())
+                            .w(px(46.))
+                            .h(px(46.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(self.border_color())
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(self.heading("哦啵啵啵oo"))
+                            .child(self.caption("蛟龙 16 Pro 电池电量阈值控制作者")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("settings-open-bilibili-battery")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .bg(self.accent_color())
+                            .text_color(self.on_accent())
+                            .cursor_pointer()
+                            .hover(|d| d.opacity(0.88))
+                            .on_click(
+                                cx.listener(|_, _, _, _| open_url(BATTERY_AUTHOR_BILIBILI_URL)),
+                            )
+                            .child("哔哩哔哩空间"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-open-github-battery")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .cursor_pointer()
+                            .hover(|d| d.bg(self.tinted()))
+                            .on_click(
+                                cx.listener(|_, _, _, _| open_url(BATTERY_AUTHOR_GITHUB_URL)),
+                            )
+                            .child("GitHub 主页"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-open-repo-battery")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .cursor_pointer()
+                            .hover(|d| d.bg(self.tinted()))
+                            .on_click(cx.listener(|_, _, _, _| open_url(BATTERY_AUTHOR_REPO_URL)))
+                            .child("原项目仓库"),
+                    ),
+            );
         let body = match self.sections.current(Page::Settings) {
             Some(Startup) => self
                 .section_stack()
@@ -1378,5 +1461,6 @@ impl ControlForgeApp {
             .child(update_card)
             .child(author_card)
             .child(upstream_author_card)
+            .child(battery_author_card)
     }
 }

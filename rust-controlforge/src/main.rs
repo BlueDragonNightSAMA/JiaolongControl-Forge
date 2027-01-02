@@ -56,7 +56,16 @@ fn main() {
         let mode_override = force_extreme.then_some(true);
         let is_extreme =
             force_extreme || saved_config.performance_mode == config::PerformanceMode::Extreme;
+        let material = appearance.material();
         let boot_minimized = boot_mode && (saved_config.startup.boot_minimized || is_extreme);
+        let window_background = match material {
+            config::BackdropMaterial::Mica => WindowBackgroundAppearance::MicaBackdrop,
+            config::BackdropMaterial::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
+            // 亚克力与纯色都先用 Opaque 创建，首帧渲染时再由 app::backdrop 统一应用。
+            config::BackdropMaterial::Acrylic | config::BackdropMaterial::Solid => {
+                WindowBackgroundAppearance::Opaque
+            }
+        };
 
         cx.open_window(
             WindowOptions {
@@ -67,11 +76,7 @@ fn main() {
                 is_resizable: true,
                 is_minimizable: true,
                 window_min_size: Some(Size::new(px(900.0), px(600.0))),
-                window_background: if appearance.mica_backdrop {
-                    WindowBackgroundAppearance::MicaBackdrop
-                } else {
-                    WindowBackgroundAppearance::Opaque
-                },
+                window_background,
                 inactive_frame_interval: Some(Duration::from_millis(if is_extreme {
                     500
                 } else {

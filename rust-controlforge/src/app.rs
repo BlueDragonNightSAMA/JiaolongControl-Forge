@@ -1,3 +1,4 @@
+mod backdrop;
 mod brand;
 mod limits;
 mod logo_vector;
@@ -7,7 +8,9 @@ mod sections;
 mod theme;
 mod ui;
 use osd::{OsdInteraction, OsdOverlay};
-use crate::config::{AppConfig, CpuConfig, CpuProfile, FanPoint, PerformanceMode};
+use crate::config::{
+    AppConfig, BackdropMaterial, BackgroundTint, CpuConfig, CpuProfile, FanPoint, PerformanceMode,
+};
 use crate::modules::system_info::{
     query_overview, SystemOverview, TelemetrySampler, TelemetrySnapshot,
 };
@@ -33,6 +36,11 @@ const AUTHOR_BILIBILI_URL: &str = "https://space.bilibili.com/168162766";
 const COMMUNITY_QQ_GROUP_URL: &str = "https://qm.qq.com/q/4ase4LoAJi";
 const PAWNIO_DOWNLOAD_URL: &str = "https://pawnio.eu/";
 const UPSTREAM_AUTHOR_GITHUB_URL: &str = "https://github.com/GaoXanSheng";
+// 电池阈值原作者（合并自上游 v0.2.3 的致谢卡片）。
+const BATTERY_AUTHOR_GITHUB_URL: &str = "https://github.com/Zcodeoooo";
+const BATTERY_AUTHOR_REPO_URL: &str =
+    "https://github.com/Zcodeoooo/JiaoLong16Pro-Battery-threshold";
+const BATTERY_AUTHOR_BILIBILI_URL: &str = "https://space.bilibili.com/129467893";
 
 #[derive(Clone)]
 struct SpecialNotification {
@@ -176,6 +184,11 @@ pub struct ControlForgeApp {
     /// 本次录制是否为「追加绑定」模式（同一功能可绑多个组合键）。
     hotkey_capture_append: bool,
     theme_menu_open: bool,
+    /// 外观页「背景质感」「背景色调」下拉是否展开（互斥）。
+    material_menu_open: bool,
+    tint_menu_open: bool,
+    /// 上次应用到窗口的（实际材质, 深色），用于在渲染时检测变化并即时切换。
+    applied_backdrop: Option<(BackdropMaterial, bool)>,
     gpu_device_info: Option<String>,
     gpu_devices: Vec<String>,
     gpu_devices_loading: bool,
@@ -334,6 +347,9 @@ impl ControlForgeApp {
             hotkey_capture: None,
             hotkey_capture_append: false,
             theme_menu_open: false,
+            material_menu_open: false,
+            tint_menu_open: false,
+            applied_backdrop: None,
             gpu_device_info: None,
             gpu_devices: Vec::new(),
             gpu_devices_loading: false,
@@ -4975,7 +4991,8 @@ impl ControlForgeApp {
         appearance.text_color = "#FFFFFF".into();
         appearance.muted_text_color = "#9D9D9D".into();
         appearance.background_opacity = preset.opacity;
-        appearance.mica_backdrop = true;
+        appearance.set_material(BackdropMaterial::Mica);
+        appearance.background_tint = BackgroundTint::Default;
         appearance.background_image = None;
         appearance.hero_image = None;
         self.reset_hero_colors();
@@ -4984,9 +5001,9 @@ impl ControlForgeApp {
         }
         self.save_appearance(cx);
         self.notice = Some(match mode {
-            "system" => "Windows 11 原生风（跟随系统）已应用：随 Windows 深浅色自动切换；Mica 云母需重启生效".into(),
-            "dark" => "Windows 11 原生风深色已应用：深色卡片 + 无壁纸；Mica 云母需重启生效（Win11 22H2+ 可见）".into(),
-            _ => "Windows 11 原生风浅色已应用：浅色卡片 + 无壁纸；Mica 云母需重启生效（Win11 22H2+ 可见）".into(),
+            "system" => "Windows 11 原生风（跟随系统）已应用：随 Windows 深浅色自动切换".into(),
+            "dark" => "Windows 11 原生风深色已应用：深色卡片 + 无壁纸 + Mica 材质".into(),
+            _ => "Windows 11 原生风浅色已应用：浅色卡片 + 无壁纸 + Mica 材质".into(),
         });
         cx.notify();
     }
@@ -5559,6 +5576,42 @@ impl ControlForgeApp {
         self.save_appearance(cx);
     }
 
+    /// 切换「背景质感」：写入配置并立即应用到窗口（渲染时检测到变化会调用 DWM/GPUI）。
+    fn set_backdrop_material(&mut self, material: BackdropMaterial, cx: &mut Context<Self>) {
+        self.material_menu_open = false;
+        self.config.appearance.set_material(material);
+        let effective = self.effective_material();
+        self.notice = Some(if material == BackdropMaterial::Solid {
+            "背景质感已切换为纯色".into()
+        } else if effective == material {
+            format!("背景质感已切换为 {}（即时生效）", material.label())
+        } else {
+            format!(
+                "当前系统低于 Windows 11 22H2，{} 不可用，已回退纯色",
+                material.label()
+            )
+        });
+        if let Err(error) = self.config.save() {
+            self.notice = Some(format!("保存背景质感失败：{error}"));
+        }
+        cx.notify();
+    }
+
+    /// 切换「背景色调」：决定侧边栏与顶栏是否按强调色 / 面板色 / 纯白着色。
+    fn set_background_tint(&mut self, tint: BackgroundTint, cx: &mut Context<Self>) {
+        self.tint_menu_open = false;
+        self.config.appearance.background_tint = tint;
+        self.notice = Some(if tint == BackgroundTint::White && !self.is_light_theme() {
+            "纯白色调仅适用于浅色主题，深色主题下保持默认配色".into()
+        } else {
+            format!("背景色调已切换为 {}", tint.label())
+        });
+        if let Err(error) = self.config.save() {
+            self.notice = Some(format!("保存背景色调失败：{error}"));
+        }
+        cx.notify();
+    }
+
     fn adjust_ui_scale(&mut self, delta: i8, cx: &mut Context<Self>) {
         self.config.appearance.ui_scale =
             (self.config.appearance.ui_scale as i16 + delta as i16).clamp(80, 160) as u8;
@@ -5974,7 +6027,7 @@ impl ControlForgeApp {
             .background_image
             .as_ref()
             .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "无壁纸（纯色 / 云母背景）".to_owned());
+            .unwrap_or_else(|| "无壁纸（纯色 / 系统材质背景）".to_owned());
 
         // 主题行：跟随系统 / 浅色 / 深色 三档分段 + 恢复默认。
         let theme_row = self
@@ -6226,36 +6279,183 @@ impl ControlForgeApp {
                     )),
             );
 
-        let mica_row = self
-            .setting_row(
-                Icon::Display,
-                "Mica 云母背景",
-                "系统级云母模糊背景，重启生效（Windows 11 22H2+ 可见）",
+        // 背景质感（Mica / Mica Alt / 亚克力 / 纯色）与背景色调（侧边栏与顶栏着色）。
+        let material = self.config.appearance.material();
+        let effective_material = self.effective_material();
+        let material_desc = if material == BackdropMaterial::Solid {
+            "侧边栏和顶栏 · 不使用系统材质（纯色底）".to_owned()
+        } else if effective_material == material {
+            format!("侧边栏和顶栏 · {}，切换即时生效", material.label())
+        } else {
+            format!(
+                "侧边栏和顶栏 · 当前系统低于 Windows 11 22H2，{} 不可用，已回退纯色",
+                material.label()
             )
+        };
+        let material_row = self
+            .setting_row(Icon::Display, "背景质感", &material_desc)
             .child(
                 div()
-                    .id("appearance-toggle-mica")
+                    .id("appearance-material-toggle")
                     .flex()
                     .items_center()
                     .gap_2()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(if self.material_menu_open {
+                        self.tinted()
+                    } else {
+                        self.sidebar_color()
+                    })
                     .cursor_pointer()
+                    .hover(|d| d.bg(self.tinted()))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.appearance.mica_backdrop = !this.config.appearance.mica_backdrop;
-                        this.notice = Some(if this.config.appearance.mica_backdrop {
-                            "Mica 云母背景已开启，重启程序后生效（仅 Windows 11 22H2+ 可见）".into()
-                        } else {
-                            "Mica 云母背景已关闭，重启程序后恢复纯色背景".into()
-                        });
-                        let _ = this.config.save();
+                        this.material_menu_open = !this.material_menu_open;
+                        this.tint_menu_open = false;
                         cx.notify();
                     }))
-                    .child(if appearance.mica_backdrop {
-                        "已开启"
-                    } else {
-                        "已关闭"
-                    })
-                    .child(self.switch(appearance.mica_backdrop)),
+                    .child(material.label())
+                    .child(if self.material_menu_open { "▴" } else { "▾" }),
             );
+        let mut material_block =
+            div().flex().flex_col().gap_1().min_w_0().child(material_row);
+        if self.material_menu_open {
+            material_block = material_block.child(
+                div()
+                    .id("appearance-material-menu")
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(self.panel_color())
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .children(
+                        BackdropMaterial::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, option)| {
+                                let selected = material == option;
+                                div()
+                                    .id(("appearance-material-option", index))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(self.tinted()))
+                                    .when(selected, |d| d.bg(self.tinted()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                            .child(option.label()),
+                                    )
+                                    .when(selected, |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(self.accent_color())
+                                                .child("✓"),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_backdrop_material(option, cx)
+                                    }))
+                            }),
+                    ),
+            );
+        }
+
+        let tint = self.config.appearance.background_tint;
+        let tint_desc = match tint {
+            BackgroundTint::Default => "侧边栏和顶栏 · 跟随主题原色",
+            BackgroundTint::Accent => "侧边栏和顶栏 · 按当前强调色着色",
+            BackgroundTint::Panel => "侧边栏和顶栏 · 按卡片面板色着色",
+            BackgroundTint::White if self.is_light_theme() => "侧边栏和顶栏 · 浅色主题纯白",
+            BackgroundTint::White => "侧边栏和顶栏 · 纯白仅适用于浅色主题，当前保持默认",
+        };
+        let tint_row = self
+            .setting_row(Icon::Display, "背景色调", tint_desc)
+            .child(
+                div()
+                    .id("appearance-tint-toggle")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(if self.tint_menu_open {
+                        self.tinted()
+                    } else {
+                        self.sidebar_color()
+                    })
+                    .cursor_pointer()
+                    .hover(|d| d.bg(self.tinted()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tint_menu_open = !this.tint_menu_open;
+                        this.material_menu_open = false;
+                        cx.notify();
+                    }))
+                    .child(tint.label())
+                    .child(if self.tint_menu_open { "▴" } else { "▾" }),
+            );
+        let mut tint_block = div().flex().flex_col().gap_1().min_w_0().child(tint_row);
+        if self.tint_menu_open {
+            tint_block = tint_block.child(
+                div()
+                    .id("appearance-tint-menu")
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(self.panel_color())
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .children(
+                        BackgroundTint::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, option)| {
+                                let selected = tint == option;
+                                div()
+                                    .id(("appearance-tint-option", index))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(self.tinted()))
+                                    .when(selected, |d| d.bg(self.tinted()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                            .child(option.label()),
+                                    )
+                                    .when(selected, |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(self.accent_color())
+                                                .child("✓"),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_background_tint(option, cx)
+                                    }))
+                            }),
+                    ),
+            );
+        }
 
         let bg_row = self
             .setting_row(Icon::Display, "背景图片或 GIF", &image_desc)
@@ -6291,7 +6491,8 @@ impl ControlForgeApp {
             .child(colors_card)
             .child(scale_row)
             .child(opacity_row)
-            .child(mica_row)
+            .child(material_block)
+            .child(tint_block)
             .child(bg_row)
             .when(
                 appearance
@@ -6343,6 +6544,73 @@ impl ControlForgeApp {
         self.effective_background_path().is_some()
     }
 
+    /// 实际生效的窗口背景材质（Windows 11 22H2 以下回退纯色）。
+    fn effective_material(&self) -> BackdropMaterial {
+        backdrop::effective(self.config.appearance.material())
+    }
+
+    fn material_active(&self) -> bool {
+        self.effective_material().translucent()
+    }
+
+    /// 纯白色调只适用于浅色主题；深色主题下该选项回退为默认。
+    fn frame_tint_active(&self) -> bool {
+        match self.config.appearance.background_tint {
+            BackgroundTint::Default => false,
+            BackgroundTint::White => self.is_light_theme(),
+            BackgroundTint::Accent | BackgroundTint::Panel => true,
+        }
+    }
+
+    /// 侧边栏 / 顶栏基色（叠加「背景色调」后仍为不透明色）。
+    fn frame_color(&self) -> gpui::Rgba {
+        let base = self.sidebar_color();
+        match self.config.appearance.background_tint {
+            BackgroundTint::Default => base,
+            BackgroundTint::Accent => base.blend(gpui::Rgba {
+                a: 0.24,
+                ..self.accent_color()
+            }),
+            BackgroundTint::Panel => base.blend(gpui::Rgba {
+                a: 0.32,
+                ..self.panel_color()
+            }),
+            BackgroundTint::White if self.is_light_theme() => rgb(0xFFFFFF),
+            BackgroundTint::White => base,
+        }
+    }
+
+    /// 卡片表面色：壁纸或材质模式下带透明度（让背景 / 系统材质隐约透出），纯色模式不透明。
+    fn panel_surface(&self) -> gpui::Rgba {
+        let alpha = if self.has_background_image() {
+            0.86
+        } else if self.material_active() {
+            backdrop::panel_wash(self.effective_material())
+        } else {
+            1.0
+        };
+        if alpha >= 1.0 {
+            self.panel_color()
+        } else {
+            ui::surface_alpha(self.panel_color(), alpha)
+        }
+    }
+
+    /// 侧边栏 / 顶栏的最终表面色：材质模式下半透明让系统材质透出，着色时提高不透明度保色。
+    fn frame_surface(&self) -> gpui::Rgba {
+        if self.material_active() {
+            let material = self.effective_material();
+            let alpha = if self.frame_tint_active() {
+                backdrop::TINTED_FRAME_WASH
+            } else {
+                backdrop::frame_wash(material)
+            };
+            ui::surface_alpha(self.frame_color(), alpha)
+        } else {
+            self.frame_color()
+        }
+    }
+
     /// 主题包附带的 Hero 右侧插图；文件缺失或极致性能模式下不渲染。
     fn hero_image_path(&self) -> Option<std::path::PathBuf> {
         if self.extreme_performance {
@@ -6358,21 +6626,20 @@ impl ControlForgeApp {
 
     fn background_layer(&self) -> gpui::AnyElement {
         if let Some(path) = self.effective_background_path() {
+            // 稳定 id：GPUI 重新渲染时沿用同一个图片元素状态，GIF 帧动画才能继续播放
+            //（无 id 时每帧重建元素，GIF 停在首帧）。同时吸收上游 v0.2.3 的 GIF 修复。
+            let id = SharedString::from(format!("app-bg-{}", path.display()));
             return img(path)
+                .id(id)
                 .size_full()
                 .object_fit(ObjectFit::Cover)
                 .opacity(self.config.appearance.background_opacity)
                 .into_any_element();
         }
 
-        // With Mica the base comes from the system backdrop; keep this layer
-        // transparent instead of painting an opaque fill over it.
-        div()
-            .size_full()
-            .when(!self.config.appearance.mica_backdrop, |d| {
-                d.bg(self.background_color())
-            })
-            .into_any_element()
+        // 底色由根容器统一铺设（材质模式为半透明底色，系统材质从这里透出），
+        // 该层不再重复绘制，避免盖住窗口材质。
+        div().size_full().into_any_element()
     }
 
     fn accent_color(&self) -> gpui::Rgba {
@@ -6531,6 +6798,13 @@ impl Render for ControlForgeApp {
         window.set_rem_size(px(16.0
             * self.config.appearance.ui_scale.clamp(80, 160) as f32
             / 100.0));
+        // 背景材质（Mica / Mica Alt / 亚克力 / 纯色）与深浅色：变化时立即应用到窗口，无需重启。
+        let desired_material = self.effective_material();
+        let dark = !self.is_light_theme();
+        if self.applied_backdrop != Some((desired_material, dark)) {
+            self.applied_backdrop = Some((desired_material, dark));
+            backdrop::apply(window, desired_material, dark);
+        }
         let scale = self.config.appearance.ui_scale.clamp(80, 160) as f32 / 100.0;
         let width = window.viewport_size().width.as_f32();
         let compact_layout = width < 1100.0;
@@ -6578,12 +6852,15 @@ impl Render for ControlForgeApp {
             .relative()
             .font(ui_font())
             .text_sm()
-            .when(!self.has_background_image(), |d| {
-                d.bg(if self.config.appearance.mica_backdrop {
-                    ui::surface_alpha(self.background_color(), 0.72)
-                } else {
-                    self.background_color()
-                })
+            // 根背景始终铺设：纯色 / 壁纸下作为不透明底色（吸收上游 v0.2.3 的泛白修复），
+            // 材质模式下改为半透明底色让系统材质透出。
+            .bg(if self.material_active() {
+                ui::surface_alpha(
+                    self.background_color(),
+                    backdrop::base_wash(desired_material),
+                )
+            } else {
+                self.background_color()
             })
             .text_color(self.text_color())
             .child(div().absolute().inset_0().child(self.background_layer()))

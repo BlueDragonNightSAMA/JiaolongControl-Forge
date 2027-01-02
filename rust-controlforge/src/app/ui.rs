@@ -122,11 +122,7 @@ impl ControlForgeApp {
             .min_w_0()
             .p_4()
             .rounded(px(16.))
-            .bg(if has_bg {
-                surface_alpha(self.panel_color(), 0.86)
-            } else {
-                self.panel_color()
-            })
+            .bg(self.panel_surface())
             // Fluent 分层卡片：常驻发丝描边，浅色/壁纸模式再加轻投影，
             // 让白卡在浅灰底上有 Win11 原生设置页的轮廓感。
             .border_1()
@@ -177,11 +173,7 @@ impl ControlForgeApp {
             .px_4()
             .py_3()
             .rounded(px(12.))
-            .bg(if has_bg {
-                surface_alpha(self.panel_color(), 0.86)
-            } else {
-                self.panel_color()
-            })
+            .bg(self.panel_surface())
             .border_1()
             .border_color(self.border_color())
             .when(has_bg || self.is_light_theme(), |d| d.shadow_sm())
@@ -269,16 +261,17 @@ impl ControlForgeApp {
     pub(super) fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         use Icon::*;
         let has_bg = self.has_background_image();
+        let frame = self.frame_color();
         let base = div().h(px(40.)).flex_shrink_0().flex().items_center();
         let bar = if has_bg {
             // Horizontal fade matching the sidebar's left alpha so the top-left corner is seamless.
             base.bg(gpui::linear_gradient(
                 90.0,
-                gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.78), 0.0),
-                gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.14), 1.0),
+                gpui::linear_color_stop(surface_alpha(frame, 0.78), 0.0),
+                gpui::linear_color_stop(surface_alpha(frame, 0.14), 1.0),
             ))
         } else {
-            base.bg(self.sidebar_color())
+            base.bg(self.frame_surface())
         };
         bar.child(
             div()
@@ -427,6 +420,7 @@ impl ControlForgeApp {
             nav = nav.child(button(page, k, title, cx));
         }
         let has_bg = self.has_background_image();
+        let frame = self.frame_color();
         let base = div()
             .relative()
             .w(px(width))
@@ -439,8 +433,8 @@ impl ControlForgeApp {
         let sidebar = if has_bg {
             base.bg(gpui::linear_gradient(
                 90.0,
-                gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.78), 0.0),
-                gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.42), 1.0),
+                gpui::linear_color_stop(surface_alpha(frame, 0.78), 0.0),
+                gpui::linear_color_stop(surface_alpha(frame, 0.42), 1.0),
             ))
             .child(
                 div()
@@ -451,12 +445,12 @@ impl ControlForgeApp {
                     .w(px(36.))
                     .bg(gpui::linear_gradient(
                         90.0,
-                        gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.42), 0.0),
-                        gpui::linear_color_stop(surface_alpha(self.sidebar_color(), 0.0), 1.0),
+                        gpui::linear_color_stop(surface_alpha(frame, 0.42), 0.0),
+                        gpui::linear_color_stop(surface_alpha(frame, 0.0), 1.0),
                     )),
             )
         } else {
-            base.bg(self.sidebar_color())
+            base.bg(self.frame_surface())
         };
         sidebar
             .child(nav)
