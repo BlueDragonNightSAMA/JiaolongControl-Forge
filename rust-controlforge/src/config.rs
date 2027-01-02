@@ -139,7 +139,7 @@ pub enum OsdStyle {
     /// 经典棱形金属飘带（原有样式）。
     #[default]
     Ribbon,
-    /// 灵动胶囊：圆角药丸外形，表面质感跟随「外观 → 背景质感」。
+    /// 灵动胶囊：圆角药丸外形，表面为亚克力半透明质感（固定，不随背景质感变化）。
     Capsule,
 }
 
@@ -156,7 +156,7 @@ impl OsdStyle {
     pub fn description(self) -> &'static str {
         match self {
             Self::Ribbon => "金属斜切飘带，带顶部刻度条与图标",
-            Self::Capsule => "圆角药丸浮窗，质感取用当前「背景质感」",
+            Self::Capsule => "圆角药丸浮窗，亚克力半透明质感",
         }
     }
 }

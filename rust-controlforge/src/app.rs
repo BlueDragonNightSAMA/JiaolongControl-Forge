@@ -1997,7 +1997,6 @@ impl ControlForgeApp {
         let animation_ms = self.config.osd.animation_ms.clamp(120, 3000);
         let hold_ms = duration_ms.clamp(500, 10_000);
         let style = self.config.osd.style;
-        let material = self.effective_material();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2023,7 +2022,6 @@ impl ControlForgeApp {
                     opacity,
                     scale,
                     style,
-                    material,
                     started_at: std::time::Instant::now(),
                     anim_duration: std::time::Duration::from_millis(u64::from(animation_ms)),
                     hold_duration: std::time::Duration::from_millis(u64::from(hold_ms)),

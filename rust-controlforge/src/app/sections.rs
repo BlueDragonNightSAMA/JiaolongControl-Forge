@@ -919,10 +919,9 @@ impl ControlForgeApp {
                             }),
                         ),
                     )
-                    .child(self.caption(format!(
-                        "灵动胶囊的表面质感取用「外观 → 背景质感」当前材质（当前：{}）；位置、缩放、不透明度与时长沿用下方设置。",
-                        self.effective_material().label()
-                    )));
+                    .child(self.caption(
+                        "灵动胶囊采用亚克力半透明质感（半透明玻璃底 + 顶部高光 + 亮边描边，可透出桌面）；位置、缩放、不透明度与时长沿用下方设置。",
+                    ));
                 let mut position = self
                     .panel()
                     .gap_2()

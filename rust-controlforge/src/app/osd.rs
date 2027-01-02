@@ -2,7 +2,7 @@
 //! 从 `app.rs` 拆出，保持纯 Rust + GPUI、零额外依赖。
 
 use super::logo_vector;
-use crate::config::{BackdropMaterial, OsdStyle};
+use crate::config::OsdStyle;
 use gpui::{
     div, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, rgb, AnyElement, Bounds,
     Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
@@ -121,8 +121,6 @@ pub(super) struct OsdOverlay {
     pub(super) scale: f32,
     /// 浮窗外形：经典棱形飘带 / 灵动胶囊。
     pub(super) style: OsdStyle,
-    /// 灵动胶囊的表面质感来源（跟随「外观 → 背景质感」当前生效材质）。
-    pub(super) material: BackdropMaterial,
     pub(super) started_at: std::time::Instant,
     pub(super) anim_duration: std::time::Duration,
     pub(super) hold_duration: std::time::Duration,
@@ -130,46 +128,28 @@ pub(super) struct OsdOverlay {
     pub(super) dragging_volume: bool,
 }
 
-/// 灵动胶囊材质调色板：与主窗口材质语义一致——亚克力最通透、Mica 带柔和底色、
-/// Mica Alt 对比稍强、纯色完全不透明。
+/// 灵动胶囊的亚克力半透明调色板（固定材质）：胶囊是逐像素透明的独立浮窗，
+/// 表面用半透明深色玻璃底色 + 顶部玻璃高光 + 亮边描边表现亚克力质感，
+/// 桌面内容可透过胶囊隐约显示；文字层独立于底色不参与半透明叠加，保证可读性。
 struct CapsulePalette {
     top: Rgba,
     bottom: Rgba,
+    sheen: Rgba,
     rim: Rgba,
     highlight: Rgba,
     subtext: Rgba,
 }
 
-fn capsule_palette(material: BackdropMaterial) -> CapsulePalette {
-    match material {
-        BackdropMaterial::Solid => CapsulePalette {
-            top: rgba(0x1B1D24FF),
-            bottom: rgba(0x0D0E13FF),
-            rim: rgba(0xFFFFFF2E),
-            highlight: rgba(0xFFFFFF26),
-            subtext: rgba(0xB4B9C6FF),
-        },
-        BackdropMaterial::Mica => CapsulePalette {
-            top: rgba(0x262A36E6),
-            bottom: rgba(0x14161FD9),
-            rim: rgba(0xFFFFFF3D),
-            highlight: rgba(0xFFFFFF40),
-            subtext: rgba(0xC3C7D4E6),
-        },
-        BackdropMaterial::MicaAlt => CapsulePalette {
-            top: rgba(0x2E3342D9),
-            bottom: rgba(0x171A24CC),
-            rim: rgba(0xFFFFFF47),
-            highlight: rgba(0xFFFFFF52),
-            subtext: rgba(0xC8CCD9E6),
-        },
-        BackdropMaterial::Acrylic => CapsulePalette {
-            top: rgba(0x1E212AC2),
-            bottom: rgba(0x0F1116B0),
-            rim: rgba(0xFFFFFF5C),
-            highlight: rgba(0xFFFFFF66),
-            subtext: rgba(0xCDD1DEE6),
-        },
+fn capsule_palette() -> CapsulePalette {
+    CapsulePalette {
+        // 亚克力半透明：上部 72%、下部 62% 不透明的深蓝灰玻璃底
+        top: rgba(0x2A3040B8),
+        bottom: rgba(0x1519259E),
+        // 顶部玻璃光泽（向下渐隐）
+        sheen: rgba(0xFFFFFF33),
+        rim: rgba(0xFFFFFF5E),
+        highlight: rgba(0xFFFFFF73),
+        subtext: rgba(0xE4E8F2F2),
     }
 }
 
@@ -557,7 +537,7 @@ impl OsdOverlay {
         controls
     }
 
-    /// 灵动胶囊：圆角药丸浮窗，宽度由收缩态圆形展开为长胶囊，质感取用当前背景材质。
+    /// 灵动胶囊：圆角药丸浮窗，宽度由收缩态圆形展开为长胶囊，亚克力半透明质感。
     fn capsule_view(
         &self,
         scale: f32,
@@ -573,7 +553,7 @@ impl OsdOverlay {
         let capsule_h = 76.0 * scale;
         let width = capsule_h + (capsule_w - capsule_h) * expand_t.clamp(0.0, 1.0);
         let alpha = base_opacity * (0.35 + 0.65 * (expand_t * 2.2).clamp(0.0, 1.0));
-        let palette = capsule_palette(self.material);
+        let palette = capsule_palette();
         let track_w = (capsule_w - 56.0 * scale).max(0.0);
         let fill_w = track_w * bar_fill_ratio.clamp(0.0, 1.0);
         div()
@@ -588,15 +568,37 @@ impl OsdOverlay {
                     .h(px(capsule_h))
                     .rounded(px(capsule_h * 0.5))
                     .overflow_hidden()
-                    .opacity(alpha)
                     .border_1()
                     .border_color(palette.rim)
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(palette.top, 0.0),
-                        linear_color_stop(palette.bottom, 1.0),
-                    ))
                     .shadow_lg()
+                    // 亚克力半透明玻璃底：仅底色随动画淡入，文字层独立叠加保持清晰
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .w_full()
+                            .h_full()
+                            .opacity(alpha)
+                            .bg(linear_gradient(
+                                180.0,
+                                linear_color_stop(palette.top, 0.0),
+                                linear_color_stop(palette.bottom, 1.0),
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.0))
+                                    .top(px(0.0))
+                                    .w_full()
+                                    .h(px(capsule_h * 0.52))
+                                    .bg(linear_gradient(
+                                        180.0,
+                                        linear_color_stop(palette.sheen, 0.0),
+                                        linear_color_stop(rgba(0xFFFFFF00), 1.0),
+                                    )),
+                            ),
+                    )
                     .child(
                         div()
                             .absolute()
