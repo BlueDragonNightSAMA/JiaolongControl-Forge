@@ -11,7 +11,11 @@
 //! 安全约束：
 //! - 读取状态只发送 `0x92` 读事务，不写 EC RAM。
 //! - `0x93` 邮箱写入只在用户明确点击启用/恢复时执行，且先做读取校验、
-//!   机型模式校验、电量/电源交叉校验。
+//!   机型模式校验、电量/电源交叉校验。交叉校验要求 AC 状态一致；EC 电量
+//!   高于系统读数超过 5 个百分点仍拒绝写入，而系统电量计高于 EC（电池
+//!   容量重学习 / 老化 / 原生阈值维持在上限时的常见口径偏差）记录日志后
+//!   按可解释偏差放行，高电量保护始终取两者较大值。「恢复默认充电」不回退
+//!   于电量百分比偏差。
 //! - 任一事务失败即锁定本模块（poison），不自动重试、不自动清理写入。
 //! - 原生阈值启用后由 EC 固件维持，程序退出后仍生效；恢复默认通过
 //!   `0x8151=0x0F` + `0x8150=0x10` 完成。
@@ -434,11 +438,31 @@ fn thresholds_valid(low: u8, high: u8) -> bool {
     low >= 1 && high <= 100 && low < high
 }
 
+/// 写入前 EC 与系统电量百分比的严格接近容差（个百分点）。
+/// 仅在 EC 读数高于系统读数时按该容差拒绝；系统读数更高属于可解释偏差，
+/// 见 [`SocPolicy::Guarded`]。
+const SOC_TOLERANCE: i16 = 5;
+
+/// 电量交叉校验策略。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SocPolicy {
+    /// 启用 / 更新原生阈值：保持 EC 与系统读数交叉校验。EC 高于系统超过
+    /// [`SOC_TOLERANCE`] 个百分点仍视为异常并拒绝；系统高于 EC 时允许
+    /// “电量计按学习后的满充容量计算”造成的偏差，但记录诊断日志。
+    /// 高电量保护（[`guard_start`]）始终取两者较大值，不受此放宽影响。
+    Guarded,
+    /// 恢复默认充电：这是降低风险的回退操作，不应因两路电量百分比口径
+    /// 不同而被阻止；跳过百分比接近性检查，其余校验（模式、邮箱、AC、
+    /// 电池存在性）全部保留。
+    RestoreDefault,
+}
+
 fn validate(
     snapshot: &EcSnapshot,
     os: &OsPower,
     require_ac: bool,
     allowed_modes: &[u8],
+    soc_policy: SocPolicy,
 ) -> Result<(), String> {
     if !allowed_modes.contains(&snapshot.mode) {
         return Err(format!(
@@ -458,14 +482,29 @@ fn validate(
     if snapshot.soc > 100 {
         return Err(format!("EC 电量读数异常（{}%），拒绝写入", snapshot.soc));
     }
-    if snapshot.ac != os.ac || (i16::from(snapshot.soc) - i16::from(os_soc)).abs() > 5 {
+    if snapshot.ac != os.ac {
         return Err(format!(
-            "EC 与系统读数不一致（EC {}% / AC {}，系统 {}% / AC {}），拒绝写入",
-            snapshot.soc,
-            snapshot.ac,
-            os_soc,
-            os.ac
+            "EC 与系统电源状态不一致（EC AC {}，系统 AC {}），拒绝写入",
+            snapshot.ac, os.ac
         ));
+    }
+    if soc_policy == SocPolicy::Guarded {
+        let delta = i16::from(snapshot.soc) - i16::from(os_soc);
+        if delta > SOC_TOLERANCE {
+            return Err(format!(
+                "EC 电量读数高于系统读数 {} 个百分点（EC {}% / 系统 {}%），超出容差 {}%，拒绝写入",
+                delta, snapshot.soc, os_soc, SOC_TOLERANCE
+            ));
+        }
+        if delta < -SOC_TOLERANCE {
+            crate::modules::diag::log_line(
+                "battery",
+                &format!(
+                    "电量读数偏差：EC {}% / 系统 {}%（系统电量计按学习后的满充容量计算，高于 EC {} 个百分点）；按可解释偏差继续",
+                    snapshot.soc, os_soc, -delta
+                ),
+            );
+        }
     }
     if require_ac && !snapshot.ac {
         return Err("该操作需要接通电源适配器".into());
@@ -479,7 +518,7 @@ fn guard_start(
     high: u8,
     allow_initial_discharge: bool,
 ) -> Result<(), String> {
-    validate(snapshot, os, true, &[0, 2, NATIVE_MODE])?;
+    validate(snapshot, os, true, &[0, 2, NATIVE_MODE], SocPolicy::Guarded)?;
     let os_soc = os
         .soc
         .ok_or_else(|| "系统电量读数未知".to_owned())?;
@@ -515,12 +554,16 @@ fn finish_command(ec: &mut Ec<'_>, expected_mode: u8) -> Result<EcSnapshot, Stri
     snapshot(ec)
 }
 
-fn wait_normal(ec: &mut Ec<'_>, require_clean: bool) -> Result<EcSnapshot, String> {
+fn wait_normal(
+    ec: &mut Ec<'_>,
+    require_clean: bool,
+    soc_policy: SocPolicy,
+) -> Result<EcSnapshot, String> {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let current = snapshot(ec)?;
         let os = windows_power()?;
-        validate(&current, &os, false, &[0, 2, NATIVE_MODE])?;
+        validate(&current, &os, false, &[0, 2, NATIVE_MODE], soc_policy)?;
         if current.normal_policy_active() && (!require_clean || current.native_state_clean()) {
             return Ok(current);
         }
@@ -550,7 +593,7 @@ fn prepare_native_state(ec: &mut Ec<'_>, current: EcSnapshot) -> Result<EcSnapsh
         ));
     }
     let os = windows_power()?;
-    validate(&current, &os, true, &[0, 2, NATIVE_MODE])?;
+    validate(&current, &os, true, &[0, 2, NATIVE_MODE], SocPolicy::Guarded)?;
     check_mailbox(ec, 0)?;
     ec.mailbox_write(0x8151, 0x0E)?;
     check_mailbox(ec, 0)?;
@@ -559,7 +602,7 @@ fn prepare_native_state(ec: &mut Ec<'_>, current: EcSnapshot) -> Result<EcSnapsh
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let stopped = snapshot(ec)?;
-        validate(&stopped, &os, true, &[0, 2, NATIVE_MODE])?;
+        validate(&stopped, &os, true, &[0, 2, NATIVE_MODE], SocPolicy::Guarded)?;
         if stopped.mode == 2
             && stopped.state == 0x31
             && stopped.raw_8394 == 0x22
@@ -580,7 +623,7 @@ fn prepare_native_state(ec: &mut Ec<'_>, current: EcSnapshot) -> Result<EcSnapsh
     check_mailbox(ec, 2)?;
     ec.mailbox_write(0x8150, 0x10)?;
     finish_command(ec, 0)?;
-    wait_normal(ec, true)
+    wait_normal(ec, true, SocPolicy::Guarded)
 }
 
 fn status_from(snapshot: &EcSnapshot, os: Option<OsPower>) -> BatteryStatus {
@@ -629,14 +672,20 @@ pub fn readonly_snapshot_text() -> Result<String, String> {
 fn disable_native_inner(ec: &mut Ec<'_>) -> Result<EcSnapshot, String> {
     let before = snapshot(ec)?;
     let os = windows_power()?;
-    validate(&before, &os, false, &[0, 2, NATIVE_MODE])?;
+    validate(
+        &before,
+        &os,
+        false,
+        &[0, 2, NATIVE_MODE],
+        SocPolicy::RestoreDefault,
+    )?;
     if before.mode != 0 {
         check_mailbox(ec, before.mode)?;
         ec.mailbox_write(0x8151, 0x0F)?;
         ec.mailbox_write(0x8150, 0x10)?;
         finish_command(ec, 0)?;
     }
-    wait_normal(ec, false)
+    wait_normal(ec, false, SocPolicy::RestoreDefault)
 }
 
 /// Restore the default firmware charging policy (explicit user action only).
@@ -674,7 +723,7 @@ pub fn enable_native(
             ));
         }
         let os = windows_power()?;
-        validate(&snap, &os, true, &[0, 2, NATIVE_MODE])?;
+        validate(&snap, &os, true, &[0, 2, NATIVE_MODE], SocPolicy::Guarded)?;
         // Reusing a settled identical native policy keeps its hysteresis state.
         if snap.mode == NATIVE_MODE
             && snap.state == NATIVE_STATE
@@ -687,9 +736,9 @@ pub fn enable_native(
         guard_start(&snap, &os, high, allow_initial_discharge)?;
         if snap.mode != 0 {
             snap = disable_native_inner(ec)?;
-            validate(&snap, &os, true, &[0, 2, NATIVE_MODE])?;
+            validate(&snap, &os, true, &[0, 2, NATIVE_MODE], SocPolicy::Guarded)?;
         } else {
-            snap = wait_normal(ec, false)?;
+            snap = wait_normal(ec, false, SocPolicy::Guarded)?;
         }
         guard_start(&snap, &os, high, allow_initial_discharge)?;
         snap = prepare_native_state(ec, snap)?;
@@ -935,5 +984,82 @@ mod tests {
             ..os
         };
         assert!(guard_start(&low, &low_os, 80, false).is_ok());
+    }
+
+    fn snapshot_with(soc: u8, mode: u8, native_high: u8, ac: bool) -> EcSnapshot {
+        EcSnapshot {
+            version: [0, 0x21, 0, 0],
+            soc,
+            ac,
+            battery_present: true,
+            charging: false,
+            discharging: false,
+            mode,
+            state: 0x32,
+            mailbox_command: 0,
+            mailbox_result: 0x55,
+            requested_current_zero: true,
+            native_substate: 2,
+            native_high,
+            native_low: 60,
+            raw_8394: 0x44,
+            raw_8395: 0x04,
+        }
+    }
+
+    fn os_with(soc: u8, ac: bool) -> OsPower {
+        OsPower {
+            ac,
+            soc: Some(soc),
+            battery_present: true,
+        }
+    }
+
+    #[test]
+    fn soc_cross_check_allows_system_gauge_above_ec_but_not_below() {
+        // 实机 00.21 状态：原生阈值 60/80 已稳定，EC 0x847C=80%，
+        // Windows 电量计（Remaining/FullCharged）报 93%。
+        let ec = snapshot_with(80, NATIVE_MODE, 80, true);
+        let os = os_with(93, true);
+        assert!(validate(&ec, &os, true, &[0, 2, NATIVE_MODE], SocPolicy::Guarded).is_ok());
+        assert!(validate(&ec, &os, false, &[0, 2, NATIVE_MODE], SocPolicy::RestoreDefault).is_ok());
+
+        // 反方向（EC 高于系统 13 个百分点）仍视为异常，拒绝写入。
+        let flipped = snapshot_with(93, NATIVE_MODE, 80, true);
+        let low_os = os_with(80, true);
+        let error = validate(&flipped, &low_os, true, &[0, 2, NATIVE_MODE], SocPolicy::Guarded)
+            .unwrap_err();
+        assert!(error.contains("EC 电量读数高于系统读数"));
+        // 恢复默认充电不受电量口径偏差阻止。
+        assert!(validate(&flipped, &low_os, false, &[0, 2, NATIVE_MODE], SocPolicy::RestoreDefault).is_ok());
+
+        // 容差内两方向均可。
+        let near_high = snapshot_with(85, 0, 0, true);
+        let near_os = os_with(80, true);
+        assert!(validate(&near_high, &near_os, true, &[0, 2, NATIVE_MODE], SocPolicy::Guarded).is_ok());
+    }
+
+    #[test]
+    fn soc_cross_check_still_rejects_ac_mismatch_and_unknown_values() {
+        let ec = snapshot_with(80, NATIVE_MODE, 80, true);
+        let os = os_with(93, false);
+        let error = validate(&ec, &os, false, &[0, 2, NATIVE_MODE], SocPolicy::RestoreDefault)
+            .unwrap_err();
+        assert!(error.contains("电源状态不一致"));
+        assert!(validate(&ec, &os_with(93, true), true, &[0], SocPolicy::Guarded).is_err());
+        let invalid = snapshot_with(101, NATIVE_MODE, 80, true);
+        assert!(validate(&invalid, &os_with(93, true), false, &[0, 2, NATIVE_MODE], SocPolicy::RestoreDefault).is_err());
+    }
+
+    #[test]
+    fn high_soc_guard_still_uses_system_reading_on_divergent_gauge() {
+        // 系统读数 93% 高于上限 80% 时，默认仍要求显式勾选高电量初始化放电。
+        let ec = snapshot_with(80, NATIVE_MODE, 80, true);
+        let os = os_with(93, true);
+        let error = guard_start(&ec, &os, 80, false).unwrap_err();
+        assert!(error.contains("允许高电量初始化放电"));
+        assert!(guard_start(&ec, &os, 80, true).is_ok());
+        // 上限 95% 时系统 93% 低于上限，默认分支直接允许。
+        assert!(guard_start(&ec, &os, 95, false).is_ok());
     }
 }
