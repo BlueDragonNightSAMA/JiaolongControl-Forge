@@ -181,7 +181,7 @@ mod windows_impl {
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut attempts = 0u32;
         while Instant::now() < deadline && !finished.load(Ordering::SeqCst) {
-            let mut dialog = HWND(std::ptr::null_mut());
+            let mut dialog = HWND(0);
             unsafe {
                 let _ = EnumThreadWindows(
                     thread_id,
@@ -189,7 +189,7 @@ mod windows_impl {
                     LPARAM(&mut dialog as *mut HWND as isize),
                 );
             }
-            if dialog.0.is_null() {
+            if dialog.0 == 0 {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
