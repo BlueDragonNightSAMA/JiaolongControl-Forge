@@ -29,10 +29,10 @@ serde_json = "1.0"
 serde_yaml = "0.9"
 raw-window-handle = "0.6"
 
-# 发布构建：薄 LTO 改善跨 crate 内联，strip 移除调试符号以减小体积与启动加载开销。
+# 发布构建：strip 移除调试符号以减小体积与启动加载开销；
+# 实测 thin LTO 使 CI release 构建从 2m22s 增至 8m08s 且无实测运行期收益，故不启用。
 # 不改变任何运行期行为或硬件读写语义。
 [profile.release]
-lto = "thin"
 strip = true
 
 [target.'cfg(windows)'.dependencies]
