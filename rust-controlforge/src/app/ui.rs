@@ -671,21 +671,49 @@ impl ControlForgeApp {
             })
             .map(|rpm| format!("{} dBA", estimated_noise_db(rpm)))
             .unwrap_or_else(|| "—".into());
-        let hero =
-            self.panel()
-                .p_5()
+        // 主题包可附带 Hero 右侧插图；无插图时保留主题色波浪线装饰。
+        let hero_surface = if self.has_background_image() {
+            surface_alpha(self.panel_color(), 0.86)
+        } else {
+            self.panel_color()
+        };
+        let hero_art = match self.hero_image_path() {
+            Some(path) => div()
                 .relative()
-                .overflow_hidden()
-                .rounded(px(16.))
+                .size_full()
+                .child(img(path).size_full().object_fit(ObjectFit::Cover))
+                // 左侧向卡片底色渐隐，让插图自然融入 Hero 卡。
                 .child(
                     div()
                         .absolute()
-                        .right_0()
+                        .left_0()
                         .top_0()
                         .h_full()
-                        .w(relative(0.42))
-                        .child(self.wave()),
+                        .w(relative(0.5))
+                        .bg(gpui::linear_gradient(
+                            90.0,
+                            gpui::linear_color_stop(surface_alpha(hero_surface, 0.96), 0.0),
+                            gpui::linear_color_stop(surface_alpha(hero_surface, 0.0), 1.0),
+                        )),
                 )
+                .into_any_element(),
+            None => self.wave().into_any_element(),
+        };
+        let hero = self
+            .panel()
+            .p_5()
+            .relative()
+            .overflow_hidden()
+            .rounded(px(16.))
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .h_full()
+                    .w(relative(0.42))
+                    .child(hero_art),
+            )
                 .child(
                     div()
                         .relative()

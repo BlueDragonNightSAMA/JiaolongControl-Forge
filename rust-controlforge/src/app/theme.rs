@@ -24,6 +24,7 @@ const TEMPLATE_JSON: &str = r##"{
   "muted_text_color": "#8AA0B8",
   "background_opacity": 0.86,
   "background_image": null,
+  "hero_image": null,
   "hero": {
     "cpu_color": "#2F86CE",
     "gpu_color": "#2F86CE",
@@ -44,6 +45,7 @@ pub(super) struct ThemePack {
     pub muted_text_color: String,
     pub background_opacity: f32,
     pub background_image: Option<PathBuf>,
+    pub hero_image: Option<PathBuf>,
     pub hero_cpu_color: String,
     pub hero_gpu_color: String,
     pub hero_mode_color: String,
@@ -73,6 +75,7 @@ struct ThemePackFile {
     muted_text_color: String,
     background_opacity: f32,
     background_image: Option<String>,
+    hero_image: Option<String>,
     hero: Option<ThemePackHeroFile>,
 }
 
@@ -89,6 +92,7 @@ impl Default for ThemePackFile {
             muted_text_color: DEFAULT_MUTED.into(),
             background_opacity: 0.85,
             background_image: None,
+            hero_image: None,
             hero: None,
         }
     }
@@ -186,6 +190,19 @@ fn to_pack(file: ThemePackFile, dir: &Path) -> Option<ThemePack> {
         };
         resolved.is_file().then_some(resolved)
     });
+    let hero_image = file.hero_image.as_deref().and_then(|raw| {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let path = Path::new(raw);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            dir.join(path)
+        };
+        resolved.is_file().then_some(resolved)
+    });
     let hero = file.hero.unwrap_or_default();
     Some(ThemePack {
         id,
@@ -198,6 +215,7 @@ fn to_pack(file: ThemePackFile, dir: &Path) -> Option<ThemePack> {
         muted_text_color: normalize_hex(&file.muted_text_color, DEFAULT_MUTED),
         background_opacity: file.background_opacity.clamp(0.0, 1.0),
         background_image,
+        hero_image,
         hero_cpu_color: normalize_hex(&hero.cpu_color, ""),
         hero_gpu_color: normalize_hex(&hero.gpu_color, ""),
         hero_mode_color: normalize_hex(&hero.mode_color, ""),
@@ -258,6 +276,21 @@ mod tests {
         assert_eq!(pack.background_color, DEFAULT_BACKGROUND);
         assert_eq!(pack.background_opacity, 1.0);
         assert!(pack.background_image.is_none());
+        assert!(pack.hero_image.is_none());
+    }
+
+    #[test]
+    fn hero_image_resolves_relative_to_theme_dir_when_present() {
+        let dir = std::env::temp_dir().join(format!("forge-theme-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("hero.jpg"), b"stub");
+        let parsed: ThemePackFile = serde_json::from_str(r#"{"hero_image":"hero.jpg"}"#).unwrap();
+        let pack = to_pack(parsed, &dir).unwrap();
+        assert_eq!(pack.hero_image.as_deref(), Some(dir.join("hero.jpg").as_path()));
+        // 缺失文件不写入配置（视为未设置，回退波浪装饰）。
+        let parsed: ThemePackFile = serde_json::from_str(r#"{"hero_image":"missing.jpg"}"#).unwrap();
+        assert!(to_pack(parsed, &dir).unwrap().hero_image.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

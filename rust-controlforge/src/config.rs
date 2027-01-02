@@ -425,6 +425,9 @@ pub struct AppearanceConfig {
     pub muted_text_color: String,
     pub button_text_color: String,
     pub background_image: Option<PathBuf>,
+    /// 主题包附带的 Hero 右侧插图（仅由主题包写入，空 = 使用波浪装饰）。
+    #[serde(default)]
+    pub hero_image: Option<PathBuf>,
     pub background_opacity: f32,
     pub preset: String,
     pub ui_scale: u8,
@@ -490,6 +493,7 @@ impl Default for AppearanceConfig {
             muted_text_color: "#9D9D9D".into(),
             button_text_color: "#FFFFFF".into(),
             background_image: None,
+            hero_image: None,
             background_opacity: 1.0,
             preset: "win11".into(),
             ui_scale: 100,

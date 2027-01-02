@@ -4977,6 +4977,7 @@ impl ControlForgeApp {
         appearance.background_opacity = preset.opacity;
         appearance.mica_backdrop = true;
         appearance.background_image = None;
+        appearance.hero_image = None;
         self.reset_hero_colors();
         if mode == "system" {
             self.system_theme_light = crate::modules::system_info::system_prefers_light_theme();
@@ -5015,6 +5016,7 @@ impl ControlForgeApp {
         appearance.muted_text_color = pack.muted_text_color;
         appearance.background_opacity = pack.background_opacity;
         appearance.background_image = pack.background_image;
+        appearance.hero_image = pack.hero_image;
         appearance.hero_cpu_color = pack.hero_cpu_color;
         appearance.hero_gpu_color = pack.hero_gpu_color;
         appearance.hero_mode_color = pack.hero_mode_color;
@@ -5413,7 +5415,7 @@ impl ControlForgeApp {
                     }
                     Ok(Ok(None)) => {}
                     Ok(Err(error)) => {
-                        this.notice = Some(format!("无法打开文件选择器：{error}"));
+                        this.notice = Some(error);
                         cx.notify();
                     }
                     Err(_) => {
@@ -5432,6 +5434,27 @@ impl ControlForgeApp {
             Err(error) => format!("保存外观设置失败：{error}"),
         });
         cx.notify();
+    }
+
+    /// 「恢复默认背景」：回到当前主题包自带的壁纸与不透明度；未选主题包时
+    /// 回到内置 Win11 预设（无壁纸）。只动背景字段，不改配色与主题归属。
+    fn restore_default_background(&mut self, cx: &mut Context<Self>) {
+        let active_pack = self
+            .config
+            .appearance
+            .preset
+            .strip_prefix("custom:")
+            .and_then(|id| self.theme_packs.iter().find(|pack| pack.id == id))
+            .cloned();
+        if let Some(pack) = active_pack {
+            self.config.appearance.background_image = pack.background_image;
+            self.config.appearance.background_opacity = pack.background_opacity;
+        } else {
+            self.config.appearance.background_image = None;
+            self.config.appearance.background_opacity =
+                brand::preset_by_key(&self.config.appearance.preset).opacity;
+        }
+        self.save_appearance(cx);
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -6014,7 +6037,10 @@ impl ControlForgeApp {
 
         // 主题包行 + 下拉展开菜单（容纳大量主题包，点击展开/收起）。
         let pack_desc = match &active_pack {
-            Some(pack) => format!("当前：{}（{}）· 覆盖配色、壁纸与 Hero 图标色", pack.name, pack.id),
+            Some(pack) => format!(
+                "当前：{}（{}）· 覆盖配色、壁纸、Hero 插图与图标色",
+                pack.name, pack.id
+            ),
             None => "当前：无（内置 Win11 配色或自定义取色）".to_owned(),
         };
         let pack_row = self
@@ -6249,12 +6275,7 @@ impl ControlForgeApp {
                     .child(self.step_button(
                         "appearance-clear-media",
                         "恢复默认背景",
-                        |this, cx| {
-                            this.config.appearance.background_image = None;
-                            this.config.appearance.background_opacity =
-                                brand::preset_by_key(&this.config.appearance.preset).opacity;
-                            this.save_appearance(cx)
-                        },
+                        Self::restore_default_background,
                         cx,
                     )),
             );
@@ -6320,6 +6341,19 @@ impl ControlForgeApp {
 
     fn has_background_image(&self) -> bool {
         self.effective_background_path().is_some()
+    }
+
+    /// 主题包附带的 Hero 右侧插图；文件缺失或极致性能模式下不渲染。
+    fn hero_image_path(&self) -> Option<std::path::PathBuf> {
+        if self.extreme_performance {
+            return None;
+        }
+        self.config
+            .appearance
+            .hero_image
+            .as_ref()
+            .filter(|path| path.is_file())
+            .cloned()
     }
 
     fn background_layer(&self) -> gpui::AnyElement {
