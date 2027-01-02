@@ -211,6 +211,9 @@ pub struct TraySnapshot {
 
 static SNAPSHOT: Mutex<Option<TraySnapshot>> = Mutex::new(None);
 static LAST_TIP: Mutex<String> = Mutex::new(String::new());
+/// 最近一次由固件确认的 OEM 性能模式（0 平衡 / 1 高性能 / 2 静音，255 表示尚无）。
+/// 仅作单次采样失败时的提示兜底，不记录"已请求但未确认"的模式，避免误报。
+static LAST_CONFIRMED_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 static OPT_PERFORMANCE_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 static OPT_MAX_FAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -287,6 +290,9 @@ fn effective_snapshot(snapshot: TraySnapshot, show_data: bool) -> TraySnapshot {
 
 /// 主程序写入最新遥测快照；只有内容变化时才刷新托盘提示。
 pub fn update_snapshot(snapshot: TraySnapshot) {
+    if let Some(mode @ 0..=2) = snapshot.performance_mode {
+        LAST_CONFIRMED_MODE.store(mode, Ordering::Relaxed);
+    }
     let snapshot = effective_snapshot(snapshot, icon_data_enabled());
     let changed = {
         let Ok(mut current) = SNAPSHOT.lock() else {
@@ -328,26 +334,38 @@ fn format_fan(value: Option<f64>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn mode_label(snapshot: &TraySnapshot) -> &'static str {
-    if snapshot.extreme {
-        "极速模式"
-    } else {
-        match snapshot.performance_mode {
-            Some(0) => "平衡模式",
-            Some(1) => "高性能模式",
-            Some(2) => "静音模式",
-            _ => "标准模式",
-        }
+fn last_confirmed_mode() -> Option<u8> {
+    match LAST_CONFIRMED_MODE.load(Ordering::Relaxed) {
+        mode @ 0..=2 => Some(mode),
+        _ => None,
     }
 }
 
-fn tooltip_text(snapshot: &TraySnapshot) -> String {
+/// 托盘提示中的模式名始终与界面三档（平衡 / 高性能 / 静音）一致：
+/// 极致性能模式只作为后缀补充，不掩盖当前真实档位。
+fn mode_label(snapshot: &TraySnapshot, fallback: Option<u8>) -> String {
+    let base = match snapshot.performance_mode.filter(|mode| *mode <= 2).or(fallback) {
+        Some(0) => "平衡模式",
+        Some(1) => "高性能模式",
+        Some(2) => "静音模式",
+        _ if snapshot.extreme => return "极速模式".to_owned(),
+        _ => "标准模式",
+    };
+    if snapshot.extreme {
+        format!("{base} · 极速")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn tooltip_text_with(snapshot: &TraySnapshot, fallback: Option<u8>) -> String {
+    let label = mode_label(snapshot, fallback);
     if !snapshot.online && snapshot.extreme {
-        return "JiaoLong Control-Forge - 极速模式".into();
+        return format!("JiaoLong Control-Forge - {label}");
     }
     format!(
         "JiaoLong Control-Forge - {} CPU {} {} GPU {} {} 风扇 {}",
-        mode_label(snapshot),
+        label,
         format_temp(snapshot.cpu_temp_c),
         format_power_short(snapshot.cpu_power_w),
         format_temp(snapshot.gpu_temp_c),
@@ -356,12 +374,18 @@ fn tooltip_text(snapshot: &TraySnapshot) -> String {
     )
 }
 
+fn tooltip_text(snapshot: &TraySnapshot) -> String {
+    tooltip_text_with(snapshot, None)
+}
+
 fn current_tooltip_with(snapshot: Option<TraySnapshot>, show_data: bool) -> String {
     if !show_data {
         return "JiaoLong Control-Forge".into();
     }
     match snapshot {
-        Some(snapshot) if snapshot.online || snapshot.extreme => tooltip_text(&snapshot),
+        Some(snapshot) if snapshot.online || snapshot.extreme => {
+            tooltip_text_with(&snapshot, last_confirmed_mode())
+        }
         _ => "JiaoLong Control-Forge".into(),
     }
 }
@@ -853,6 +877,45 @@ mod tests {
         assert_eq!(
             tooltip_text(&TraySnapshot::default()),
             "JiaoLong Control-Forge - 标准模式 CPU -- -- GPU -- -- 风扇 —"
+        );
+    }
+
+    #[test]
+    fn tooltip_mode_matches_three_modes_even_in_extreme() {
+        let extreme = TraySnapshot {
+            extreme: true,
+            performance_mode: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            tooltip_text(&extreme),
+            "JiaoLong Control-Forge - 高性能模式 · 极速"
+        );
+        assert_eq!(
+            tooltip_text(&TraySnapshot {
+                extreme: true,
+                performance_mode: Some(2),
+                ..Default::default()
+            }),
+            "JiaoLong Control-Forge - 静音模式 · 极速"
+        );
+        assert_eq!(
+            tooltip_text_with(
+                &TraySnapshot {
+                    online: true,
+                    performance_mode: None,
+                    ..Default::default()
+                },
+                Some(0),
+            ),
+            "JiaoLong Control-Forge - 平衡模式 CPU -- -- GPU -- -- 风扇 —"
+        );
+        assert_eq!(
+            tooltip_text(&TraySnapshot {
+                extreme: true,
+                ..Default::default()
+            }),
+            "JiaoLong Control-Forge - 极速模式"
         );
     }
 
