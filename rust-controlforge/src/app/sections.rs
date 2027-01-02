@@ -1283,6 +1283,7 @@ impl ControlForgeApp {
                           follow: bool,
                           cx: &mut Context<Self>| {
             self.setting_row(kind, title, desc)
+                .id(action)
                 .cursor_pointer()
                 .hover(|d| d.opacity(0.92))
                 .child(

@@ -592,6 +592,7 @@ impl Default for PerformanceMode {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            animation: AnimationConfig::default(),
             appearance: AppearanceConfig::default(),
             performance_mode: PerformanceMode::Normal,
             cpu: CpuConfig::default(),

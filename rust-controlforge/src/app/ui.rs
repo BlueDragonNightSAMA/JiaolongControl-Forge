@@ -383,10 +383,21 @@ impl ControlForgeApp {
         let muted = self.muted_text_color();
         let tinted = self.tinted();
         let panel = self.panel_color();
-        let mut button = |page: Page, k: Icon, title: &'static str, cx: &mut Context<Self>| {
+        // 预先计算各图标的悬停动效倍率，避免按钮闭包占用 &mut self 影响后续布局调用。
+        let mut icon_scales = std::collections::HashMap::<String, f32>::new();
+        for (page, _, _) in items {
+            let key = format!("nav-{page:?}");
+            let scale = self.motion.icon_scale(&key, window, ui_anim);
+            icon_scales.insert(key, scale);
+        }
+        icon_scales.insert(
+            "nav-Settings".into(),
+            self.motion.icon_scale("nav-Settings", window, ui_anim),
+        );
+        let button = |page: Page, k: Icon, title: &'static str, cx: &mut Context<Self>| {
             let selected = self.page == page;
             let hover_key = format!("nav-{page:?}");
-            let icon_scale = self.motion.icon_scale(&hover_key, window, ui_anim);
+            let icon_scale = icon_scales.get(&hover_key).copied().unwrap_or(1.0);
             let label = if compact {
                 match page {
                     Page::Cpu => "CPU",

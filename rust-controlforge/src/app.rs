@@ -6808,7 +6808,11 @@ impl Render for ControlForgeApp {
                     ),
             )
             .when_some(self.fan_node_editor.clone(), |d, editor| {
-                d.child(self.fan_node_editor_modal(&editor, cx).opacity(modal_alpha))
+                d.child(
+                    div()
+                        .opacity(modal_alpha)
+                        .child(self.fan_node_editor_modal(&editor, cx)),
+                )
             })
             .when(self.file_picker.is_some(), |d| {
                 d.child(self.picker_modal(cx).opacity(modal_alpha))
