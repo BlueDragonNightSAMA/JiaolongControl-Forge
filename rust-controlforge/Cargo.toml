@@ -27,7 +27,6 @@ reqwest = { version = "0.13", features = ["blocking", "json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
-sha2 = "0.10"
 raw-window-handle = "0.6"
 
 # 发布构建：薄 LTO 改善跨 crate 内联，strip 移除调试符号以减小体积与启动加载开销。

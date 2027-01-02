@@ -2172,7 +2172,7 @@ impl ControlForgeApp {
                     .await;
                 // 每轮只派发一次 UI 更新，并顺带取下一轮间隔（可见 100ms / 隐藏 250ms），
                 // 避免为读取轮询间隔单独再唤醒一次 UI 线程。
-                let Ok((keep_polling, next_poll_ms)) = this.update(cx, |this, cx| {
+                let (keep_polling, next_poll_ms) = this.update(cx, |this, cx| {
                     if this.extreme_performance
                         || !matches!(
                             this.page,
@@ -6788,7 +6788,7 @@ impl Render for ControlForgeApp {
         };
 
         // SMU 参数编辑条：仅在点击某张限制卡后显示，避免顶部常驻占屏与每帧重建。
-        let limit_bar: Vec<Div> = if page == Page::RyzenSmu {
+        let limit_bar: Vec<Div> = if self.page == Page::RyzenSmu {
             self.limit_editor(available, cx)
                 .map(|editor| {
                     div()
