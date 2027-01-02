@@ -11,7 +11,6 @@ pub(super) enum Section {
     Alerts,
     Layout,
     Preview,
-    Display,
     Startup,
     Performance,
     FanControls,
@@ -60,7 +59,6 @@ impl Selection {
             Page::Settings => (
                 "系统设置",
                 &[
-                    (Display, "界面显示"),
                     (Startup, "启动设置"),
                     (Performance, "性能模式"),
                 ],
@@ -1034,7 +1032,6 @@ impl ControlForgeApp {
         }
     }
     pub(super) fn settings_page(&self, available: f32, cx: &mut Context<Self>) -> Div {
-        let a = &self.config.appearance;
         let s = &self.config.startup;
         let release_url = self.latest_release_url.clone();
         let update_card = self
@@ -1374,232 +1371,7 @@ impl ControlForgeApp {
                             cx.notify();
                         })),
                 ),
-            _ => self
-                .section_stack()
-                .child(
-                    self.panel()
-                        .child(self.section_label(Icon::Color, "界面主题"))
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(if available >= 560. { 4 } else { 2 })
-                                .gap_2()
-                                .children(
-                                    [
-                                        ("system", "跟随 Windows"),
-                                        ("light", "浅色"),
-                                        ("dark", "深色"),
-                                        ("custom", "自定义配色"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(key, label)| {
-                                        self.cell()
-                                            .id(format!("theme-{key}"))
-                                            .px_1()
-                                            .text_center()
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(self.tinted()))
-                                            .when(a.theme == key, |d| {
-                                                d.bg(self.tinted())
-                                                    .border_color(self.accent_color())
-                                            })
-                                            .child(label)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_theme(key, cx)
-                                            }))
-                                    }),
-                                ),
-                        )
-                        // Windows 11 原生风三档：跟随系统 / 浅色 / 深色。
-                        .child(
-                            self.cell().child(
-                                div().flex().flex_col().gap_2()
-                                    .child(
-                                        div().flex().items_center().gap_2()
-                                            .child(
-                                                div().size(px(8.)).rounded_full().bg(rgb(0x0067C0)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .child(
-                                                        div()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .child("Windows 11 原生风"),
-                                                    )
-                                                    .child(
-                                                        div().text_xs().text_color(self.muted_text_color())
-                                                            .child("浅色 / 深色 / 跟随系统 · 发丝描边卡片 · Mica 云母需重启生效（Win11 22H2+）"),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div().flex().gap_1().children(
-                                            [
-                                                ("system", "跟随系统"),
-                                                ("light", "浅色"),
-                                                ("dark", "深色"),
-                                            ]
-                                            .into_iter()
-                                            .map(|(mode, label)| {
-                                                let selected = self.is_win11_mode(mode);
-                                                self.cell()
-                                                    .id(format!("win11-native-{mode}"))
-                                                    .px_1()
-                                                    .text_center()
-                                                    .cursor_pointer()
-                                                    .hover(|d| d.bg(self.tinted()))
-                                                    .when(selected, |d| {
-                                                        d.bg(self.tinted())
-                                                            .border_color(self.accent_color())
-                                                    })
-                                                    .child(label)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.apply_win11_native(mode, cx)
-                                                    }))
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(if available >= 720. {
-                                    5
-                                } else if available >= 500. {
-                                    3
-                                } else {
-                                    2
-                                })
-                                .gap_2()
-                                .children(
-                                    [
-                                        ("主色", 0u8),
-                                        ("背景色", 1),
-                                        ("侧栏色", 2),
-                                        ("面板色", 3),
-                                        ("文字色", 4),
-                                        ("Hero CPU", 5),
-                                        ("Hero GPU", 6),
-                                        ("Hero 模式", 7),
-                                        ("Hero 标题", 8),
-                                    ]
-                                        .into_iter()
-                                        .map(|(name, field)| self.color_button(name, field, cx)),
-                                ),
-                        ),
-                )
-                .child(
-                    self.panel()
-                        .child(self.section_label(Icon::Display, "窗口与背景"))
-                        .child(
-                            self.option_grid(available)
-                                .child(
-                                    self.cell()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(self.caption("界面缩放"))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .justify_between()
-                                                .items_center()
-                                                .child(self.step_button(
-                                                    "scale-down",
-                                                    "−",
-                                                    |this, cx| this.adjust_ui_scale(-5, cx),
-                                                    cx,
-                                                ))
-                                                .child(format!("{}%", a.ui_scale))
-                                                .child(self.step_button(
-                                                    "scale-up",
-                                                    "+",
-                                                    |this, cx| this.adjust_ui_scale(5, cx),
-                                                    cx,
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    self.cell()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(self.caption("背景不透明度"))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .justify_between()
-                                                .items_center()
-                                                .child(self.step_button(
-                                                    "opacity-down",
-                                                    "−",
-                                                    |this, cx| {
-                                                        this.adjust_background_opacity(-0.1, cx)
-                                                    },
-                                                    cx,
-                                                ))
-                                                .child(format!(
-                                                    "{:.0}%",
-                                                    a.background_opacity * 100.
-                                                ))
-                                                .child(self.step_button(
-                                                    "opacity-up",
-                                                    "+",
-                                                    |this, cx| {
-                                                        this.adjust_background_opacity(0.1, cx)
-                                                    },
-                                                    cx,
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            self.cell()
-                                .id("toggle-mica-backdrop")
-                                .flex()
-                                .justify_between()
-                                .items_center()
-                                .cursor_pointer()
-                                .child(if a.mica_backdrop {
-                                    "Windows 11 Mica 云母背景：已开启（重启生效）"
-                                } else {
-                                    "Windows 11 Mica 云母背景：已关闭"
-                                })
-                                .child(self.switch(a.mica_backdrop))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.appearance.mica_backdrop =
-                                        !this.config.appearance.mica_backdrop;
-                                    this.notice = Some(if this.config.appearance.mica_backdrop {
-                                        "Mica 云母背景已开启，重启程序后生效（仅 Windows 11 22H2+ 可见）".into()
-                                    } else {
-                                        "Mica 云母背景已关闭，重启程序后恢复纯色背景".into()
-                                    });
-                                    let _ = this.config.save();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .items_center()
-                                .justify_between()
-                                .child(self.caption(format!(
-                                    "启动窗口  {} × {}",
-                                    a.window_width, a.window_height
-                                )))
-                                .child(self.step_button(
-                                    "open-appearance",
-                                    "选择图片或 GIF",
-                                    |this, cx| this.select_page(Page::Appearance, cx),
-                                    cx,
-                                )),
-                        ),
-                ),
+            _ => self.section_stack(),
         };
         self.section_stack()
             .child(body)

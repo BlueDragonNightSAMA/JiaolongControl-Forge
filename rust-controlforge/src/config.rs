@@ -17,7 +17,49 @@ pub struct AppConfig {
     pub startup: StartupConfig,
     #[serde(default)]
     pub tray: TrayConfig,
+    /// 全局功能快捷键绑定（RegisterHotKey，空闲零开销）。
+    #[serde(default = "default_hotkeys")]
+    pub hotkeys: Vec<HotkeyBinding>,
     pub debug_logging: bool,
+}
+
+/// 单条全局快捷键：action 对应 `crate::modules::hotkeys::HotkeyEvent::id()`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    pub action: String,
+    /// 修饰键位掩码：1=Alt 2=Ctrl 4=Shift 8=Win。
+    #[serde(default)]
+    pub modifiers: u8,
+    /// Win32 虚拟键码；0 表示未绑定。
+    #[serde(default)]
+    pub key: u16,
+}
+
+fn default_hotkeys() -> Vec<HotkeyBinding> {
+    use crate::modules::hotkeys::{MOD_ALT, MOD_CONTROL};
+    let ctrl_alt = MOD_ALT | MOD_CONTROL;
+    vec![
+        HotkeyBinding {
+            action: "cycle_performance_mode".into(),
+            modifiers: ctrl_alt,
+            key: 0x50, // P
+        },
+        HotkeyBinding {
+            action: "toggle_extreme".into(),
+            modifiers: ctrl_alt,
+            key: 0x45, // E
+        },
+        HotkeyBinding {
+            action: "keyboard_brightness_up".into(),
+            modifiers: ctrl_alt,
+            key: 0x26, // ↑
+        },
+        HotkeyBinding {
+            action: "keyboard_brightness_down".into(),
+            modifiers: ctrl_alt,
+            key: 0x28, // ↓
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,6 +472,7 @@ impl Default for AppConfig {
             osd: OsdConfig::default(),
             startup: StartupConfig::default(),
             tray: TrayConfig::default(),
+            hotkeys: default_hotkeys(),
             debug_logging: false,
         }
     }
@@ -438,19 +481,20 @@ impl Default for AppConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            accent_color: "#2F86CE".into(),
-            background_color: "#000000".into(),
-            sidebar_color: "#08090C".into(),
-            panel_color: "#101217".into(),
-            text_color: "#F5F7FA".into(),
-            muted_text_color: "#8C96A6".into(),
+            // 默认外观 = Windows 11 原生深色：卡片 + 发丝描边 + 云母，无壁纸。
+            accent_color: "#4CC2FF".into(),
+            background_color: "#1E1E1E".into(),
+            sidebar_color: "#1A1A1A".into(),
+            panel_color: "#2A2A2A".into(),
+            text_color: "#FFFFFF".into(),
+            muted_text_color: "#9D9D9D".into(),
             button_text_color: "#FFFFFF".into(),
             background_image: None,
-            background_opacity: 0.85,
-            preset: "minimal".into(),
+            background_opacity: 1.0,
+            preset: "win11".into(),
             ui_scale: 100,
-            theme: "custom".into(),
-            mica_backdrop: false,
+            theme: "dark".into(),
+            mica_backdrop: true,
             sidebar_collapsed: false,
             hero_cpu_color: String::new(),
             hero_gpu_color: String::new(),

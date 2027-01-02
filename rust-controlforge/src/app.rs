@@ -171,6 +171,9 @@ pub struct ControlForgeApp {
         crate::modules::keyboard_hook::KeyboardEvent,
         std::time::Instant,
     )>,
+    hotkey_listening: bool,
+    hotkey_capture: Option<(crate::modules::hotkeys::HotkeyEvent, gpui::FocusHandle)>,
+    theme_menu_open: bool,
     gpu_device_info: Option<String>,
     gpu_devices: Vec<String>,
     gpu_devices_loading: bool,
@@ -200,6 +203,7 @@ impl Drop for ControlForgeApp {
         let _ = crate::modules::fan_control::stop();
         let _ = crate::modules::keyboard_gradient::stop();
         crate::modules::keyboard_hook::stop();
+        crate::modules::hotkeys::stop();
     }
 }
 
@@ -211,6 +215,35 @@ impl ControlForgeApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, mode_override: Option<bool>) -> Self {
         let mut config = AppConfig::load();
         config.startup.auto_start = crate::modules::autostart::is_enabled();
+        // 已移除的内置壁纸预设迁移：保留用户当前配色，把旧预设壁纸转为显式背景图。
+        const REMOVED_PRESETS: [(&str, &str); 4] = [
+            ("minimal", "bg_minimal.jpg"),
+            ("watermark", "bg_watermark.jpg"),
+            ("crimson", "bg_watermark.jpg"),
+            ("monochrome", "bg_minimal.jpg"),
+        ];
+        if let Some((_, bg_file)) = REMOVED_PRESETS
+            .iter()
+            .find(|(key, _)| *key == config.appearance.preset)
+        {
+            if config.appearance.background_image.is_none() {
+                let path = brand::assets_dir().join(bg_file);
+                if path.is_file() {
+                    config.appearance.background_image = Some(path);
+                }
+            }
+            config.appearance.preset = "custom".into();
+        }
+        // Win11 深色盘微调迁移：旧默认值 → 对齐 Argus 卡片观感的新盘。
+        if config.appearance.preset == "win11"
+            && config.appearance.background_color.eq_ignore_ascii_case("#202020")
+            && config.appearance.panel_color.eq_ignore_ascii_case("#2B2B2B")
+            && config.appearance.sidebar_color.eq_ignore_ascii_case("#1B1B1B")
+        {
+            config.appearance.background_color = "#1E1E1E".into();
+            config.appearance.sidebar_color = "#1A1A1A".into();
+            config.appearance.panel_color = "#2A2A2A".into();
+        }
         crate::modules::tray::set_menu_options(&config.tray.menu_items);
         crate::modules::tray::set_icon_data_enabled(config.tray.show_icon_data);
         theme::ensure_theme_template();
@@ -295,6 +328,9 @@ impl ControlForgeApp {
             last_media_key: None,
             keyboard_hook_listening: false,
             keyboard_hook_last_lock: None,
+            hotkey_listening: false,
+            hotkey_capture: None,
+            theme_menu_open: false,
             gpu_device_info: None,
             gpu_devices: Vec::new(),
             gpu_devices_loading: false,
@@ -377,6 +413,19 @@ impl ControlForgeApp {
             },
         ));
         app.start_tray_command_poll(cx);
+        // 全局功能快捷键：独立消息窗口线程，空闲时阻塞在 GetMessageW，零轮询开销。
+        app.start_hotkey_listener(cx);
+        {
+            let bindings = app.hotkey_bindings_raw();
+            std::thread::spawn(move || {
+                for label in crate::modules::hotkeys::apply_bindings(&bindings) {
+                    crate::modules::diag::log_line(
+                        "hotkeys",
+                        &format!("热键注册失败（可能与其他程序冲突）：{label}"),
+                    );
+                }
+            });
+        }
         app
     }
 
@@ -487,6 +536,268 @@ impl ControlForgeApp {
                     this.toggle_extreme_performance(cx);
                     this.notice = Some("已打开控制台并自动关闭极致性能模式".into());
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// 从配置提取当前热键绑定（跳过未绑定的条目）。
+    fn hotkey_bindings_raw(
+        &self,
+    ) -> Vec<(u8, u16, crate::modules::hotkeys::HotkeyEvent)> {
+        self.config
+            .hotkeys
+            .iter()
+            .filter(|binding| binding.key != 0)
+            .filter_map(|binding| {
+                crate::modules::hotkeys::HotkeyEvent::parse(&binding.action)
+                    .map(|event| (binding.modifiers, binding.key, event))
+            })
+            .collect()
+    }
+
+    /// 某个功能的当前绑定展示文本；未绑定时为空。
+    fn hotkey_binding_text(&self, event: crate::modules::hotkeys::HotkeyEvent) -> String {
+        let id = event.id();
+        self.config
+            .hotkeys
+            .iter()
+            .find(|binding| binding.action == id && binding.key != 0)
+            .map(|binding| crate::modules::hotkeys::binding_display(binding.modifiers, binding.key))
+            .unwrap_or_default()
+    }
+
+    /// 全局热键事件流：事件驱动，无热键按下时零开销。
+    fn start_hotkey_listener(&mut self, cx: &mut Context<Self>) {
+        if self.hotkey_listening {
+            return;
+        }
+        self.hotkey_listening = true;
+        let mut events = crate::modules::hotkeys::start();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+
+            while let Some(event) = events.next().await {
+                let _ = this.update(cx, |this, cx| this.handle_hotkey_event(event, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn handle_hotkey_event(
+        &mut self,
+        event: crate::modules::hotkeys::HotkeyEvent,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::modules::hotkeys::HotkeyEvent;
+
+        match event {
+            HotkeyEvent::ToggleExtreme => self.toggle_extreme_performance(cx),
+            HotkeyEvent::CyclePerformanceMode => {
+                let mode = self
+                    .telemetry
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.performance_mode)
+                    .unwrap_or(0);
+                let next = match mode {
+                    0..=1 => mode + 1,
+                    2 => 0,
+                    _ => 1,
+                };
+                self.set_performance_mode(next, cx);
+            }
+            HotkeyEvent::KeyboardBrightnessUp => {
+                let level = self
+                    .selected_kb_brightness
+                    .unwrap_or(1)
+                    .saturating_add(1)
+                    .min(3);
+                self.apply_keyboard_brightness(level, cx);
+            }
+            HotkeyEvent::KeyboardBrightnessDown => {
+                let level = self.selected_kb_brightness.unwrap_or(1).saturating_sub(1);
+                self.apply_keyboard_brightness(level, cx);
+            }
+            HotkeyEvent::ToggleMainWindow => {
+                if self.window_visible {
+                    crate::modules::tray::hide_main_window();
+                    self.notice = Some("已隐藏到托盘，可用快捷键或托盘图标恢复".into());
+                } else {
+                    crate::modules::tray::restore_main_window();
+                    self.notice = Some("已从托盘恢复主窗口".into());
+                }
+                cx.notify();
+            }
+            HotkeyEvent::ToggleMute => {
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let result = crate::modules::audio::get_volume().and_then(|state| {
+                        crate::modules::audio::set_mute(!state.muted).map(|_| state.muted)
+                    });
+                    let _ = sender.send(result);
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = receiver
+                        .await
+                        .unwrap_or_else(|_| Err("静音任务中断".into()));
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(match result {
+                            Ok(was_muted) => {
+                                if was_muted {
+                                    "已取消静音".into()
+                                } else {
+                                    "已静音".into()
+                                }
+                            }
+                            Err(error) => error,
+                        });
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// 应用键盘背光档位：键盘页按钮与全局快捷键共用同一路径（含 OSD 反馈）。
+    fn apply_keyboard_brightness(&mut self, level: u8, cx: &mut Context<Self>) {
+        self.selected_kb_brightness = Some(level);
+        if self.config.osd.enabled && self.config.osd.show_keyboard_backlight {
+            self.show_osd_keyboard(level, cx);
+        }
+        self.run_hardware_action(
+            "调整键盘灯亮度",
+            move || crate::modules::oem::set_keyboard_brightness(level),
+            cx,
+        );
+    }
+
+    fn begin_hotkey_capture(
+        &mut self,
+        event: crate::modules::hotkeys::HotkeyEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        self.hotkey_capture = Some((event, focus));
+        self.notice = Some("请按下新的组合键（需包含 Ctrl/Alt/Win），Esc 取消".into());
+        cx.notify();
+    }
+
+    /// 录制模式下的按键拦截：返回 true 表示事件已消费。
+    fn handle_hotkey_capture_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::modules::hotkeys::{
+            binding_display, modifiers_usable, vk_from_key_name, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+            MOD_WIN,
+        };
+
+        let Some((target, _)) = self.hotkey_capture.as_ref() else {
+            return false;
+        };
+        let target = *target;
+        let key_name = event.keystroke.key.as_str();
+        if key_name == "escape" {
+            self.hotkey_capture = None;
+            self.notice = Some("已取消快捷键设置".into());
+            cx.notify();
+            return true;
+        }
+        // 纯修饰键按下：等待完整组合。
+        if matches!(
+            key_name,
+            "" | "shift" | "control" | "alt" | "platform" | "super" | "function"
+        ) {
+            return true;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        let mut mods = 0u8;
+        if modifiers.control {
+            mods |= MOD_CONTROL;
+        }
+        if modifiers.alt {
+            mods |= MOD_ALT;
+        }
+        if modifiers.shift {
+            mods |= MOD_SHIFT;
+        }
+        if modifiers.platform {
+            mods |= MOD_WIN;
+        }
+        let Some(vk) = vk_from_key_name(key_name) else {
+            self.hotkey_capture = None;
+            self.notice =
+                Some("暂不支持该按键，请使用字母、数字、方向键或 F1-F12".into());
+            cx.notify();
+            return true;
+        };
+        if !modifiers_usable(mods) {
+            self.notice =
+                Some("组合键需至少包含 Ctrl、Alt 或 Win，避免影响正常输入；请重新按下".into());
+            cx.notify();
+            return true;
+        }
+        let action_id = target.id().to_owned();
+        self.config
+            .hotkeys
+            .retain(|binding| binding.action != action_id);
+        self.config.hotkeys.push(crate::config::HotkeyBinding {
+            action: action_id,
+            modifiers: mods,
+            key: vk,
+        });
+        self.hotkey_capture = None;
+        let save_result = self.config.save();
+        let bindings = self.hotkey_bindings_raw();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::hotkeys::apply_bindings(&bindings));
+        });
+        cx.spawn(async move |this, cx| {
+            let failures = receiver.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                let saved = match save_result {
+                    Ok(()) => "快捷键已更新".to_owned(),
+                    Err(error) => format!("快捷键已更新，但保存配置失败：{error}"),
+                };
+                this.notice = Some(if failures.is_empty() {
+                    saved
+                } else {
+                    format!(
+                        "{}；但 {} 与其他程序冲突，未生效",
+                        saved,
+                        failures.join("、")
+                    )
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        self.notice = Some(format!("已记录 {}", binding_display(mods, vk)));
+        cx.notify();
+        true
+    }
+
+    /// 保存后重新注册热键（供清除绑定等入口使用）。
+    fn apply_hotkey_bindings(&mut self, cx: &mut Context<Self>) {
+        let bindings = self.hotkey_bindings_raw();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::modules::hotkeys::apply_bindings(&bindings));
+        });
+        cx.spawn(async move |this, cx| {
+            let failures = receiver.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(if failures.is_empty() {
+                    "快捷键设置已保存".into()
+                } else {
+                    format!("快捷键已保存；{} 与其他程序冲突，未生效", failures.join("、"))
+                });
+                cx.notify();
             });
         })
         .detach();
@@ -3878,7 +4189,10 @@ impl ControlForgeApp {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.page_title("键盘 RGB 灯效", "选择颜色预设并调整灯光亮度。"))
+            .child(self.page_title(
+                "键盘",
+                "选择 RGB 颜色预设、调整灯光亮度，并配置全局功能快捷键。",
+            ))
             .child(
                 self.panel()
                     .child(
@@ -3978,19 +4292,7 @@ impl ControlForgeApp {
                                     })
                                     .when(self.hardware_action_pending, |this| this.opacity(0.5))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_kb_brightness = Some(level);
-                                        if this.config.osd.enabled
-                                            && this.config.osd.show_keyboard_backlight
-                                        {
-                                            this.show_osd_keyboard(level, cx);
-                                        }
-                                        this.run_hardware_action(
-                                            "调整键盘灯亮度",
-                                            move || {
-                                                crate::modules::oem::set_keyboard_brightness(level)
-                                            },
-                                            cx,
-                                        )
+                                        this.apply_keyboard_brightness(level, cx)
                                     }))
                                     .child(format!("档位 {level}"))
                             })),
@@ -4041,6 +4343,128 @@ impl ControlForgeApp {
                             }),
                     ),
             )
+            .child(self.hotkeys_panel(cx))
+    }
+
+    /// 功能快捷键面板：每个动作一行，支持自定义组合键录制与清除。
+    fn hotkeys_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut rows = Vec::new();
+        for event in crate::modules::hotkeys::all_events() {
+            rows.push(self.hotkey_row(event, cx));
+        }
+        self.panel()
+            .child(self.section_label(Icon::Keys, "功能快捷键"))
+            .child(self.caption(
+                "全局热键在系统任意界面生效；组合键需包含 Ctrl、Alt 或 Win 修饰键。空闲时零开销（消息窗口等待，不轮询）。",
+            ))
+            .children(rows)
+    }
+
+    fn hotkey_row(
+        &mut self,
+        event: crate::modules::hotkeys::HotkeyEvent,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let binding_text = self.hotkey_binding_text(event);
+        let capturing = self
+            .hotkey_capture
+            .as_ref()
+            .map(|(target, _)| *target == event)
+            .unwrap_or(false);
+        let action_id = event.id().to_owned();
+        let mut row = self.setting_row(Icon::Keys, event.label(), event.desc());
+        if capturing {
+            let focus = self
+                .hotkey_capture
+                .as_ref()
+                .map(|(_, focus)| focus.clone())
+                .unwrap_or_else(|| cx.focus_handle());
+            row = row.child(
+                div()
+                    .id("hotkey-capture-pill")
+                    .occlude()
+                    .track_focus(&focus)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if this.handle_hotkey_capture_key(event, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(self.accent_color())
+                    .bg(self.tinted())
+                    .text_color(self.accent_color())
+                    .child("按下新组合键…（Esc 取消）"),
+            );
+        } else {
+            let binding_chip = if binding_text.is_empty() {
+                self.caption("未设置")
+            } else {
+                div()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(self.sidebar_color())
+                    .text_xs()
+                    .child(binding_text)
+            };
+            let mut controls = div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(binding_chip)
+                .child(
+                    div()
+                        .id(format!("hotkey-set-{action_id}"))
+                        .px_3()
+                        .py_1()
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(self.border_color())
+                        .bg(self.sidebar_color())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(self.tinted()))
+                        .child("设置快捷键")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_hotkey_capture(event, window, cx)
+                        })),
+                );
+            if self
+                .config
+                .hotkeys
+                .iter()
+                .any(|binding| binding.action == action_id && binding.key != 0)
+            {
+                let clear_id = action_id.clone();
+                controls = controls.child(
+                    div()
+                        .id(format!("hotkey-clear-{action_id}"))
+                        .px_3()
+                        .py_1()
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(self.border_color())
+                        .bg(self.sidebar_color())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(self.tinted()))
+                        .child("清除")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config
+                                .hotkeys
+                                .retain(|binding| binding.action != clear_id);
+                            let _ = this.config.save();
+                            this.apply_hotkey_bindings(cx);
+                        })),
+                );
+            }
+            row = row.child(controls);
+        }
+        row
     }
 
     fn pick_keyboard_color(&mut self, cx: &mut Context<Self>) {
@@ -4454,41 +4878,28 @@ impl ControlForgeApp {
             )
     }
 
-    fn apply_theme_preset(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        if key == "win11" {
-            self.apply_win11_native("light", cx);
-            return;
-        }
-        let preset = brand::preset_by_key(key);
-        let appearance = &mut self.config.appearance;
-        appearance.theme = "custom".into();
-        appearance.preset = preset.key.into();
-        appearance.accent_color = preset.accent.into();
-        appearance.background_color = preset.background.into();
-        appearance.sidebar_color = preset.sidebar.into();
-        appearance.panel_color = preset.panel.into();
-        appearance.text_color = preset.text.into();
-        appearance.muted_text_color = preset.muted.into();
-        appearance.background_opacity = preset.opacity;
-        appearance.mica_backdrop = false;
-        // Selecting a built-in preset restores its paired built-in background
-        // and the derived hero palette.
-        appearance.background_image = None;
-        self.reset_hero_colors();
-        self.save_appearance(cx);
+    /// 恢复 Windows 11 原生默认外观：保持当前深浅色模式，重置为 Win11 配色 + 云母。
+    fn restore_default_appearance(&mut self, cx: &mut Context<Self>) {
+        let mode: &'static str = match self.config.appearance.theme.as_str() {
+            "light" => "light",
+            "system" => "system",
+            _ => "dark",
+        };
+        self.apply_win11_native(mode, cx);
     }
 
     /// Windows 11 原生风三档：浅色（内置浅色盘）、深色（写入 Win11 深色盘）、
     /// 跟随系统（浅色用内置盘、深色用写入的深色盘，随 Windows 深浅色自动切换）。
+    /// 深色盘对齐 Argus 观感：深灰背景 + 略浅卡片 + 发丝描边。
     fn apply_win11_native(&mut self, mode: &'static str, cx: &mut Context<Self>) {
         let preset = brand::preset_by_key("win11");
         let appearance = &mut self.config.appearance;
         appearance.theme = mode.into();
         appearance.preset = preset.key.into();
         appearance.accent_color = if mode == "light" { "#0067C0" } else { "#4CC2FF" }.into();
-        appearance.background_color = "#202020".into();
-        appearance.sidebar_color = "#1B1B1B".into();
-        appearance.panel_color = "#2B2B2B".into();
+        appearance.background_color = "#1E1E1E".into();
+        appearance.sidebar_color = "#1A1A1A".into();
+        appearance.panel_color = "#2A2A2A".into();
         appearance.text_color = "#FFFFFF".into();
         appearance.muted_text_color = "#9D9D9D".into();
         appearance.background_opacity = preset.opacity;
@@ -4513,13 +4924,6 @@ impl ControlForgeApp {
         appearance.hero_gpu_color.clear();
         appearance.hero_mode_color.clear();
         appearance.hero_title_color.clear();
-    }
-
-    fn is_win11_mode(&self, mode: &str) -> bool {
-        if self.config.appearance.preset != "win11" {
-            return false;
-        }
-        self.config.appearance.theme == mode
     }
 
     fn apply_custom_theme(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -5460,284 +5864,352 @@ impl ControlForgeApp {
 
     fn appearance_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let appearance = &self.config.appearance;
-        let active_preset = brand::preset_by_key(&appearance.preset);
         let theme_packs = self.theme_packs.clone();
-        let is_custom_bg = appearance.background_image.is_some();
-        let is_custom_theme = appearance.preset.starts_with("custom:");
-        let image = appearance
+        let active_pack = theme_packs
+            .iter()
+            .find(|pack| appearance.preset == format!("custom:{}", pack.id))
+            .cloned();
+        // 主题行当前选中档：自定义配色视同深色（深色分支读配置色）。
+        let theme_key = match appearance.theme.as_str() {
+            "light" => "light",
+            "system" => "system",
+            _ => "dark",
+        };
+        let image_desc = appearance
             .background_image
             .as_ref()
             .map(|path| path.display().to_string())
-            .unwrap_or_else(|| {
-                if active_preset.bg_file.is_empty() {
-                    format!("内置默认背景：无（{}：纯色 + Mica 云母）", active_preset.label)
-                } else {
-                    format!(
-                        "内置默认背景：{}（{}）",
-                        active_preset.label, active_preset.bg_file
+            .unwrap_or_else(|| "无壁纸（纯色 / 云母背景）".to_owned());
+
+        // 主题行：跟随系统 / 浅色 / 深色 三档分段 + 恢复默认。
+        let theme_row = self
+            .setting_row(
+                Icon::Color,
+                "界面主题",
+                "浅色 / 深色 / 跟随 Windows 深浅色自动切换（浅色为 Win11 原生盘）",
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .p_1()
+                            .rounded(px(10.))
+                            .bg(self.sidebar_color())
+                            .border_1()
+                            .border_color(self.border_color())
+                            .children(
+                                [
+                                    ("system", "跟随系统"),
+                                    ("light", "浅色"),
+                                    ("dark", "深色"),
+                                ]
+                                .into_iter()
+                                .map(|(mode, label)| {
+                                    let selected = theme_key == mode;
+                                    div()
+                                        .id(format!("appearance-theme-{mode}"))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(8.))
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(self.tinted()))
+                                        .when(selected, |d| {
+                                            d.bg(self.tinted())
+                                                .text_color(self.accent_color())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_theme(mode, cx)
+                                        }))
+                                }),
+                            ),
                     )
-                }
-            });
+                    .child(self.step_button(
+                        "appearance-restore-default",
+                        "恢复默认",
+                        |this, cx| this.restore_default_appearance(cx),
+                        cx,
+                    )),
+            );
+
+        // 主题包行 + 下拉展开菜单（容纳大量主题包，点击展开/收起）。
+        let pack_desc = match &active_pack {
+            Some(pack) => format!("当前：{}（{}）· 覆盖配色、壁纸与 Hero 图标色", pack.name, pack.id),
+            None => "当前：无（内置 Win11 配色或自定义取色）".to_owned(),
+        };
+        let pack_row = self
+            .setting_row(Icon::List, "主题包", &pack_desc)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(self.step_button(
+                        "appearance-theme-pack-open",
+                        "打开文件夹",
+                        |_this, _cx| theme::open_themes_dir(),
+                        cx,
+                    ))
+                    .child(self.step_button(
+                        "appearance-theme-pack-refresh",
+                        "刷新",
+                        |this, cx| this.reload_theme_packs(cx),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("appearance-theme-menu-toggle")
+                            .px_3()
+                            .py_1()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(if self.theme_menu_open {
+                                self.tinted()
+                            } else {
+                                self.sidebar_color()
+                            })
+                            .cursor_pointer()
+                            .hover(|d| d.bg(self.tinted()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.theme_menu_open = !this.theme_menu_open;
+                                cx.notify();
+                            }))
+                            .child(if self.theme_menu_open {
+                                "收起列表 ▴"
+                            } else {
+                                "选择主题包 ▾"
+                            }),
+                    ),
+            );
+        let mut pack_block = div().flex().flex_col().gap_1().min_w_0().child(pack_row);
+        if self.theme_menu_open {
+            let menu = if theme_packs.is_empty() {
+                self.cell().child(self.caption(format!(
+                    "未找到主题包：在 {} 下新建 <id>/theme.json 后点击刷新。",
+                    theme::themes_dir_display()
+                )))
+            } else {
+                div()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(self.border_color())
+                    .bg(self.panel_color())
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .children(theme_packs.iter().map(|pack| {
+                        let selected = appearance.preset == format!("custom:{}", pack.id);
+                        let swatch = parse_hex(&pack.accent_color);
+                        let pack_id = pack.id.clone();
+                        div()
+                            .id(format!("appearance-theme-pack-{}", pack.id))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(self.tinted()))
+                            .when(selected, |d| d.bg(self.tinted()))
+                            .child(div().size(px(14.)).rounded_full().bg(swatch))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(pack.name.clone()),
+                                    )
+                                    .child(
+                                        self.caption(format!("主题包 · {}", pack.id))
+                                            .overflow_hidden()
+                                            .text_ellipsis(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_color(self.accent_color())
+                                    .when(selected, |d| d.child("✓")),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.theme_menu_open = false;
+                                this.apply_custom_theme(&pack_id, cx);
+                            }))
+                    }))
+            };
+            pack_block = pack_block.child(menu);
+        }
+
+        let colors_card = self
+            .setting_card(Icon::Color, "自定义配色", "微调界面各区域颜色，点击色块打开系统取色器")
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(if available >= 720. {
+                        5
+                    } else if available >= 500. {
+                        3
+                    } else {
+                        2
+                    })
+                    .gap_2()
+                    .child(self.color_button("主色", 0, cx))
+                    .child(self.color_button("背景色", 1, cx))
+                    .child(self.color_button("侧栏色", 2, cx))
+                    .child(self.color_button("面板色", 3, cx))
+                    .child(self.color_button("文字色", 4, cx))
+                    .child(self.color_button("Hero CPU", 5, cx))
+                    .child(self.color_button("Hero GPU", 6, cx))
+                    .child(self.color_button("Hero 模式", 7, cx))
+                    .child(self.color_button("Hero 标题", 8, cx)),
+            );
+
+        let scale_row = self
+            .setting_row(Icon::Display, "界面缩放", "整体调整文字、图标与控件，范围 60%–200%")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.step_button(
+                        "appearance-scale-down",
+                        "−",
+                        |this, cx| this.adjust_ui_scale(-5, cx),
+                        cx,
+                    ))
+                    .child(format!("{}%", appearance.ui_scale))
+                    .child(self.step_button(
+                        "appearance-scale-up",
+                        "+",
+                        |this, cx| this.adjust_ui_scale(5, cx),
+                        cx,
+                    )),
+            );
+
+        let opacity_row = self
+            .setting_row(Icon::Display, "背景不透明度", "壁纸在桌面背景上的显示透明度")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.step_button(
+                        "appearance-opacity-down",
+                        "−",
+                        |this, cx| this.adjust_background_opacity(-0.1, cx),
+                        cx,
+                    ))
+                    .child(format!("{:.0}%", appearance.background_opacity * 100.))
+                    .child(self.step_button(
+                        "appearance-opacity-up",
+                        "+",
+                        |this, cx| this.adjust_background_opacity(0.1, cx),
+                        cx,
+                    )),
+            );
+
+        let mica_row = self
+            .setting_row(
+                Icon::Display,
+                "Mica 云母背景",
+                "系统级云母模糊背景，重启生效（Windows 11 22H2+ 可见）",
+            )
+            .child(
+                div()
+                    .id("appearance-toggle-mica")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.appearance.mica_backdrop = !this.config.appearance.mica_backdrop;
+                        this.notice = Some(if this.config.appearance.mica_backdrop {
+                            "Mica 云母背景已开启，重启程序后生效（仅 Windows 11 22H2+ 可见）".into()
+                        } else {
+                            "Mica 云母背景已关闭，重启程序后恢复纯色背景".into()
+                        });
+                        let _ = this.config.save();
+                        cx.notify();
+                    }))
+                    .child(if appearance.mica_backdrop {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    })
+                    .child(self.switch(appearance.mica_backdrop)),
+            );
+
+        let bg_row = self
+            .setting_row(Icon::Display, "背景图片或 GIF", &image_desc)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(self.step_button(
+                        "appearance-pick-image",
+                        "选择自定义图片或 GIF",
+                        Self::pick_background,
+                        cx,
+                    ))
+                    .child(self.step_button(
+                        "appearance-clear-media",
+                        "恢复默认背景",
+                        |this, cx| {
+                            this.config.appearance.background_image = None;
+                            this.config.appearance.background_opacity =
+                                brand::preset_by_key(&this.config.appearance.preset).opacity;
+                            this.save_appearance(cx)
+                        },
+                        cx,
+                    )),
+            );
+
         div()
             .flex()
             .flex_col()
-            .gap_4()
-            .child(self.page_title("外观", "内置 JiaoLong FORGE 品牌主题预设，支持自定义背景图片或 GIF。官方 Logo 不可替换。"))
-            .child(
-                self.panel()
-                    .child(
+            .gap_2()
+            .min_w_0()
+            .child(self.page_title("外观", "主题、壁纸与窗口外观；官方 Logo 不可替换。"))
+            .child(theme_row)
+            .child(pack_block)
+            .child(colors_card)
+            .child(scale_row)
+            .child(opacity_row)
+            .child(mica_row)
+            .child(bg_row)
+            .when(
+                appearance
+                    .background_image
+                    .as_ref()
+                    .is_some_and(|path| !path.is_file()),
+                |d| {
+                    d.child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(self.section_label(Icon::Color, "主题预设与界面配色"))
-                            .child(self.step_button(
-                                "appearance-reset-default",
-                                "恢复默认主题",
-                                |this, cx| this.apply_theme_preset(brand::DEFAULT_PRESET_KEY, cx),
-                                cx,
-                            )),
+                            .text_xs()
+                            .text_color(rgb(0xF87171))
+                            .child("找不到自定义背景文件，已回退显示当前主题的默认背景。"),
                     )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(if available >= 900. {
-                                5
-                            } else if available >= 720. {
-                                4
-                            } else {
-                                2
-                            })
-                            .gap_2()
-                            .children(brand::THEME_PRESETS.iter().map(|preset| {
-                                let selected = !is_custom_theme
-                                    && active_preset.key == preset.key
-                                    && !is_custom_bg;
-                                let key = preset.key;
-                                let swatch = parse_hex(preset.accent);
-                                div()
-                                    .id(format!("appearance-preset-{key}"))
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .border_1()
-                                    .border_color(if selected {
-                                        swatch
-                                    } else {
-                                        self.border_color()
-                                    })
-                                    .bg(if selected {
-                                        self.tinted()
-                                    } else {
-                                        self.sidebar_color()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(self.tinted()))
-                                    .child(div().size(px(14.)).rounded_full().bg(swatch))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().font_weight(FontWeight::SEMIBOLD).child(preset.label))
-                                            .child(self.caption(if key == brand::DEFAULT_PRESET_KEY {
-                                                "默认 · 纯黑极简"
-                                            } else if preset.key == "win11" {
-                                                "浅/深/跟随系统 · 云母 · 无壁纸"
-                                            } else if preset.bg_file == "bg_watermark.jpg" {
-                                                "暗纹水印背景"
-                                            } else {
-                                                "纯黑极简背景"
-                                            })),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.apply_theme_preset(key, cx)
-                                    }))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(if available >= 720. {
-                                5
-                            } else if available >= 500. {
-                                3
-                            } else {
-                                2
-                            })
-                            .gap_2()
-                            .child(self.color_button("主色", 0, cx))
-                            .child(self.color_button("背景色", 1, cx))
-                            .child(self.color_button("侧栏色", 2, cx))
-                            .child(self.color_button("面板色", 3, cx))
-                            .child(self.color_button("文字色", 4, cx))
-                            .child(self.color_button("Hero CPU", 5, cx))
-                            .child(self.color_button("Hero GPU", 6, cx))
-                            .child(self.color_button("Hero 模式", 7, cx))
-                            .child(self.color_button("Hero 标题", 8, cx)),
-                    ),
-            )
-            .child(
-                self.panel()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(self.section_label(Icon::Color, "自定义主题包"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(self.step_button(
-                                        "appearance-theme-pack-open",
-                                        "打开主题文件夹",
-                                        |_this, _cx| theme::open_themes_dir(),
-                                        cx,
-                                    ))
-                                    .child(self.step_button(
-                                        "appearance-theme-pack-refresh",
-                                        "刷新主题包",
-                                        |this, cx| this.reload_theme_packs(cx),
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    .child(if theme_packs.is_empty() {
-                        self.caption(format!(
-                            "未找到主题包：在 {} 下新建 <id>/theme.json 后点击刷新。",
-                            theme::themes_dir_display()
-                        ))
-                    } else {
-                        div()
-                            .grid()
-                            .grid_cols(if available >= 720. { 4 } else { 2 })
-                            .gap_2()
-                            .children(theme_packs.into_iter().map(|pack| {
-                                let selected = appearance.preset
-                                    == format!("custom:{}", pack.id)
-                                    && !is_custom_bg;
-                                let swatch = parse_hex(&pack.accent_color);
-                                let pack_id = pack.id.clone();
-                                div()
-                                    .id(format!("appearance-theme-pack-{}", pack.id))
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .border_1()
-                                    .border_color(if selected {
-                                        swatch
-                                    } else {
-                                        self.border_color()
-                                    })
-                                    .bg(if selected {
-                                        self.tinted()
-                                    } else {
-                                        self.sidebar_color()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(self.tinted()))
-                                    .child(div().size(px(14.)).rounded_full().bg(swatch))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(pack.name.clone()),
-                                            )
-                                            .child(self.caption(format!("自定义主题包 · {}", pack.id))),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.apply_custom_theme(&pack_id, cx)
-                                    }))
-                            }))
-                    }),
-            )
-            .child(
-                self.panel()
-                    .child(self.section_label(Icon::Display, "背景图片或 GIF"))
-                    .child(self.cell().overflow_hidden().text_ellipsis().child(image))
-                    .when(
-                        appearance
-                            .background_image
-                            .as_ref()
-                            .is_some_and(|path| !path.is_file()),
-                        |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xF87171))
-                                    .child("找不到自定义背景文件，已回退显示当前主题的内置背景。"),
-                            )
-                        },
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(self.step_button(
-                                        "appearance-pick-image",
-                                        "选择自定义图片或 GIF",
-                                        Self::pick_background,
-                                        cx,
-                                    ))
-                                    .child(self.step_button(
-                                        "appearance-clear-media",
-                                        "恢复默认背景",
-                                        |this, cx| {
-                                            this.config.appearance.background_image = None;
-                                            this.config.appearance.background_opacity =
-                                                brand::preset_by_key(
-                                                    &this.config.appearance.preset,
-                                                )
-                                                .opacity;
-                                            this.save_appearance(cx)
-                                        },
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(self.caption("背景不透明度"))
-                                    .child(self.step_button(
-                                        "appearance-opacity-down",
-                                        "−",
-                                        |this, cx| this.adjust_background_opacity(-0.1, cx),
-                                        cx,
-                                    ))
-                                    .child(div().w_12().text_center().child(format!(
-                                        "{:.0}%",
-                                        appearance.background_opacity * 100.
-                                    )))
-                                    .child(self.step_button(
-                                        "appearance-opacity-up",
-                                        "+",
-                                        |this, cx| this.adjust_background_opacity(0.1, cx),
-                                        cx,
-                                    )),
-                            ),
-                    ),
+                },
             )
             .child(self.caption("支持 PNG、JPG、BMP、GIF 和 WebP；恢复默认背景或主题不会替换官方 JiaoLong FORGE Logo。"))
     }

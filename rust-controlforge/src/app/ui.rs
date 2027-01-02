@@ -158,6 +158,73 @@ impl ControlForgeApp {
             .px_4()
             .py_2()
     }
+    /// Argus 式设置行卡片底座：卡片容器，左右两端对齐。
+    fn setting_row_base(&self) -> Div {
+        let has_bg = self.has_background_image();
+        div()
+            .min_w_0()
+            .px_4()
+            .py_3()
+            .rounded(px(12.))
+            .bg(if has_bg {
+                surface_alpha(self.panel_color(), 0.86)
+            } else {
+                self.panel_color()
+            })
+            .border_1()
+            .border_color(self.border_color())
+            .when(has_bg || self.is_light_theme(), |d| d.shadow_sm())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+    }
+
+    /// 设置行左侧：彩色圆片图标 + 标题/描述（与主页 Hero 图标 chip 同风格）。
+    fn setting_row_left(&self, kind: Icon, title: &str, desc: &str) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .min_w_0()
+            .flex_1()
+            .child(
+                div()
+                    .size(px(32.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(surface_alpha(self.accent_color(), 0.14))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(kind, 16., self.accent_color())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(self.heading(title))
+                    .child(self.caption(desc)),
+            )
+    }
+
+    /// Argus 式设置行：左标题描述、右控件。
+    pub(super) fn setting_row(&self, kind: Icon, title: &str, desc: &str) -> Div {
+        self.setting_row_base().child(self.setting_row_left(kind, title, desc))
+    }
+
+    /// 整宽设置卡片：标题行在下、内容（网格等）在下的纵向布局。
+    pub(super) fn setting_card(&self, kind: Icon, title: &str, desc: &str) -> Div {
+        self.setting_row_base()
+            .flex_col()
+            .items_stretch()
+            .gap_3()
+            .child(self.setting_row_left(kind, title, desc))
+    }
+
     pub(super) fn page_title(&self, title: &str, subtitle: &str) -> Div {
         let has_bg = self.has_background_image();
         div()

@@ -14,59 +14,11 @@ pub(super) struct ThemePreset {
     pub bg_file: &'static str,
 }
 
-pub(super) const DEFAULT_PRESET_KEY: &str = "minimal";
-
-pub(super) const THEME_PRESETS: [ThemePreset; 5] = [
-    ThemePreset {
-        key: "minimal",
-        label: "极简玄黑",
-        accent: "#2F86CE",
-        background: "#000000",
-        sidebar: "#08090C",
-        panel: "#101217",
-        text: "#F5F7FA",
-        muted: "#8C96A6",
-        opacity: 0.85,
-        bg_file: "bg_minimal.jpg",
-    },
-    ThemePreset {
-        key: "watermark",
-        label: "暗纹水印",
-        accent: "#3898E8",
-        background: "#020305",
-        sidebar: "#090B0F",
-        panel: "#11141A",
-        text: "#F5F7FA",
-        muted: "#9099A8",
-        opacity: 0.80,
-        bg_file: "bg_watermark.jpg",
-    },
-    ThemePreset {
-        key: "crimson",
-        label: "赤钻绯黑",
-        accent: "#D12F38",
-        background: "#020203",
-        sidebar: "#0A0809",
-        panel: "#130F12",
-        text: "#F6F4F5",
-        muted: "#9F8E93",
-        opacity: 0.75,
-        bg_file: "bg_watermark.jpg",
-    },
-    ThemePreset {
-        key: "monochrome",
-        label: "霜刃黑白",
-        accent: "#DCE2EC",
-        background: "#000000",
-        sidebar: "#09090B",
-        panel: "#121316",
-        text: "#F5F7FA",
-        muted: "#8F949E",
-        opacity: 0.85,
-        bg_file: "bg_minimal.jpg",
-    },
+/// 内置预设仅保留 Windows 11 原生系（深色为默认，浅色由 is_light_theme 分支提供，
+/// 跟随系统自动切换）。旧壁纸预设已移除，个性外观改走自定义主题包。
+pub(super) const THEME_PRESETS: [ThemePreset; 1] = [
     // Windows 11 Fluent 风格：无壁纸（bg_file 为空 => 不渲染背景图层），
-    // 浅色卡片 + 发丝描边 + Mica 云母，观感对齐系统原生设置页。
+    // 卡片 + 发丝描边 + Mica 云母，观感对齐系统原生设置页。
     ThemePreset {
         key: "win11",
         label: "Windows 11 原生",
