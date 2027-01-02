@@ -254,6 +254,46 @@ pub fn system_prefers_light_theme() -> bool {
     false
 }
 
+/// Windows 电源状态（标准 Win32 只读查询 `GetSystemPowerStatus`，不触碰 EC）：
+/// 返回 `(电池百分比, 是否接入电源)`；无电池或查询失败时返回 `None`。
+pub fn windows_power_status() -> Option<(u8, bool)> {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct SystemPowerStatus {
+            ac_line_status: u8,
+            battery_flag: u8,
+            battery_life_percent: u8,
+            reserved0: u8,
+            battery_life_time: u32,
+            battery_full_life_time: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+        }
+        let mut status = SystemPowerStatus {
+            ac_line_status: 0,
+            battery_flag: 0,
+            battery_life_percent: 0,
+            reserved0: 0,
+            battery_life_time: 0,
+            battery_full_life_time: 0,
+        };
+        if unsafe { GetSystemPowerStatus(&mut status) } != 0 {
+            // battery_life_percent 0-100；255 = 未知（通常无电池）。
+            (status.battery_life_percent <= 100)
+                .then(|| (status.battery_life_percent, status.ac_line_status == 1))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod native_cpu {
     #[repr(C)]

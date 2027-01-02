@@ -176,9 +176,6 @@ pub struct ControlForgeApp {
     osd_last_locks: Option<(bool, bool)>,
     osd_last_performance: Option<u8>,
     osd_last_extra_locks: Option<(Option<bool>, Option<bool>)>,
-    /// OSD 轮询缓存的电池电量与电源状态（用于 OSD 扩展信息，不新增硬件读取）。
-    osd_last_battery_soc: Option<u8>,
-    osd_last_battery_ac: Option<bool>,
     /// 系统深浅色监听循环是否已启动。
     theme_watch_started: bool,
     media_session: Option<crate::modules::media_session::MediaSessionSnapshot>,
@@ -358,8 +355,6 @@ impl ControlForgeApp {
             osd_last_locks: None,
             osd_last_performance: None,
             osd_last_extra_locks: None,
-            osd_last_battery_soc: None,
-            osd_last_battery_ac: None,
             theme_watch_started: false,
             media_session: None,
             media_session_message: "正在等待系统媒体会话…".into(),
@@ -1336,9 +1331,6 @@ impl ControlForgeApp {
                                 && prev_pad.zip(state.touchpad).is_some_and(|(a, b)| a != b);
                             this.osd_last_extra_locks =
                                 Some((state.fn_lock.or(prev_fn), state.touchpad.or(prev_pad)));
-                            // 缓存电量读数供 OSD 扩展信息使用（轮询本身已存在，不新增硬件读取）。
-                            this.osd_last_battery_soc = state.battery_present.then_some(state.soc);
-                            this.osd_last_battery_ac = Some(state.ac);
                         }
                         if changed {
                             this.show_osd_preview(cx);
@@ -1961,14 +1953,10 @@ impl ControlForgeApp {
         );
     }
 
-    /// OSD 扩展信息统计行：复用常驻遥测快照与 OSD 轮询已读取的电池状态，
-    /// 不发起任何新的硬件读取。
+    /// OSD 扩展信息统计行：复用常驻遥测快照 + 标准 Win32 电源查询
+    /// （GetSystemPowerStatus，只读、不触碰 EC），不新增任何 EC/SMU 读取。
     fn osd_perf_stats(&self) -> Vec<(String, String)> {
-        perf_stats_from(
-            self.telemetry.as_ref(),
-            self.osd_last_battery_soc,
-            self.osd_last_battery_ac,
-        )
+        perf_stats_from(self.telemetry.as_ref(), crate::modules::system_info::windows_power_status())
     }
 
     fn show_osd_message(&self, message: String, duration_ms: u32, cx: &mut Context<Self>) {
@@ -7813,10 +7801,10 @@ fn tray_snapshot_from(
 }
 
 /// OSD 扩展信息统计：温度 / 风扇 / 电量（纯函数，缺数据的项自动省略）。
+/// 电源状态来自标准 Win32 `GetSystemPowerStatus` 查询 `(电量%, 是否接入电源)`。
 fn perf_stats_from(
     telemetry: Option<&TelemetrySnapshot>,
-    battery_soc: Option<u8>,
-    battery_ac: Option<bool>,
+    power: Option<(u8, bool)>,
 ) -> Vec<(String, String)> {
     let mut stats = Vec::with_capacity(5);
     if let Some(telemetry) = telemetry {
@@ -7834,8 +7822,7 @@ fn perf_stats_from(
             stats.push(("风扇".into(), format!("{rpm:.0} RPM")));
         }
     }
-    if let Some(soc) = battery_soc {
-        let ac = battery_ac.unwrap_or(false);
+    if let Some((soc, ac)) = power {
         stats.push((
             if ac { "充电" } else { "电量" }.into(),
             format!("{soc}%"),
@@ -7858,8 +7845,8 @@ mod app_tests {
 
     #[test]
     fn perf_stats_skip_missing_values_and_show_battery_state() {
-        // 无遥测、无电池：为空。
-        assert!(perf_stats_from(None, None, None).is_empty());
+        // 无遥测、无电源状态：为空。
+        assert!(perf_stats_from(None, None).is_empty());
 
         // 全量遥测 + 电池（AC 接入显示「充电」）。
         let mut telemetry = TelemetrySnapshot::default();
@@ -7867,7 +7854,7 @@ mod app_tests {
         telemetry.gpu_temperature_c = Some(68.0);
         telemetry.cpu_fan_rpm = Some(0.0); // 无效转速应跳过
         telemetry.gpu_fan_rpm = Some(3200.0);
-        let stats = perf_stats_from(Some(&telemetry), Some(93), Some(true));
+        let stats = perf_stats_from(Some(&telemetry), Some((93, true)));
         assert_eq!(
             stats,
             vec![
@@ -7881,7 +7868,7 @@ mod app_tests {
         // 电池供电时标签为「电量」；温度为 0 视为无效。
         telemetry.cpu_temperature_c = Some(0.0);
         telemetry.gpu_fan_rpm = None;
-        let stats = perf_stats_from(Some(&telemetry), Some(80), Some(false));
+        let stats = perf_stats_from(Some(&telemetry), Some((80, false)));
         assert_eq!(
             stats,
             vec![

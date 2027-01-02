@@ -1207,10 +1207,7 @@ mod tests {
     fn legacy_yaml_osd_style_maps_smooth_aliases() {
         let yaml: serde_yaml::Value =
             serde_yaml::from_str("Osd:\n  Style: smooth胶囊\n").expect("yaml");
-        let Some(root) = yaml.as_mapping() else {
-            panic!("root mapping");
-        };
-        let Some(osd) = yaml_map(root, "Osd") else {
+        let Some(osd) = yaml_map(&yaml, "Osd") else {
             panic!("osd mapping");
         };
         let style = yaml_string(osd, "Style").expect("style string");
