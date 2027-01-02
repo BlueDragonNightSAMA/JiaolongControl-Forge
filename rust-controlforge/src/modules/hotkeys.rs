@@ -10,11 +10,11 @@ pub const MOD_CONTROL: u8 = 0x02;
 pub const MOD_SHIFT: u8 = 0x04;
 pub const MOD_WIN: u8 = 0x08;
 
-/// 可绑定全局热键的功能动作。全部复用现有的一键操作，不新增任何硬件写入路径。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// 全局热键注册上限（RegisterHotKey 槽位，默认绑定占 4 个）。
 pub const MAX_BINDINGS: usize = 16;
 
+/// 可绑定全局热键的功能动作。全部复用现有的一键操作，不新增任何硬件写入路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
     ToggleExtreme,
     CyclePerformanceMode,
