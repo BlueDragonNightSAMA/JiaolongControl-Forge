@@ -1,17 +1,31 @@
-//! 原生 Win32 公共对话框（ComDlg32），替代 WinForms/powershell.exe 子进程。
+//! 原生 Win32 对话框：取色走 ComDlg32 `ChooseColorW`，选图走 Shell
+//! `IFileOpenDialog`（Common Item Dialog）。
 //!
 //! 仅在用户主动点击取色或选择背景图时按需弹出；运行时不产生任何额外进程。
+//! 均在工作线程的 STA 公寓中调用，主线程保持 GPUI 事件循环不被阻塞。
 //! 返回 `Ok(None)` 表示用户取消，`Err` 表示对话框无法打开，由调用方展示提示。
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::c_void;
+    use windows::core::w;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+        FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, SetForegroundWindow, SetWindowPos, ShowWindow, GA_ROOT, HWND_NOTOPMOST,
         HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW,
     };
+
+    /// HRESULT_FROM_WIN32(ERROR_CANCELLED)：用户在系统对话框里点了取消。
+    const HRESULT_CANCELLED: i32 = 0x8007_04C7u32 as i32;
 
     // 严格的 Win32 x64 结构体布局；单测断言 size_of 与关键字段偏移，
     // 避免类似 GetBLDPortVal 缓冲越界的问题。
@@ -29,52 +43,18 @@ mod windows_impl {
         lp_template_name: *const u16,
     }
 
-    #[repr(C)]
-    struct OpenFileNameW {
-        l_struct_size: u32,
-        hwnd_owner: isize,
-        h_instance: isize,
-        lpstr_filter: *const u16,
-        lpstr_custom_filter: *mut u16,
-        n_max_cust_filter: u32,
-        n_filter_index: u32,
-        lpstr_file: *mut u16,
-        n_max_file: u32,
-        lpstr_file_title: *mut u16,
-        n_max_file_title: u32,
-        lpstr_initial_dir: *const u16,
-        lpstr_title: *const u16,
-        flags: u32,
-        n_file_offset: u16,
-        n_file_extension: u16,
-        lpstr_def_ext: *const u16,
-        l_cust_data: isize,
-        lpfn_hook: isize,
-        lp_template_name: *const u16,
-        pv_reserved: *mut c_void,
-        dw_reserved: u32,
-        flags_ex: u32,
-    }
-
     #[link(name = "comdlg32")]
     unsafe extern "system" {
         fn ChooseColorW(lpcc: *mut ChooseColorW) -> i32;
-        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
         fn CommDlgExtendedError() -> u32;
     }
 
     const CC_RGBINIT: u32 = 0x0000_0001;
     const CC_FULLOPEN: u32 = 0x0000_0002;
     const CC_ENABLEHOOK: u32 = 0x0000_0010;
-    const OFN_HIDEREADONLY: u32 = 0x0000_0004;
-    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
-    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
-    const OFN_EXPLORER: u32 = 0x0008_0000;
-    const OFN_ENABLEHOOK: u32 = 0x0000_0020;
-    const OFN_ENABLESIZING: u32 = 0x0080_0000;
     const WM_INITDIALOG: u32 = 0x0110;
 
-    /// 对话框运行在后台线程，而 owner 属于 GPUI 主线程；跨线程模态下
+    /// 取色对话框运行在后台线程，而 owner 属于 GPUI 主线程；跨线程模态下
     /// 系统不会自动把对话框带到前台，主窗口又被禁用，用户会看到“卡死”。
     /// 在 WM_INITDIALOG 里把对话框顶层窗口强制带到前台解决该问题。
     unsafe extern "system" fn foreground_hook(
@@ -113,7 +93,7 @@ mod windows_impl {
 
     impl ComApartment {
         fn enter() -> Self {
-            // 旧版 ComDlg32 在后台 STA 线程弹窗最稳定；失败时仍尝试调用对话框。
+            // 旧版 ComDlg32 与 Shell 公共对话框在后台 STA 线程最稳定；失败时仍尝试调用对话框。
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             Self(hr.is_ok())
         }
@@ -125,14 +105,6 @@ mod windows_impl {
                 unsafe { CoUninitialize() };
             }
         }
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        std::ffi::OsStr::new(text)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
     }
 
     fn dialog_error() -> String {
@@ -176,54 +148,72 @@ mod windows_impl {
         ]))
     }
 
+    /// 通过 Shell `IFileOpenDialog` 选择背景图。
+    ///
+    /// 不再使用 ComDlg32 `GetOpenFileNameW` + Explorer 钩子：在 GPUI 主线程之外的
+    /// 工作线程里，该组合在本机实测会创建出始终不可见的 `#32770` 模态窗口
+    /// （控件齐全但永远没有 WS_VISIBLE），用户表现为点击按钮毫无反应。
+    /// Common Item Dialog 是 Vista+ 官方推荐路径，在当前进程模型下能正常显示
+    /// 并置于所有者窗口之前。
     pub(crate) fn pick_image_path(owner: isize) -> Result<Option<String>, String> {
         let _apartment = ComApartment::enter();
-        let filter = wide(
-            "Images and GIF (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)\0\
-             *.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0\
-             All files (*.*)\0*.*\0\0",
-        );
-        let title = wide("选择背景图片或 GIF");
-        let mut file = vec![0u16; 32_768];
-        let mut dialog = OpenFileNameW {
-            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-            hwnd_owner: owner,
-            h_instance: 0,
-            lpstr_filter: filter.as_ptr(),
-            lpstr_custom_filter: std::ptr::null_mut(),
-            n_max_cust_filter: 0,
-            n_filter_index: 1,
-            lpstr_file: file.as_mut_ptr(),
-            n_max_file: file.len() as u32,
-            lpstr_file_title: std::ptr::null_mut(),
-            n_max_file_title: 0,
-            lpstr_initial_dir: std::ptr::null(),
-            lpstr_title: title.as_ptr(),
-            flags: OFN_EXPLORER
-                | OFN_ENABLESIZING
-                | OFN_ENABLEHOOK
-                | OFN_HIDEREADONLY
-                | OFN_PATHMUSTEXIST
-                | OFN_FILEMUSTEXIST,
-            n_file_offset: 0,
-            n_file_extension: 0,
-            lpstr_def_ext: std::ptr::null(),
-            l_cust_data: 0,
-            lpfn_hook: foreground_hook as usize as isize,
-            lp_template_name: std::ptr::null(),
-            pv_reserved: std::ptr::null_mut(),
-            dw_reserved: 0,
-            flags_ex: 0,
-        };
-        let ok = unsafe { GetOpenFileNameW(&mut dialog) != 0 };
-        if !ok {
-            return Err(dialog_error());
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|error| format!("无法创建文件选择器：{error}"))?;
+            let mut options = dialog
+                .GetOptions()
+                .map_err(|error| format!("无法读取文件选择器选项：{error}"))?;
+            options = options
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_PATHMUSTEXIST
+                | FOS_NOCHANGEDIR;
+            dialog
+                .SetOptions(options)
+                .map_err(|error| format!("无法配置文件选择器：{error}"))?;
+            let _ = dialog.SetTitle(w!("选择背景图片或 GIF"));
+            let filters = [
+                COMDLG_FILTERSPEC {
+                    pszName: w!("图片与 GIF (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)"),
+                    pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp"),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: w!("所有文件 (*.*)"),
+                    pszSpec: w!("*.*"),
+                },
+            ];
+            dialog
+                .SetFileTypes(&filters)
+                .map_err(|error| format!("无法设置文件筛选器：{error}"))?;
+            let _ = dialog.SetFileTypeIndex(1);
+            if let Err(error) = dialog.Show(HWND(owner)) {
+                if error.code().0 == HRESULT_CANCELLED {
+                    return Ok(None);
+                }
+                return Err(format!("无法打开文件选择器：{error}"));
+            }
+            let item: IShellItem = dialog
+                .GetResult()
+                .map_err(|error| format!("无法读取所选文件：{error}"))?;
+            let display = item
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .map_err(|error| format!("无法解析所选文件路径：{error}"))?;
+            let raw = display.0;
+            if raw.is_null() {
+                return Ok(None);
+            }
+            let mut len = 0usize;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            let path = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+            CoTaskMemFree(Some(raw as *const c_void));
+            if path.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(path))
         }
-        let len = file.iter().position(|&unit| unit == 0).unwrap_or(0);
-        if len == 0 {
-            return Ok(None);
-        }
-        Ok(Some(String::from_utf16_lossy(&file[..len])))
     }
 
     #[cfg(test)]
@@ -237,11 +227,6 @@ mod windows_impl {
             assert_eq!(offset_of!(ChooseColorW, hwnd_owner), 8);
             assert_eq!(offset_of!(ChooseColorW, rgb_result), 24);
             assert_eq!(offset_of!(ChooseColorW, lp_cust_colors), 32);
-            assert_eq!(offset_of!(OpenFileNameW, lpstr_filter), 24);
-            assert_eq!(offset_of!(OpenFileNameW, lpstr_file), 48);
-            assert_eq!(offset_of!(OpenFileNameW, n_max_file), 56);
-            assert_eq!(offset_of!(OpenFileNameW, flags_ex), 148);
-            assert_eq!(size_of::<OpenFileNameW>(), 152);
         }
     }
 }
