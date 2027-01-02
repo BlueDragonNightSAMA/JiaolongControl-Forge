@@ -6,6 +6,7 @@ pub mod fan_control;
 pub mod hotkeys;
 pub mod keyboard_gradient;
 pub mod keyboard_hook;
+pub mod media_session;
 pub mod nvapi;
 pub mod nvidia_control;
 pub mod oem;

@@ -104,6 +104,11 @@ pub(super) fn entry_fade_enabled() -> bool {
     transitions_enabled() && ENTRY_FADE.load(Ordering::Relaxed)
 }
 
+/// 只读查看「系统深浅色已切换」标志，用于后台循环避免无意义的 UI 线程派发。
+pub(super) fn theme_changed() -> bool {
+    THEME_CHANGED.load(Ordering::Relaxed)
+}
+
 /// 取走并清零「系统深浅色已切换」标志（仅在确实收到广播时为 true）。
 pub(super) fn take_theme_changed() -> bool {
     THEME_CHANGED.swap(false, Ordering::Relaxed)
@@ -421,7 +426,11 @@ mod tests {
     #[test]
     fn take_theme_changed_clears_flag() {
         THEME_CHANGED.store(true, Ordering::Relaxed);
+        // 后台线程只读查看不应消费标志，确保 UI 线程仍能看到主题切换。
+        assert!(theme_changed());
+        assert!(theme_changed());
         assert!(take_theme_changed());
+        assert!(!theme_changed());
         assert!(!take_theme_changed());
     }
 }

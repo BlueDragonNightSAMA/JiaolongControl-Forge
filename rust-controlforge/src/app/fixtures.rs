@@ -30,7 +30,7 @@ pub async fn render_fixtures(cx: &mut gpui::AsyncApp) {
             app.config.smu.temp_limit_mp1=90;
             app.config.smu.temp_limit_rsmu=90;
             app.config.smu.oc_clk=-125;
-            app.selected_limit=9;
+            app.selected_limit=Some(9);
             app.selected_core=2;
             app.selected_node=3;
             app.config.osd.position="Custom".into();

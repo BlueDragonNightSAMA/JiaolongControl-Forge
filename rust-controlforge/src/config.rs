@@ -195,12 +195,15 @@ impl OsdStyle {
 pub struct OsdConfig {
     pub enabled: bool,
     pub style: OsdStyle,
+    pub show_volume: bool,
     pub show_lock_keys: bool,
     pub show_keyboard_backlight: bool,
     pub show_performance_mode: bool,
     pub show_perf_telemetry: bool,
     pub show_fn_lock: bool,
     pub show_touchpad: bool,
+    pub show_media: bool,
+    pub suppress_native_volume_osd: bool,
     pub animation_ms: u32,
     pub duration_ms: u32,
     pub poll_interval_ms: u32,
@@ -216,12 +219,15 @@ impl Default for OsdConfig {
         Self {
             enabled: true,
             style: OsdStyle::Ribbon,
+            show_volume: true,
             show_lock_keys: true,
             show_keyboard_backlight: true,
             show_performance_mode: true,
             show_perf_telemetry: true,
             show_fn_lock: true,
             show_touchpad: true,
+            show_media: true,
+            suppress_native_volume_osd: false,
             animation_ms: 480,
             duration_ms: 2000,
             poll_interval_ms: 1000,
@@ -1043,12 +1049,15 @@ impl AppConfig {
                     _ => OsdStyle::Ribbon,
                 };
             }
+            copy_osd_bool!("ShowVolume", show_volume);
             copy_osd_bool!("ShowLockKeys", show_lock_keys);
             copy_osd_bool!("ShowKeyboardBacklight", show_keyboard_backlight);
             copy_osd_bool!("ShowPerformanceMode", show_performance_mode);
             copy_osd_bool!("ShowPerfTelemetry", show_perf_telemetry);
             copy_osd_bool!("ShowFnLock", show_fn_lock);
             copy_osd_bool!("ShowTouchpad", show_touchpad);
+            copy_osd_bool!("ShowMedia", show_media);
+            copy_osd_bool!("SuppressNativeVolumeOsd", suppress_native_volume_osd);
             if let Some(value) = yaml_number(osd, "AnimationMs") {
                 config.osd.animation_ms = value.clamp(200, 3000) as u32;
             }

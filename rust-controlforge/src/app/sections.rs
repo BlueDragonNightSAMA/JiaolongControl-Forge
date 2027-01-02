@@ -736,6 +736,24 @@ impl ControlForgeApp {
                         cx,
                     ),
                     o.enabled,
+                ))
+                .child(group(
+                    self.toggle_group(
+                        available,
+                        Icon::Display,
+                        "声音与媒体",
+                        &[
+                            ("osd.show_volume", "音量指示", o.show_volume),
+                            ("osd.show_media", "媒体播放提示", o.show_media),
+                            (
+                                "osd.suppress_native_volume_osd",
+                                "隐藏 Windows 音量弹窗",
+                                o.suppress_native_volume_osd,
+                            ),
+                        ],
+                        cx,
+                    ),
+                    o.enabled,
                 )),
             Some(Layout) => {
                 let style_panel = self

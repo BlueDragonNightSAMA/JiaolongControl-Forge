@@ -360,8 +360,9 @@ mod tests {
 }
 
 impl ControlForgeApp {
-    pub(super) fn limit_editor(&self, available: f32, cx: &mut Context<Self>) -> Div {
-        let index = self.selected_limit;
+    /// 仅当选中某项限制时返回编辑条；未选中时返回 None，避免顶部常驻占屏。
+    pub(super) fn limit_editor(&self, available: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let index = self.selected_limit?;
         let item = &LIMITS[index];
         let value = (item.read)(&self.config.smu);
         let target = SmuInputTarget::Limit(index);
@@ -474,70 +475,72 @@ impl ControlForgeApp {
                     cx,
                 ))
             });
-        self.panel()
-            .py_2()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .flex_wrap()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(self.heading(item.label))
-                    .when(available >= 630., |d| d.child(self.caption(hint))),
+        Some(
+            self.panel()
+                .py_2()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(self.heading(item.label))
+                        .when(available >= 630., |d| d.child(self.caption(hint))),
+                )
+                .child(controls)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id(format!("limit-boot-{index}"))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(if boot_enabled {
+                            self.accent_color()
+                        } else {
+                            self.border_color()
+                        })
+                        .bg(if boot_enabled {
+                            self.tinted()
+                        } else {
+                            self.sidebar_color()
+                        })
+                        .cursor_pointer()
+                        .child(self.caption("开机"))
+                        .child(self.switch(boot_enabled))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let enabled = this.config.smu.toggle_boot_item(item.key);
+                            this.notice = Some(match this.config.save() {
+                                Ok(()) => format!(
+                                    "{}：已{}开机自动应用",
+                                    item.label,
+                                    if enabled { "开启" } else { "关闭" }
+                                ),
+                                Err(error) => format!("保存参数失败：{error}"),
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(self.primary_button(
+                    "smu-settings-apply",
+                    "应用已设置项目",
+                    Self::apply_smu_settings,
+                    cx,
+                )),
             )
-            .child(controls)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id(format!("limit-boot-{}", self.selected_limit))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .py_1()
-                            .rounded(px(9.))
-                            .border_1()
-                            .border_color(if boot_enabled {
-                                self.accent_color()
-                            } else {
-                                self.border_color()
-                            })
-                            .bg(if boot_enabled {
-                                self.tinted()
-                            } else {
-                                self.sidebar_color()
-                            })
-                            .cursor_pointer()
-                            .child(self.caption("开机"))
-                            .child(self.switch(boot_enabled))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let enabled = this.config.smu.toggle_boot_item(item.key);
-                                this.notice = Some(match this.config.save() {
-                                    Ok(()) => format!(
-                                        "{}：已{}开机自动应用",
-                                        item.label,
-                                        if enabled { "开启" } else { "关闭" }
-                                    ),
-                                    Err(error) => format!("保存参数失败：{error}"),
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .child(self.primary_button(
-                        "smu-settings-apply",
-                        "应用已设置项目",
-                        Self::apply_smu_settings,
-                        cx,
-                    )),
-            )
+        )
     }
 
     pub(super) fn smu_limits(&self, available: f32, cx: &mut Context<Self>) -> Div {
@@ -558,7 +561,7 @@ impl ControlForgeApp {
             let cards = range.map(|index| {
                 let item = &LIMITS[index];
                 let value = (item.read)(&self.config.smu);
-                let selected = index == self.selected_limit;
+                let selected = self.selected_limit == Some(index);
                 let boot_enabled = self.config.smu.is_boot_item(item.key);
                 let inline_step = |delta: i32, cx: &mut Context<Self>| {
                     div()
@@ -646,10 +649,10 @@ impl ControlForgeApp {
                         {
                             this.commit_smu_input(cx);
                         }
-                        if this.selected_limit == index {
+                        if this.selected_limit == Some(index) {
                             this.open_smu_input(SmuInputTarget::Limit(index), value, window, cx);
                         } else {
-                            this.selected_limit = index;
+                            this.selected_limit = Some(index);
                             cx.notify();
                         }
                     }))

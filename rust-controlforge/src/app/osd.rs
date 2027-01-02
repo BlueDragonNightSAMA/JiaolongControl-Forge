@@ -5,14 +5,55 @@ use super::logo_vector;
 use crate::config::OsdStyle;
 use gpui::{
     div, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, rgb, AnyElement, Bounds,
-    Context, FontWeight, IntoElement, PathBuilder, Render, Rgba, Size, Window,
+    Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
+    Render, Rgba, Size, Window,
 };
 
 pub(super) enum OsdInteraction {
     None,
+    Volume {
+        percent: u8,
+        muted: bool,
+    },
     Keyboard {
         level: u8,
     },
+    Media {
+        playing: bool,
+        position_ms: Option<u64>,
+        duration_ms: Option<u64>,
+        sampled_at: Option<std::time::Instant>,
+    },
+}
+
+fn format_media_time(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+fn live_media_position(
+    position_ms: Option<u64>,
+    duration_ms: Option<u64>,
+    playing: bool,
+    sampled_at: Option<std::time::Instant>,
+) -> Option<(u64, u64, f32)> {
+    let pos = position_ms?;
+    let dur = duration_ms.filter(|&d| d > 0)?;
+    let extra = if playing {
+        sampled_at.map_or(0, |t| t.elapsed().as_millis() as u64)
+    } else {
+        0
+    };
+    let live = pos.saturating_add(extra).min(dur);
+    let ratio = (live as f64 / dur as f64).clamp(0.0, 1.0) as f32;
+    Some((live, dur, ratio))
 }
 
 struct OsdAnimState {
@@ -82,12 +123,13 @@ pub(super) struct OsdOverlay {
     pub(super) accent: u32,
     pub(super) opacity: u8,
     pub(super) scale: f32,
-    /// 浮窗外形：经典棱形飘带 / Smooth 胶囊。
+    /// 浮窗外形：经典棱形飘带 / 灵动胶囊 / Smooth 胶囊。
     pub(super) style: OsdStyle,
     pub(super) started_at: std::time::Instant,
     pub(super) anim_duration: std::time::Duration,
     pub(super) hold_duration: std::time::Duration,
     pub(super) closing: bool,
+    pub(super) dragging_volume: bool,
 }
 
 /// 胶囊类浮窗的玻璃调色板：胶囊是逐像素透明的独立浮窗，
@@ -164,8 +206,40 @@ impl Render for OsdOverlay {
         let content_alpha = state.content_alpha;
         let accent_color = rgb(self.accent);
         let (bar_fill_ratio, bar_label) = match self.interaction {
+            OsdInteraction::Volume { percent, muted } => (
+                if muted { 0.0 } else { percent as f32 / 100.0 },
+                if muted {
+                    "MUTE".to_owned()
+                } else {
+                    format!("{percent}%")
+                },
+            ),
             OsdInteraction::Keyboard { level } => {
                 (level.min(3) as f32 / 3.0, format!("LV {}/3", level.min(3)))
+            }
+            OsdInteraction::Media {
+                playing,
+                position_ms,
+                duration_ms,
+                sampled_at,
+            } => {
+                if let Some((live, dur, ratio)) =
+                    live_media_position(position_ms, duration_ms, playing, sampled_at)
+                {
+                    (
+                        ratio,
+                        format!("{} / {}", format_media_time(live), format_media_time(dur)),
+                    )
+                } else {
+                    (
+                        if playing { state.hold_remaining } else { 0.0 },
+                        if playing {
+                            "PLAYING".to_owned()
+                        } else {
+                            "PAUSED".to_owned()
+                        },
+                    )
+                }
             }
             OsdInteraction::None => (state.hold_remaining, "FORGE".to_owned()),
         };
@@ -399,6 +473,64 @@ impl OsdOverlay {
         let mut controls = div().flex().items_center().gap(px(8.0 * scale));
 
         match self.interaction {
+            OsdInteraction::Volume { percent, muted } => {
+                let fill_width = 84.0 * scale * percent as f32 / 100.0;
+                controls = controls
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(84.0 * scale))
+                            .h(px(24.0 * scale))
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(10.0 * scale))
+                                    .w(px(84.0 * scale))
+                                    .h(px(4.0 * scale))
+                                    .rounded_full()
+                                    .bg(rgb(0x3A3D48)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(10.0 * scale))
+                                    .w(px(fill_width))
+                                    .h(px(4.0 * scale))
+                                    .rounded_full()
+                                    .bg(rgb(self.accent)),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    this.dragging_volume = true;
+                                    this.update_volume_from_pointer(event.position.x.as_f32());
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                if this.dragging_volume && event.dragging() {
+                                    this.update_volume_from_pointer(event.position.x.as_f32());
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.finish_volume_drag(cx)),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.finish_volume_drag(cx)),
+                            ),
+                    )
+                    .child(self.control_button(
+                        if muted { "取消静音" } else { "静音" },
+                        |this, cx| this.toggle_mute(cx),
+                        cx,
+                    ));
+            }
             OsdInteraction::Keyboard { level } => {
                 for selected_level in 0..=3 {
                     let selected = selected_level <= level;
@@ -415,6 +547,24 @@ impl OsdOverlay {
                             })),
                     );
                 }
+            }
+            OsdInteraction::Media { playing, .. } => {
+                controls = controls
+                    .child(self.control_button(
+                        "上一曲",
+                        |this, _| this.send_media_command("prev"),
+                        cx,
+                    ))
+                    .child(self.control_button(
+                        if playing { "暂停" } else { "播放" },
+                        |this, cx| this.toggle_playback(cx),
+                        cx,
+                    ))
+                    .child(self.control_button(
+                        "下一曲",
+                        |this, _| this.send_media_command("next"),
+                        cx,
+                    ));
             }
             OsdInteraction::None => {}
         }
@@ -629,12 +779,97 @@ impl OsdOverlay {
             .into_any_element()
     }
 
+    fn control_button(
+        &self,
+        label: &'static str,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let scale = self.scale;
+        div()
+            .id(format!("osd-control-{label}"))
+            .min_w(px(24.0 * scale))
+            .h(px(28.0 * scale))
+            .px(px(5.0 * scale))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0x282B36))
+            .text_color(rgb(0xFFFFFF))
+            .text_size(px(9.0 * scale))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+            .child(label)
+    }
+
+    fn update_volume_from_pointer(&mut self, pointer_x: f32) {
+        if let OsdInteraction::Volume { percent, .. } = &mut self.interaction {
+            let track_left = 320.0 * self.scale;
+            let track_width = 84.0 * self.scale;
+            *percent = (((pointer_x - track_left) / track_width) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8;
+        }
+    }
+
+    fn finish_volume_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.dragging_volume {
+            return;
+        }
+        self.dragging_volume = false;
+        if let OsdInteraction::Volume { percent, .. } = self.interaction {
+            let target = percent;
+            std::thread::spawn(move || {
+                let _ = crate::modules::audio::set_volume(target);
+            });
+        }
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if let OsdInteraction::Volume { muted, .. } = &mut self.interaction {
+            *muted = !*muted;
+            let target = *muted;
+            std::thread::spawn(move || {
+                let _ = crate::modules::audio::set_mute(target);
+            });
+            cx.notify();
+        }
+    }
+
     fn set_keyboard_level(&mut self, level: u8, cx: &mut Context<Self>) {
         self.interaction = OsdInteraction::Keyboard { level };
         self.subtitle = format!("档位 {level} / 3");
         std::thread::spawn(move || {
             let _ = crate::modules::oem::set_keyboard_brightness(level);
         });
+        cx.notify();
+    }
+
+    fn send_media_command(&self, command: &'static str) {
+        std::thread::spawn(move || {
+            let _ = crate::modules::oem::send_media_command(command);
+        });
+    }
+
+    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        self.send_media_command("playpause");
+        if let OsdInteraction::Media {
+            playing,
+            position_ms,
+            duration_ms,
+            sampled_at,
+        } = &mut self.interaction
+        {
+            if let Some((live, _, _)) =
+                live_media_position(*position_ms, *duration_ms, *playing, *sampled_at)
+            {
+                *position_ms = Some(live);
+            }
+            *sampled_at = Some(std::time::Instant::now());
+            *playing = !*playing;
+        }
         cx.notify();
     }
 }
@@ -720,7 +955,10 @@ pub(super) fn strip_osd_window_chrome(window: &Window) {
 
 #[cfg(test)]
 mod osd_tests {
-    use super::{osd_anim_state, smooth_pill_palette};
+    use super::{
+        format_media_time, live_media_position, osd_anim_state,
+        smooth_pill_palette,
+    };
 
     #[test]
     fn smooth_pill_palette_switches_between_light_and_dark() {
@@ -766,5 +1004,15 @@ mod osd_tests {
         // After total duration: finished triggers window close
         let s_done = osd_anim_state(anim * 2.0 + hold + 0.05, anim, hold);
         assert!(s_done.finished);
+    }
+
+    #[test]
+    fn formats_media_time_and_clamps_progress() {
+        assert_eq!(format_media_time(102_000), "01:42");
+        assert_eq!(format_media_time(3_725_000), "1:02:05");
+        let (_, dur, ratio) =
+            live_media_position(Some(60_000), Some(120_000), false, None).unwrap();
+        assert_eq!(dur, 120_000);
+        assert!((ratio - 0.5).abs() < 1e-4);
     }
 }
