@@ -5640,9 +5640,9 @@ impl ControlForgeApp {
                         }
                         this.battery_message = if status.supported {
                             format!(
-                                "只读状态已更新：EC {}，电量 {}%",
+                                "只读状态已更新：EC {}，电量 {}",
                                 status.version_text(),
-                                status.soc
+                                battery_soc_text(&status)
                             )
                         } else {
                             format!(
@@ -5697,9 +5697,9 @@ impl ControlForgeApp {
                 match result {
                     Ok(status) => {
                         this.battery_message = format!(
-                            "已启用原生阈值 {low}-{high}%（{}，电量 {}%）",
+                            "已启用原生阈值 {low}-{high}%（{}，电量 {}）",
                             status.mode_text(),
-                            status.soc
+                            battery_soc_text(&status)
                         );
                         this.battery = Some(status);
                     }
@@ -5731,9 +5731,9 @@ impl ControlForgeApp {
                 match result {
                     Ok(status) => {
                         this.battery_message = format!(
-                            "已恢复默认充电策略（{}，电量 {}%）",
+                            "已恢复默认充电策略（{}，电量 {}）",
                             status.mode_text(),
-                            status.soc
+                            battery_soc_text(&status)
                         );
                         this.battery = Some(status);
                     }
@@ -6989,6 +6989,17 @@ impl Render for ControlForgeApp {
 fn surface_alpha_app(mut color: gpui::Rgba, alpha: f32) -> gpui::Rgba {
     color.a = alpha.clamp(0.0, 1.0);
     color
+}
+
+/// 电池状态里的电量文本：EC 与系统电量计读数不同时同时给出两者，
+/// 避免界面只显示 EC 80% 而 Windows 任务栏显示 93% 造成困惑。
+fn battery_soc_text(status: &crate::modules::battery::BatteryStatus) -> String {
+    match status.os_soc {
+        Some(os_soc) if os_soc != status.soc => {
+            format!("EC {}% / 系统 {}%", status.soc, os_soc)
+        }
+        _ => format!("{}%", status.soc),
+    }
 }
 
 #[cfg(target_os = "windows")]
