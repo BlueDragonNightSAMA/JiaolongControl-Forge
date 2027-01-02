@@ -132,10 +132,40 @@ impl Default for StartupConfig {
     }
 }
 
+/// OSD 浮窗外形样式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdStyle {
+    /// 经典棱形金属飘带（原有样式）。
+    #[default]
+    Ribbon,
+    /// 灵动胶囊：圆角药丸外形，表面质感跟随「外观 → 背景质感」。
+    Capsule,
+}
+
+impl OsdStyle {
+    pub const ALL: [Self; 2] = [Self::Ribbon, Self::Capsule];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ribbon => "经典棱形",
+            Self::Capsule => "灵动胶囊",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Ribbon => "金属斜切飘带，带顶部刻度条与图标",
+            Self::Capsule => "圆角药丸浮窗，质感取用当前「背景质感」",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OsdConfig {
     pub enabled: bool,
+    pub style: OsdStyle,
     pub show_volume: bool,
     pub show_lock_keys: bool,
     pub show_keyboard_backlight: bool,
@@ -159,6 +189,7 @@ impl Default for OsdConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            style: OsdStyle::Ribbon,
             show_volume: true,
             show_lock_keys: true,
             show_keyboard_backlight: true,
@@ -959,6 +990,12 @@ impl AppConfig {
                 };
             }
             copy_osd_bool!("Enabled", enabled);
+            if let Some(value) = yaml_string(osd, "Style") {
+                config.osd.style = match value.trim().to_ascii_lowercase().as_str() {
+                    "capsule" | "island" | "灵动胶囊" => OsdStyle::Capsule,
+                    _ => OsdStyle::Ribbon,
+                };
+            }
             copy_osd_bool!("ShowVolume", show_volume);
             copy_osd_bool!("ShowLockKeys", show_lock_keys);
             copy_osd_bool!("ShowKeyboardBacklight", show_keyboard_backlight);

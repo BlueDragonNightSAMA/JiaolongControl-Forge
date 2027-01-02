@@ -1,5 +1,6 @@
 mod backdrop;
 mod brand;
+mod file_picker;
 mod limits;
 mod logo_vector;
 mod native_dialogs;
@@ -9,7 +10,8 @@ mod theme;
 mod ui;
 use osd::{OsdInteraction, OsdOverlay};
 use crate::config::{
-    AppConfig, BackdropMaterial, BackgroundTint, CpuConfig, CpuProfile, FanPoint, PerformanceMode,
+    AppConfig, BackdropMaterial, BackgroundTint, CpuConfig, CpuProfile, FanPoint, OsdStyle,
+    PerformanceMode,
 };
 use crate::modules::system_info::{
     query_overview, SystemOverview, TelemetrySampler, TelemetrySnapshot,
@@ -61,7 +63,6 @@ enum Page {
     Battery,
     Keyboard,
     Osd,
-    General,
     Settings,
     Appearance,
 }
@@ -141,6 +142,8 @@ pub struct ControlForgeApp {
     notification_center_open: bool,
     notification_scroll: ScrollHandle,
     native_dialog_open: bool,
+    /// 应用内背景图片 / GIF 选择浮层（替代系统 Shell 文件对话框）。
+    file_picker: Option<file_picker::FilePicker>,
     system_overview: Option<SystemOverview>,
     system_info_loading: bool,
     system_info_message: String,
@@ -307,6 +310,7 @@ impl ControlForgeApp {
             notification_center_open: false,
             notification_scroll: ScrollHandle::new(),
             native_dialog_open: false,
+            file_picker: None,
             system_overview: None,
             system_info_loading: false,
             system_info_message: "点击刷新，读取 CPU、GPU、Windows 和内存信息".into(),
@@ -1172,7 +1176,8 @@ impl ControlForgeApp {
         if page == Page::Gpu && self.gpu_devices.is_empty() && !self.gpu_devices_loading {
             self.refresh_gpu_device_info(cx);
         }
-        if page == Page::General {
+        if page == Page::Settings && self.sections.current(Page::Settings) == Some(Section::General)
+        {
             self.refresh_lock_states(cx);
         }
         if page == Page::Osd {
@@ -1991,6 +1996,8 @@ impl ControlForgeApp {
         let opacity = self.config.osd.opacity;
         let animation_ms = self.config.osd.animation_ms.clamp(120, 3000);
         let hold_ms = duration_ms.clamp(500, 10_000);
+        let style = self.config.osd.style;
+        let material = self.effective_material();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2015,6 +2022,8 @@ impl ControlForgeApp {
                     accent,
                     opacity,
                     scale,
+                    style,
+                    material,
                     started_at: std::time::Instant::now(),
                     anim_duration: std::time::Duration::from_millis(u64::from(animation_ms)),
                     hold_duration: std::time::Duration::from_millis(u64::from(hold_ms)),
@@ -2613,7 +2622,9 @@ impl ControlForgeApp {
                     Ok(()) => format!("{label}：设备已接受请求"),
                     Err(error) => format!("{label}失败：{error}"),
                 });
-                if this.page == Page::General {
+                if this.page == Page::Settings
+                    && this.sections.current(Page::Settings) == Some(Section::General)
+                {
                     this.refresh_lock_states(cx);
                 }
                 cx.notify();
@@ -4592,186 +4603,6 @@ impl ControlForgeApp {
         .detach();
     }
 
-    fn general_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let lock_items = [
-            (LockKey::Caps, "大写键锁定"),
-            (LockKey::Num, "数字键锁定"),
-            (LockKey::Fn, "功能键锁定"),
-            (LockKey::Touchpad, "触摸板锁定"),
-        ];
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(self.page_title("常规设置", "设备快捷开关。"))
-            .child(
-                self.panel()
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .child(self.section_label(Icon::Keys, "锁定控制"))
-                            .child(self.step_button(
-                                "refresh-lock-states",
-                                if self.lock_states_loading {
-                                    "读取中…"
-                                } else {
-                                    "刷新状态"
-                                },
-                                Self::refresh_lock_states,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(if available >= 800. { 4 } else { 2 })
-                            .gap_2()
-                            .children(lock_items.into_iter().enumerate().map(
-                                |(index, (key, label))| {
-                                    let status = match self.lock_states[index] {
-                                        Some(true) => "已开启",
-                                        Some(false) => "已关闭",
-                                        None if self.lock_states_loading => "读取中…",
-                                        None => "未知",
-                                    };
-                                    div()
-                                        .id(format!("lock-control-{index}"))
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(px(9.))
-                                        .border_1()
-                                        .border_color(self.border_color())
-                                        .bg(self.sidebar_color())
-                                        .cursor_pointer()
-                                        .when(self.hardware_action_pending, |this| {
-                                            this.opacity(0.5)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_lock(key, cx)
-                                        }))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .hover(|d| d.bg(self.tinted()))
-                                        .child(label)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(self.caption(status))
-                                                .when_some(self.lock_states[index], |d, on| {
-                                                    d.child(self.switch(on))
-                                                }),
-                                        )
-                                },
-                            )),
-                    ),
-            )
-            .child(
-                self.panel()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .child(self.heading("机身 Logo 灯"))
-                    .child({
-                        let logo_is_on = self.logo_light == Some(true);
-                        let logo_is_off = self.logo_light == Some(false);
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(self.caption(match self.logo_light {
-                                Some(true) => "当前：已开启",
-                                Some(false) => "当前：已关闭",
-                                None => "当前：未知",
-                            }))
-                            .child(
-                                div()
-                                    .id("logo-light-on")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .cursor_pointer()
-                                    .when(logo_is_on, |d| {
-                                        d.bg(self.accent_color()).text_color(self.on_accent())
-                                    })
-                                    .when(!logo_is_on, |d| {
-                                        d.border_1()
-                                            .border_color(self.border_color())
-                                            .bg(self.sidebar_color())
-                                            .hover(|h| h.bg(self.tinted()))
-                                    })
-                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.logo_light = Some(true);
-                                        this.run_hardware_action(
-                                            "开启 Logo 灯",
-                                            || crate::modules::oem::set_logo_light(true),
-                                            cx,
-                                        )
-                                    }))
-                                    .child("开启"),
-                            )
-                            .child(
-                                div()
-                                    .id("logo-light-off")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .cursor_pointer()
-                                    .when(logo_is_off, |d| {
-                                        d.bg(self.accent_color()).text_color(self.on_accent())
-                                    })
-                                    .when(!logo_is_off, |d| {
-                                        d.border_1()
-                                            .border_color(self.border_color())
-                                            .bg(self.sidebar_color())
-                                            .hover(|h| h.bg(self.tinted()))
-                                    })
-                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.logo_light = Some(false);
-                                        this.run_hardware_action(
-                                            "关闭 Logo 灯",
-                                            || crate::modules::oem::set_logo_light(false),
-                                            cx,
-                                        )
-                                    }))
-                                    .child("关闭"),
-                            )
-                    }),
-            )
-            .child(
-                self.panel()
-                    .gap_2()
-                    .child(self.heading("控制偏好"))
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(if available >= 650. { 2 } else { 1 })
-                            .gap_2()
-                            .child(self.config_toggle(
-                                "general-merge-fan-curves",
-                                "合并 CPU / GPU 风扇曲线",
-                                self.config.fan.merge_curves,
-                                "fan.merge_curves",
-                                cx,
-                            ))
-                            .child(self.config_toggle(
-                                "general-cpu-per-core-optimizer",
-                                "CPU 页面使用分核心偏移",
-                                self.config.startup.cpu_curve_optimizer_per_core,
-                                "startup.cpu_curve_optimizer_per_core",
-                                cx,
-                            )),
-                    )
-                    .child(self.caption("合并后，自动风扇控制会使用同一条温度曲线。")),
-            )
-    }
-
     fn toggle_config_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
         if field == "startup.auto_start" {
             let enabled = !self.config.startup.auto_start;
@@ -4926,6 +4757,16 @@ impl ControlForgeApp {
 
     fn set_osd_position(&mut self, position: &'static str, cx: &mut Context<Self>) {
         self.config.osd.position = position.into();
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    fn set_osd_style(&mut self, style: OsdStyle, cx: &mut Context<Self>) {
+        self.config.osd.style = style;
+        self.notice = Some(format!(
+            "OSD 浮窗样式已切换为「{}」，可点「预览浮窗」查看效果",
+            style.label()
+        ));
         let _ = self.config.save();
         cx.notify();
     }
@@ -5403,46 +5244,6 @@ impl ControlForgeApp {
             .when(self.hardware_action_pending, |this| this.opacity(0.5))
             .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
             .child(label.to_owned())
-    }
-
-    fn pick_background(&mut self, cx: &mut Context<Self>) {
-        if self.native_dialog_open {
-            return;
-        }
-        self.native_dialog_open = true;
-        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 };
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(native_dialogs::pick_image_path(hwnd));
-        });
-        cx.spawn(async move |this, cx| {
-            let result = receiver.await;
-            let _ = this.update(cx, |this, cx| {
-                this.native_dialog_open = false;
-                match result {
-                    Ok(Ok(Some(path))) => {
-                        let file_path = std::path::PathBuf::from(&path);
-                        if file_path.is_file() {
-                            this.config.appearance.background_image = Some(file_path);
-                            this.save_appearance(cx);
-                        } else {
-                            this.notice = Some(format!("所选背景文件不存在或无法读取：{path}"));
-                            cx.notify();
-                        }
-                    }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(error)) => {
-                        this.notice = Some(error);
-                        cx.notify();
-                    }
-                    Err(_) => {
-                        this.notice = Some("文件选择器任务中断".into());
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
     }
 
     fn save_appearance(&mut self, cx: &mut Context<Self>) {
@@ -6840,7 +6641,6 @@ impl Render for ControlForgeApp {
             Page::Battery => self.battery_page(available, cx).into_any_element(),
             Page::Keyboard => self.keyboard_page(available, cx).into_any_element(),
             Page::Osd => self.osd_page(available, cx).into_any_element(),
-            Page::General => self.general_page(available, cx).into_any_element(),
             Page::Settings => self.settings_page(available, cx).into_any_element(),
             Page::Appearance => self.appearance_page(available, cx).into_any_element(),
         };
@@ -6941,6 +6741,7 @@ impl Render for ControlForgeApp {
             .when_some(self.fan_node_editor.clone(), |d, editor| {
                 d.child(self.fan_node_editor_modal(&editor, cx))
             })
+            .when(self.file_picker.is_some(), |d| d.child(self.picker_modal(cx)))
             .when_some(
                 self.notification_toast
                     .clone()

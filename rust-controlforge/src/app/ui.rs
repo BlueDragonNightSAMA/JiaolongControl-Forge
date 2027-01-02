@@ -342,7 +342,6 @@ impl ControlForgeApp {
             (Page::Battery, Icon::Battery, "电池阈值"),
             (Page::Keyboard, Icon::Keys, "键盘"),
             (Page::Osd, Icon::Display, "OSD"),
-            (Page::General, Icon::Controls, "常规设置"),
             (Page::Appearance, Icon::Color, "外观"),
         ];
         let button = |page: Page, k: Icon, title: &'static str, cx: &mut Context<Self>| {
@@ -354,7 +353,6 @@ impl ControlForgeApp {
                     Page::RyzenSmu => "SMU",
                     Page::Fan => "风扇",
                     Page::Battery => "电池",
-                    Page::General => "常规",
                     _ => title,
                 }
             } else {
@@ -407,7 +405,7 @@ impl ControlForgeApp {
             if self.extreme_performance && page != Page::Dashboard {
                 continue;
             }
-            if page == Page::General {
+            if page == Page::Appearance {
                 nav = nav.child(
                     div()
                         .mx_4()

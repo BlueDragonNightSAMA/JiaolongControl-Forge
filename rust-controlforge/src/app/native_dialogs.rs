@@ -257,6 +257,9 @@ mod windows_impl {
     /// Common Item Dialog 是 Vista+ 官方推荐路径，但本机实测在 GPUI 工作线程
     /// 里同样会创建出不可见对话框，因此另开观察线程主动显示（见
     /// [`reveal_dialog_when_hidden`]）。
+    /// 已停用：本进程内 Shell 公共对话框的视图区不会初始化（见 `file_picker.rs` 模块说明），
+    /// 背景图选择改走应用内浮层；保留该实现仅供取色路径参考与后续排查。
+    #[allow(dead_code)]
     pub(crate) fn pick_image_path(owner: isize) -> Result<Option<String>, String> {
         let _apartment = ComApartment::enter();
         let dialog_thread = unsafe { GetCurrentThreadId() };

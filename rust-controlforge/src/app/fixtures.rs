@@ -73,7 +73,6 @@ pub async fn render_fixtures(cx: &mut gpui::AsyncApp) {
             Page::Fan,
             Page::Keyboard,
             Page::Osd,
-            Page::General,
             Page::Settings,
             Page::RyzenSmu,
         ];
@@ -82,6 +81,7 @@ pub async fn render_fixtures(cx: &mut gpui::AsyncApp) {
             (Page::RyzenSmu, Telemetry),
             (Page::Gpu, Tuning),
             (Page::Settings, Startup),
+            (Page::Settings, General),
             (Page::Settings, Performance),
             (Page::Osd, Layout),
             (Page::Osd, Preview),

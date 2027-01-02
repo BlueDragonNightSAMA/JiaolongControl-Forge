@@ -2,9 +2,11 @@
 //! 从 `app.rs` 拆出，保持纯 Rust + GPUI、零额外依赖。
 
 use super::logo_vector;
+use crate::config::{BackdropMaterial, OsdStyle};
 use gpui::{
-    div, point, prelude::*, px, rgb, Bounds, Context, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, Render, Size, Window,
+    div, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, rgb, AnyElement, Bounds,
+    Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
+    Render, Rgba, Size, Window,
 };
 
 pub(super) enum OsdInteraction {
@@ -117,11 +119,58 @@ pub(super) struct OsdOverlay {
     pub(super) accent: u32,
     pub(super) opacity: u8,
     pub(super) scale: f32,
+    /// 浮窗外形：经典棱形飘带 / 灵动胶囊。
+    pub(super) style: OsdStyle,
+    /// 灵动胶囊的表面质感来源（跟随「外观 → 背景质感」当前生效材质）。
+    pub(super) material: BackdropMaterial,
     pub(super) started_at: std::time::Instant,
     pub(super) anim_duration: std::time::Duration,
     pub(super) hold_duration: std::time::Duration,
     pub(super) closing: bool,
     pub(super) dragging_volume: bool,
+}
+
+/// 灵动胶囊材质调色板：与主窗口材质语义一致——亚克力最通透、Mica 带柔和底色、
+/// Mica Alt 对比稍强、纯色完全不透明。
+struct CapsulePalette {
+    top: Rgba,
+    bottom: Rgba,
+    rim: Rgba,
+    highlight: Rgba,
+    subtext: Rgba,
+}
+
+fn capsule_palette(material: BackdropMaterial) -> CapsulePalette {
+    match material {
+        BackdropMaterial::Solid => CapsulePalette {
+            top: rgba(0x1B1D24FF),
+            bottom: rgba(0x0D0E13FF),
+            rim: rgba(0xFFFFFF2E),
+            highlight: rgba(0xFFFFFF26),
+            subtext: rgba(0xB4B9C6FF),
+        },
+        BackdropMaterial::Mica => CapsulePalette {
+            top: rgba(0x262A36E6),
+            bottom: rgba(0x14161FD9),
+            rim: rgba(0xFFFFFF3D),
+            highlight: rgba(0xFFFFFF40),
+            subtext: rgba(0xC3C7D4E6),
+        },
+        BackdropMaterial::MicaAlt => CapsulePalette {
+            top: rgba(0x2E3342D9),
+            bottom: rgba(0x171A24CC),
+            rim: rgba(0xFFFFFF47),
+            highlight: rgba(0xFFFFFF52),
+            subtext: rgba(0xC8CCD9E6),
+        },
+        BackdropMaterial::Acrylic => CapsulePalette {
+            top: rgba(0x1E212AC2),
+            bottom: rgba(0x0F1116B0),
+            rim: rgba(0xFFFFFF5C),
+            highlight: rgba(0xFFFFFF66),
+            subtext: rgba(0xCDD1DEE6),
+        },
+    }
 }
 
 impl Render for OsdOverlay {
@@ -138,104 +187,7 @@ impl Render for OsdOverlay {
         } else if !state.finished {
             window.request_animation_frame();
         }
-        let mut controls = div().flex().items_center().gap(px(8.0 * scale));
-
-        match self.interaction {
-            OsdInteraction::Volume { percent, muted } => {
-                let fill_width = 84.0 * scale * percent as f32 / 100.0;
-                controls = controls
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(84.0 * scale))
-                            .h(px(24.0 * scale))
-                            .cursor_pointer()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(10.0 * scale))
-                                    .w(px(84.0 * scale))
-                                    .h(px(4.0 * scale))
-                                    .rounded_full()
-                                    .bg(rgb(0x3A3D48)),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(10.0 * scale))
-                                    .w(px(fill_width))
-                                    .h(px(4.0 * scale))
-                                    .rounded_full()
-                                    .bg(rgb(self.accent)),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                    this.dragging_volume = true;
-                                    this.update_volume_from_pointer(event.position.x.as_f32());
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                                if this.dragging_volume && event.dragging() {
-                                    this.update_volume_from_pointer(event.position.x.as_f32());
-                                    cx.notify();
-                                }
-                            }))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.finish_volume_drag(cx)),
-                            )
-                            .on_mouse_up_out(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.finish_volume_drag(cx)),
-                            ),
-                    )
-                    .child(self.control_button(
-                        if muted { "取消静音" } else { "静音" },
-                        |this, cx| this.toggle_mute(cx),
-                        cx,
-                    ));
-            }
-            OsdInteraction::Keyboard { level } => {
-                for selected_level in 0..=3 {
-                    let selected = selected_level <= level;
-                    controls = controls.child(
-                        div()
-                            .id(format!("osd-keyboard-level-{selected_level}"))
-                            .w(px(12.0 * scale))
-                            .h(px(12.0 * scale))
-                            .rounded(px(2.0 * scale))
-                            .bg(rgb(if selected { self.accent } else { 0x3A3D48 }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_keyboard_level(selected_level, cx)
-                            })),
-                    );
-                }
-            }
-            OsdInteraction::Media { playing, .. } => {
-                controls = controls
-                    .child(self.control_button(
-                        "上一曲",
-                        |this, _| this.send_media_command("prev"),
-                        cx,
-                    ))
-                    .child(self.control_button(
-                        if playing { "暂停" } else { "播放" },
-                        |this, cx| this.toggle_playback(cx),
-                        cx,
-                    ))
-                    .child(self.control_button(
-                        "下一曲",
-                        |this, _| this.send_media_command("next"),
-                        cx,
-                    ));
-            }
-            OsdInteraction::None => {}
-        }
+        let controls = self.build_controls(scale, cx);
 
         let base_opacity = (self.opacity.clamp(30, 100) as f32) / 100.0;
         let ribbon_w = 480.0 * scale;
@@ -284,6 +236,21 @@ impl Render for OsdOverlay {
             }
             OsdInteraction::None => (state.hold_remaining, "FORGE".to_owned()),
         };
+
+        if self.style == OsdStyle::Capsule {
+            return self
+                .capsule_view(
+                    scale,
+                    state.expand_t,
+                    state.content_alpha,
+                    controls,
+                    bar_fill_ratio,
+                    bar_label,
+                    accent_color,
+                    base_opacity,
+                )
+                .into_any_element();
+        }
         let ribbon_path =
             move |bounds: gpui::Bounds<gpui::Pixels>, inset: f32, stroke: Option<f32>| {
                 let x0 = bounds.origin.x + px(inset);
@@ -483,10 +450,243 @@ impl Render for OsdOverlay {
                             .child(controls),
                     ),
             )
+            .into_any_element()
     }
 }
 
 impl OsdOverlay {
+    fn build_controls(&self, scale: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let mut controls = div().flex().items_center().gap(px(8.0 * scale));
+
+        match self.interaction {
+            OsdInteraction::Volume { percent, muted } => {
+                let fill_width = 84.0 * scale * percent as f32 / 100.0;
+                controls = controls
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(84.0 * scale))
+                            .h(px(24.0 * scale))
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(10.0 * scale))
+                                    .w(px(84.0 * scale))
+                                    .h(px(4.0 * scale))
+                                    .rounded_full()
+                                    .bg(rgb(0x3A3D48)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(10.0 * scale))
+                                    .w(px(fill_width))
+                                    .h(px(4.0 * scale))
+                                    .rounded_full()
+                                    .bg(rgb(self.accent)),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    this.dragging_volume = true;
+                                    this.update_volume_from_pointer(event.position.x.as_f32());
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                if this.dragging_volume && event.dragging() {
+                                    this.update_volume_from_pointer(event.position.x.as_f32());
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.finish_volume_drag(cx)),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.finish_volume_drag(cx)),
+                            ),
+                    )
+                    .child(self.control_button(
+                        if muted { "取消静音" } else { "静音" },
+                        |this, cx| this.toggle_mute(cx),
+                        cx,
+                    ));
+            }
+            OsdInteraction::Keyboard { level } => {
+                for selected_level in 0..=3 {
+                    let selected = selected_level <= level;
+                    controls = controls.child(
+                        div()
+                            .id(format!("osd-keyboard-level-{selected_level}"))
+                            .w(px(12.0 * scale))
+                            .h(px(12.0 * scale))
+                            .rounded(px(2.0 * scale))
+                            .bg(rgb(if selected { self.accent } else { 0x3A3D48 }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_keyboard_level(selected_level, cx)
+                            })),
+                    );
+                }
+            }
+            OsdInteraction::Media { playing, .. } => {
+                controls = controls
+                    .child(self.control_button(
+                        "上一曲",
+                        |this, _| this.send_media_command("prev"),
+                        cx,
+                    ))
+                    .child(self.control_button(
+                        if playing { "暂停" } else { "播放" },
+                        |this, cx| this.toggle_playback(cx),
+                        cx,
+                    ))
+                    .child(self.control_button(
+                        "下一曲",
+                        |this, _| this.send_media_command("next"),
+                        cx,
+                    ));
+            }
+            OsdInteraction::None => {}
+        }
+        controls
+    }
+
+    /// 灵动胶囊：圆角药丸浮窗，宽度由收缩态圆形展开为长胶囊，质感取用当前背景材质。
+    fn capsule_view(
+        &self,
+        scale: f32,
+        expand_t: f32,
+        content_alpha: f32,
+        controls: gpui::Div,
+        bar_fill_ratio: f32,
+        bar_label: String,
+        accent: Rgba,
+        base_opacity: f32,
+    ) -> AnyElement {
+        let capsule_w = 448.0 * scale;
+        let capsule_h = 76.0 * scale;
+        let width = capsule_h + (capsule_w - capsule_h) * expand_t.clamp(0.0, 1.0);
+        let alpha = base_opacity * (0.35 + 0.65 * (expand_t * 2.2).clamp(0.0, 1.0));
+        let palette = capsule_palette(self.material);
+        let track_w = (capsule_w - 56.0 * scale).max(0.0);
+        let fill_w = track_w * bar_fill_ratio.clamp(0.0, 1.0);
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .relative()
+                    .w(px(width))
+                    .h(px(capsule_h))
+                    .rounded(px(capsule_h * 0.5))
+                    .overflow_hidden()
+                    .opacity(alpha)
+                    .border_1()
+                    .border_color(palette.rim)
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(palette.top, 0.0),
+                        linear_color_stop(palette.bottom, 1.0),
+                    ))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(18.0 * scale))
+                            .right(px(18.0 * scale))
+                            .top(px(1.0))
+                            .h(px(1.0))
+                            .bg(palette.highlight),
+                    )
+                    .child(
+                        div()
+                            .size_full()
+                            .opacity(content_alpha)
+                            .pl(px(20.0 * scale))
+                            .pr(px(18.0 * scale))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0 * scale))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0 * scale))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(logo_vector::dragon_logo(36.0 * scale))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0 * scale))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0 * scale))
+                                                    .child(
+                                                        div()
+                                                            .text_color(rgb(0xFFFFFF))
+                                                            .text_size(px(13.0 * scale))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .line_clamp(1)
+                                                            .text_ellipsis()
+                                                            .child(self.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_color(palette.subtext)
+                                                            .text_size(px(9.0 * scale))
+                                                            .child(bar_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(palette.subtext)
+                                                    .text_size(px(10.0 * scale))
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
+                                                    .child(self.subtitle.clone()),
+                                            ),
+                                    ),
+                            )
+                            .child(controls),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(7.0 * scale))
+                            .left(px((capsule_w - track_w) * 0.5))
+                            .w(px(track_w))
+                            .h(px(3.0 * scale))
+                            .rounded_full()
+                            .bg(rgba(0xFFFFFF24))
+                            .child(
+                                div()
+                                    .w(px(fill_w))
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(accent),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn control_button(
         &self,
         label: &'static str,
