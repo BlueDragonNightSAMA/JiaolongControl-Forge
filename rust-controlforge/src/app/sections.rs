@@ -854,7 +854,7 @@ impl ControlForgeApp {
                             ),
                             (
                                 "osd.show_perf_telemetry",
-                                "附带温度与转速",
+                                "附带温度 / 风扇 / 电量",
                                 o.show_perf_telemetry,
                             ),
                         ],
@@ -892,6 +892,7 @@ impl ControlForgeApp {
                                 let id = match style {
                                     OsdStyle::Ribbon => "osd-style-ribbon",
                                     OsdStyle::Capsule => "osd-style-capsule",
+                                    OsdStyle::SmoothPill => "osd-style-smooth-pill",
                                 };
                                 self.cell()
                                     .id(id)
@@ -925,7 +926,7 @@ impl ControlForgeApp {
                         ),
                     )
                     .child(self.caption(
-                        "灵动胶囊采用亚克力半透明质感（半透明玻璃底 + 顶部高光 + 亮边描边，可透出桌面）；位置、缩放、不透明度与时长沿用下方设置。",
+                        "灵动胶囊采用亚克力半透明质感；Smooth 胶囊参考 fursonek/Smooth 的玻璃层级（底色 tint + 顶部高光 + 亮边描边），配色随系统深浅色即时切换；三类样式均支持「附带温度 / 风扇 / 电量」扩展信息 chip 行。位置、缩放、不透明度与时长沿用下方设置。",
                     ));
                 let mut position = self
                     .panel()

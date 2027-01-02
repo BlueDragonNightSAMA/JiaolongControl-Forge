@@ -88,6 +88,9 @@ pub(super) fn base_wash(material: BackdropMaterial) -> f32 {
         BackdropMaterial::Mica => 0.55,
         BackdropMaterial::MicaAlt => 0.52,
         BackdropMaterial::Acrylic => 0.66,
+        // Smooth 玻璃：参考 Smooth 的「backdrop + 轻 tint」层级，叠层更透，
+        // 让实时模糊的桌面与后方窗口更多地透出来。
+        BackdropMaterial::SmoothGlass => 0.45,
         BackdropMaterial::Solid => 1.0,
     }
 }
@@ -98,6 +101,7 @@ pub(super) fn frame_wash(material: BackdropMaterial) -> f32 {
         BackdropMaterial::Mica => 0.50,
         BackdropMaterial::MicaAlt => 0.54,
         BackdropMaterial::Acrylic => 0.64,
+        BackdropMaterial::SmoothGlass => 0.42,
         BackdropMaterial::Solid => 1.0,
     }
 }
@@ -110,6 +114,7 @@ pub(super) fn panel_wash(material: BackdropMaterial) -> f32 {
     match material {
         BackdropMaterial::Mica | BackdropMaterial::MicaAlt => 0.84,
         BackdropMaterial::Acrylic => 0.90,
+        BackdropMaterial::SmoothGlass => 0.82,
         BackdropMaterial::Solid => 1.0,
     }
 }
@@ -153,10 +158,12 @@ pub(super) fn apply(window: &mut Window, requested: BackdropMaterial, dark: bool
         BackdropMaterial::MicaAlt => {
             window.set_background_appearance(WindowBackgroundAppearance::MicaAltBackdrop);
         }
-        BackdropMaterial::Acrylic => {
+        BackdropMaterial::Acrylic | BackdropMaterial::SmoothGlass => {
             // GPUI 0.3.0 没有 Acrylic 变体，但渲染器只有非 Opaque 才清成透明（0,0,0,0），
             // 系统材质才能透出来。因此先让 GPUI 进入 MicaBackdrop 状态（透明清屏），
-            // 再把 DWM 素材类型改成 DWMSBT_TRANSIENTWINDOW(3) 即亚克力。
+            // 再把 DWM 素材类型改成 DWMSBT_TRANSIENTWINDOW(3) 即亚克力实时模糊。
+            // Smooth 玻璃走同一条 DWM 路径，深浅色由调用方的 dark 标志驱动
+            // （配合主窗口 WM_SETTINGCHANGE 监听即可随系统深浅色即时切换）。
             window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
             set_system_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW);
         }
@@ -172,6 +179,34 @@ fn apply_gpui_only(window: &mut Window, material: BackdropMaterial) {
     window.set_background_appearance(match material {
         BackdropMaterial::Mica => WindowBackgroundAppearance::MicaBackdrop,
         BackdropMaterial::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
-        BackdropMaterial::Acrylic | BackdropMaterial::Solid => WindowBackgroundAppearance::Opaque,
+        BackdropMaterial::Acrylic | BackdropMaterial::SmoothGlass | BackdropMaterial::Solid => {
+            WindowBackgroundAppearance::Opaque
+        }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_material_washes_are_bounded() {
+        for material in BackdropMaterial::ALL {
+            for wash in [base_wash(material), frame_wash(material), panel_wash(material)] {
+                assert!((0.0..=1.0).contains(&wash), "{material:?} wash {wash}");
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_glass_is_lighter_than_acrylic() {
+        // Smooth 玻璃的核心差异：叠层更轻透，让实时模糊更多地透出来。
+        assert!(base_wash(BackdropMaterial::SmoothGlass) < base_wash(BackdropMaterial::Acrylic));
+        assert!(
+            frame_wash(BackdropMaterial::SmoothGlass) < frame_wash(BackdropMaterial::Acrylic)
+        );
+        assert!(
+            panel_wash(BackdropMaterial::SmoothGlass) < panel_wash(BackdropMaterial::Acrylic)
+        );
+    }
 }

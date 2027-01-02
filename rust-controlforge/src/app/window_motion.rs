@@ -17,6 +17,7 @@ mod win32 {
     pub(super) const SWP_FRAME_FLAGS: u32 = 0x0037; // NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
     pub(super) const SW_HIDE: i32 = 0;
     pub(super) const WM_SHOWWINDOW: u32 = 0x0018;
+    pub(super) const WM_SETTINGCHANGE: u32 = 0x001A;
     pub(super) const WM_TIMER: u32 = 0x0113;
     pub(super) const WM_NCDESTROY: u32 = 0x0082;
     pub(super) const WM_APP: u32 = 0x8000;
@@ -86,6 +87,9 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 static ENTRY_FADE: AtomicBool = AtomicBool::new(true);
 /// 主窗口子类是否已安装。
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// 收到系统深浅色切换广播（WM_SETTINGCHANGE "ImmersiveColorSet"）。
+/// 由 app.rs 的轻量监听循环取走，用于材质与配色即时跟随系统主题。
+static THEME_CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn configure(transition: bool, entry_fade: bool) {
     ENABLED.store(transition, Ordering::Relaxed);
@@ -98,6 +102,33 @@ pub(super) fn transitions_enabled() -> bool {
 
 pub(super) fn entry_fade_enabled() -> bool {
     transitions_enabled() && ENTRY_FADE.load(Ordering::Relaxed)
+}
+
+/// 取走并清零「系统深浅色已切换」标志（仅在确实收到广播时为 true）。
+pub(super) fn take_theme_changed() -> bool {
+    THEME_CHANGED.swap(false, Ordering::Relaxed)
+}
+
+/// 纯逻辑：判断 WM_SETTINGCHANGE 的 lParam 是否指向 "ImmersiveColorSet"。
+/// lParam 是以 NUL 结尾的 UTF-16 宽字符串指针，可能为空；最多读取 64 个字符。
+fn is_immersive_color_set(lparam: isize) -> bool {
+    if lparam == 0 {
+        return false;
+    }
+    let ptr = lparam as *const u16;
+    const MAX: usize = 64;
+    let mut chars = [0u16; MAX];
+    for (index, slot) in chars.iter_mut().enumerate() {
+        // SAFETY: Windows 保证 lParam 指向合法的 NUL 结尾宽字符串；
+        // 上限 64 字符足够容纳已知的 setting 名称并防止越界。
+        let value = unsafe { ptr.add(index).read_volatile() };
+        *slot = value;
+        if value == 0 {
+            break;
+        }
+    }
+    let name: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+    chars.starts_with(&name)
 }
 
 #[cfg(target_os = "windows")]
@@ -356,6 +387,12 @@ unsafe extern "system" fn subclass_proc(
             }
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
+        WM_SETTINGCHANGE => {
+            if is_immersive_color_set(lparam) {
+                THEME_CHANGED.store(true, Ordering::Relaxed);
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
         _ => DefSubclassProc(hwnd, msg, wparam, lparam),
     }
 }
@@ -369,5 +406,22 @@ mod tests {
         // 默认开启，实际是否播放由 Windows「动画效果」设置与用户配置共同决定。
         assert!(ENTRY_FADE.load(Ordering::Relaxed));
         assert_eq!(motion::ease_out(1.0), 1.0);
+    }
+
+    #[test]
+    fn immersive_color_set_lparam_is_recognized() {
+        let wide: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+        let ptr = wide.as_ptr() as isize;
+        assert!(is_immersive_color_set(ptr));
+        let other: Vec<u16> = "SomethingElse\0".encode_utf16().collect();
+        assert!(!is_immersive_color_set(other.as_ptr() as isize));
+        assert!(!is_immersive_color_set(0));
+    }
+
+    #[test]
+    fn take_theme_changed_clears_flag() {
+        THEME_CHANGED.store(true, Ordering::Relaxed);
+        assert!(take_theme_changed());
+        assert!(!take_theme_changed());
     }
 }

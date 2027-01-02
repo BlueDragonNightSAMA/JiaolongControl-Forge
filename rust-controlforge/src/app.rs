@@ -176,6 +176,11 @@ pub struct ControlForgeApp {
     osd_last_locks: Option<(bool, bool)>,
     osd_last_performance: Option<u8>,
     osd_last_extra_locks: Option<(Option<bool>, Option<bool>)>,
+    /// OSD 轮询缓存的电池电量与电源状态（用于 OSD 扩展信息，不新增硬件读取）。
+    osd_last_battery_soc: Option<u8>,
+    osd_last_battery_ac: Option<bool>,
+    /// 系统深浅色监听循环是否已启动。
+    theme_watch_started: bool,
     media_session: Option<crate::modules::media_session::MediaSessionSnapshot>,
     media_session_message: String,
     media_session_polling: bool,
@@ -353,6 +358,9 @@ impl ControlForgeApp {
             osd_last_locks: None,
             osd_last_performance: None,
             osd_last_extra_locks: None,
+            osd_last_battery_soc: None,
+            osd_last_battery_ac: None,
+            theme_watch_started: false,
             media_session: None,
             media_session_message: "正在等待系统媒体会话…".into(),
             media_session_polling: false,
@@ -449,6 +457,9 @@ impl ControlForgeApp {
             },
         ));
         app.start_tray_command_poll(cx);
+        // 系统深浅色切换监听：主窗口子类收到 WM_SETTINGCHANGE("ImmersiveColorSet") 后置标志，
+        // 此循环仅 1s 读一次原子标志，命中才读注册表并刷新界面，实现材质与配色即时跟随。
+        app.start_theme_watch(cx);
         // 全局功能快捷键：独立消息窗口线程，空闲时阻塞在 GetMessageW，零轮询开销。
         app.start_hotkey_listener(cx);
         {
@@ -573,6 +584,47 @@ impl ControlForgeApp {
                     this.notice = Some("已打开控制台并自动关闭极致性能模式".into());
                 }
             });
+        })
+        .detach();
+    }
+
+    /// 系统深浅色切换监听：子类收到 WM_SETTINGCHANGE("ImmersiveColorSet") 后置原子标志，
+    /// 本循环仅每秒读一次标志（无系统调用），命中时读注册表并触发整窗重绘，
+    /// 让材质、玻璃 wash 与配色随系统深浅色即时切换。极致性能模式保持静默。
+    fn start_theme_watch(&mut self, cx: &mut Context<Self>) {
+        if self.theme_watch_started {
+            return;
+        }
+        self.theme_watch_started = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1000))
+                .await;
+            let Ok(keep_alive) = this.update(cx, |this, cx| {
+                if this.extreme_performance {
+                    return true;
+                }
+                if window_motion::take_theme_changed() {
+                    let light = crate::modules::system_info::system_prefers_light_theme();
+                    if light != this.system_theme_light {
+                        this.system_theme_light = light;
+                        crate::modules::diag::log_line(
+                            "appearance",
+                            &format!(
+                                "系统深浅色切换：跟随系统主题 → {}",
+                                if light { "浅色" } else { "深色" }
+                            ),
+                        );
+                        cx.notify();
+                    }
+                }
+                true
+            }) else {
+                break;
+            };
+            if !keep_alive {
+                break;
+            }
         })
         .detach();
     }
@@ -1284,6 +1336,9 @@ impl ControlForgeApp {
                                 && prev_pad.zip(state.touchpad).is_some_and(|(a, b)| a != b);
                             this.osd_last_extra_locks =
                                 Some((state.fn_lock.or(prev_fn), state.touchpad.or(prev_pad)));
+                            // 缓存电量读数供 OSD 扩展信息使用（轮询本身已存在，不新增硬件读取）。
+                            this.osd_last_battery_soc = state.battery_present.then_some(state.soc);
+                            this.osd_last_battery_ac = Some(state.ac);
                         }
                         if changed {
                             this.show_osd_preview(cx);
@@ -1882,8 +1937,14 @@ impl ControlForgeApp {
             return;
         }
         if let Some(mode) = self.osd_last_performance {
-            self.show_osd_message(
+            let stats = if self.config.osd.show_perf_telemetry {
+                self.osd_perf_stats()
+            } else {
+                Vec::new()
+            };
+            self.show_osd_message_with_stats(
                 format!("性能模式 · {}", format_performance_mode(Some(mode))),
+                stats,
                 self.config.osd.duration_ms,
                 cx,
             );
@@ -1900,11 +1961,40 @@ impl ControlForgeApp {
         );
     }
 
+    /// OSD 扩展信息统计行：复用常驻遥测快照与 OSD 轮询已读取的电池状态，
+    /// 不发起任何新的硬件读取。
+    fn osd_perf_stats(&self) -> Vec<(String, String)> {
+        perf_stats_from(
+            self.telemetry.as_ref(),
+            self.osd_last_battery_soc,
+            self.osd_last_battery_ac,
+        )
+    }
+
     fn show_osd_message(&self, message: String, duration_ms: u32, cx: &mut Context<Self>) {
         self.show_osd_content(
             "JiaoLongControl".into(),
             message,
             OsdInteraction::None,
+            Vec::new(),
+            duration_ms,
+            cx,
+        );
+    }
+
+    /// 附带扩展信息 chip 行的消息 OSD（性能模式切换等，参考 Smooth 的信息胶囊）。
+    fn show_osd_message_with_stats(
+        &self,
+        message: String,
+        stats: Vec<(String, String)>,
+        duration_ms: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_osd_content(
+            "JiaoLongControl".into(),
+            message,
+            OsdInteraction::None,
+            stats,
             duration_ms,
             cx,
         );
@@ -1922,6 +2012,7 @@ impl ControlForgeApp {
                 percent: volume,
                 muted,
             },
+            Vec::new(),
             self.config.osd.duration_ms,
             cx,
         );
@@ -1950,6 +2041,7 @@ impl ControlForgeApp {
                 duration_ms,
                 sampled_at,
             },
+            Vec::new(),
             self.config.osd.duration_ms,
             cx,
         );
@@ -1962,6 +2054,7 @@ impl ControlForgeApp {
             OsdInteraction::Keyboard {
                 level: level.min(3),
             },
+            Vec::new(),
             self.config.osd.duration_ms,
             cx,
         );
@@ -1972,11 +2065,16 @@ impl ControlForgeApp {
         title: String,
         subtitle: String,
         interaction: OsdInteraction,
+        stats: Vec<(String, String)>,
         duration_ms: u32,
         cx: &mut Context<Self>,
     ) {
         let scale = self.config.osd.scale.clamp(60, 200) as f32 / 100.0;
-        let window_size = Size::new(px(492.0 * scale), px(108.0 * scale));
+        let style = self.config.osd.style;
+        // Smooth 胶囊更宽；三类样式在附带扩展信息行时统一加高。
+        let width_lu = if style == OsdStyle::SmoothPill { 540.0 } else { 492.0 };
+        let height_lu = if stats.is_empty() { 108.0 } else { 132.0 };
+        let window_size = Size::new(px(width_lu * scale), px(height_lu * scale));
         let bounds = cx
             .primary_display()
             .map(|display| {
@@ -2012,7 +2110,7 @@ impl ControlForgeApp {
         let opacity = self.config.osd.opacity;
         let animation_ms = self.config.osd.animation_ms.clamp(120, 3000);
         let hold_ms = duration_ms.clamp(500, 10_000);
-        let style = self.config.osd.style;
+        let dark = !self.is_light_theme();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2034,6 +2132,8 @@ impl ControlForgeApp {
                     title,
                     subtitle,
                     interaction,
+                    stats,
+                    dark,
                     accent,
                     opacity,
                     scale,
@@ -6193,8 +6293,17 @@ impl ControlForgeApp {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.))
                                             .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                            .child(option.label()),
+                                            .child(option.label())
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(self.muted_text_color())
+                                                    .child(option.description()),
+                                            ),
                                     )
                                     .when(selected, |d| {
                                         d.child(
@@ -7703,9 +7812,41 @@ fn tray_snapshot_from(
     }
 }
 
+/// OSD 扩展信息统计：温度 / 风扇 / 电量（纯函数，缺数据的项自动省略）。
+fn perf_stats_from(
+    telemetry: Option<&TelemetrySnapshot>,
+    battery_soc: Option<u8>,
+    battery_ac: Option<bool>,
+) -> Vec<(String, String)> {
+    let mut stats = Vec::with_capacity(5);
+    if let Some(telemetry) = telemetry {
+        if let Some(temp) = telemetry.cpu_temperature_c.filter(|v| *v > 0.0) {
+            stats.push(("CPU".into(), format!("{temp:.0}°C")));
+        }
+        if let Some(temp) = telemetry.gpu_temperature_c.filter(|v| *v > 0.0) {
+            stats.push(("GPU".into(), format!("{temp:.0}°C")));
+        }
+        if let Some(rpm) = telemetry
+            .cpu_fan_rpm
+            .filter(|v| *v > 0.0)
+            .or(telemetry.gpu_fan_rpm.filter(|v| *v > 0.0))
+        {
+            stats.push(("风扇".into(), format!("{rpm:.0} RPM")));
+        }
+    }
+    if let Some(soc) = battery_soc {
+        let ac = battery_ac.unwrap_or(false);
+        stats.push((
+            if ac { "充电" } else { "电量" }.into(),
+            format!("{soc}%"),
+        ));
+    }
+    stats
+}
+
 #[cfg(test)]
 mod app_tests {
-    use super::is_suppressed_notification;
+    use super::{is_suppressed_notification, perf_stats_from, TelemetrySnapshot};
 
     #[test]
     fn suppresses_legacy_startup_notifications() {
@@ -7713,6 +7854,41 @@ mod app_tests {
         assert!(is_suppressed_notification("正在后台应用启动设置..."));
         assert!(is_suppressed_notification("启动设置已应用"));
         assert!(!is_suppressed_notification("启动设置部分失败：SMU 驱动未安装"));
+    }
+
+    #[test]
+    fn perf_stats_skip_missing_values_and_show_battery_state() {
+        // 无遥测、无电池：为空。
+        assert!(perf_stats_from(None, None, None).is_empty());
+
+        // 全量遥测 + 电池（AC 接入显示「充电」）。
+        let mut telemetry = TelemetrySnapshot::default();
+        telemetry.cpu_temperature_c = Some(75.4);
+        telemetry.gpu_temperature_c = Some(68.0);
+        telemetry.cpu_fan_rpm = Some(0.0); // 无效转速应跳过
+        telemetry.gpu_fan_rpm = Some(3200.0);
+        let stats = perf_stats_from(Some(&telemetry), Some(93), Some(true));
+        assert_eq!(
+            stats,
+            vec![
+                ("CPU".to_owned(), "75°C".to_owned()),
+                ("GPU".to_owned(), "68°C".to_owned()),
+                ("风扇".to_owned(), "3200 RPM".to_owned()),
+                ("充电".to_owned(), "93%".to_owned()),
+            ]
+        );
+
+        // 电池供电时标签为「电量」；温度为 0 视为无效。
+        telemetry.cpu_temperature_c = Some(0.0);
+        telemetry.gpu_fan_rpm = None;
+        let stats = perf_stats_from(Some(&telemetry), Some(80), Some(false));
+        assert_eq!(
+            stats,
+            vec![
+                ("GPU".to_owned(), "68°C".to_owned()),
+                ("电量".to_owned(), "80%".to_owned()),
+            ]
+        );
     }
 }
 

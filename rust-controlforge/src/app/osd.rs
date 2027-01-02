@@ -116,10 +116,14 @@ pub(super) struct OsdOverlay {
     pub(super) title: String,
     pub(super) subtitle: String,
     pub(super) interaction: OsdInteraction,
+    /// 扩展信息 chip 行（温度 / 风扇 / 电量等，参考 Smooth 的信息胶囊）。
+    pub(super) stats: Vec<(String, String)>,
+    /// 当前系统 / 应用主题是否为深色（Smooth 胶囊据此切换配色）。
+    pub(super) dark: bool,
     pub(super) accent: u32,
     pub(super) opacity: u8,
     pub(super) scale: f32,
-    /// 浮窗外形：经典棱形飘带 / 灵动胶囊。
+    /// 浮窗外形：经典棱形飘带 / 灵动胶囊 / Smooth 胶囊。
     pub(super) style: OsdStyle,
     pub(super) started_at: std::time::Instant,
     pub(super) anim_duration: std::time::Duration,
@@ -128,9 +132,10 @@ pub(super) struct OsdOverlay {
     pub(super) dragging_volume: bool,
 }
 
-/// 灵动胶囊的亚克力半透明调色板（固定材质）：胶囊是逐像素透明的独立浮窗，
-/// 表面用半透明深色玻璃底色 + 顶部玻璃高光 + 亮边描边表现亚克力质感，
+/// 胶囊类浮窗的玻璃调色板：胶囊是逐像素透明的独立浮窗，
+/// 表面用半透明玻璃底色 + 顶部玻璃高光 + 亮边描边表现质感，
 /// 桌面内容可透过胶囊隐约显示；文字层独立于底色不参与半透明叠加，保证可读性。
+/// Smooth 胶囊提供浅色 / 深色两套配色，随系统主题切换。
 struct CapsulePalette {
     top: Rgba,
     bottom: Rgba,
@@ -138,6 +143,9 @@ struct CapsulePalette {
     rim: Rgba,
     highlight: Rgba,
     subtext: Rgba,
+    text: Rgba,
+    chip_bg: Rgba,
+    chip_text: Rgba,
 }
 
 fn capsule_palette() -> CapsulePalette {
@@ -150,6 +158,39 @@ fn capsule_palette() -> CapsulePalette {
         rim: rgba(0xFFFFFF5E),
         highlight: rgba(0xFFFFFF73),
         subtext: rgba(0xE4E8F2F2),
+        text: rgba(0xFFFFFF),
+        chip_bg: rgba(0xFFFFFF1F),
+        chip_text: rgba(0xE4E8F2F2),
+    }
+}
+
+/// Smooth 胶囊调色板（参考 fursonek/Smooth 的玻璃层级与壁纸自适应配色思路）：
+/// 深色为低饱和蓝灰玻璃，浅色为近白暖玻璃；两套均含亮边与高光。
+fn smooth_pill_palette(dark: bool) -> CapsulePalette {
+    if dark {
+        CapsulePalette {
+            top: rgba(0x333A49C4),
+            bottom: rgba(0x1A1F2BB0),
+            sheen: rgba(0xFFFFFF2E),
+            rim: rgba(0xFFFFFF47),
+            highlight: rgba(0xFFFFFF5C),
+            subtext: rgba(0xD6DBE8F0),
+            text: rgba(0xFFFFFF),
+            chip_bg: rgba(0xFFFFFF1F),
+            chip_text: rgba(0xE8ECF5E6),
+        }
+    } else {
+        CapsulePalette {
+            top: rgba(0xF6F8FCDB),
+            bottom: rgba(0xE8ECF4C8),
+            sheen: rgba(0xFFFFFF66),
+            rim: rgba(0x1A243329),
+            highlight: rgba(0xFFFFFFAA),
+            subtext: rgba(0x5B6474E6),
+            text: rgba(0x1B2029FF),
+            chip_bg: rgba(0x1B202914),
+            chip_text: rgba(0x39404FE0),
+        }
     }
 }
 
@@ -170,8 +211,10 @@ impl Render for OsdOverlay {
         let controls = self.build_controls(scale, cx);
 
         let base_opacity = (self.opacity.clamp(30, 100) as f32) / 100.0;
+        // 扩展信息 chip 行给三类样式统一增加的高度。
+        let stats_extra = if self.stats.is_empty() { 0.0 } else { 20.0 * scale };
         let ribbon_w = 480.0 * scale;
-        let ribbon_h = 90.0 * scale;
+        let ribbon_h = (90.0 * scale) + stats_extra;
         let tip = 26.0 * scale;
         let min_w = tip * 2.15;
         let current_w = min_w + (ribbon_w - min_w) * state.expand_t;
@@ -217,6 +260,20 @@ impl Render for OsdOverlay {
             OsdInteraction::None => (state.hold_remaining, "FORGE".to_owned()),
         };
 
+        if self.style == OsdStyle::SmoothPill {
+            return self
+                .smooth_pill_view(
+                    scale,
+                    state.expand_t,
+                    state.content_alpha,
+                    controls,
+                    bar_fill_ratio,
+                    bar_label,
+                    accent_color,
+                    base_opacity,
+                )
+                .into_any_element();
+        }
         if self.style == OsdStyle::Capsule {
             return self
                 .capsule_view(
@@ -424,7 +481,14 @@ impl Render for OsdOverlay {
                                                     .line_clamp(1)
                                                     .text_ellipsis()
                                                     .child(self.subtitle.clone()),
-                                            ),
+                                            )
+                                            .when(!self.stats.is_empty(), |column| {
+                                                column.child(self.stats_chips_row(
+                                                    scale,
+                                                    rgba(0xFFFFFF1F),
+                                                    rgba(0xD8DCE6F0),
+                                                ))
+                                            }),
                                     ),
                             )
                             .child(controls),
@@ -550,7 +614,8 @@ impl OsdOverlay {
         base_opacity: f32,
     ) -> AnyElement {
         let capsule_w = 448.0 * scale;
-        let capsule_h = 76.0 * scale;
+        let stats_extra = if self.stats.is_empty() { 0.0 } else { 20.0 * scale };
+        let capsule_h = (76.0 * scale) + stats_extra;
         let width = capsule_h + (capsule_w - capsule_h) * expand_t.clamp(0.0, 1.0);
         let alpha = base_opacity * (0.35 + 0.65 * (expand_t * 2.2).clamp(0.0, 1.0));
         let palette = capsule_palette();
@@ -671,7 +736,14 @@ impl OsdOverlay {
                                                     .line_clamp(1)
                                                     .text_ellipsis()
                                                     .child(self.subtitle.clone()),
-                                            ),
+                                            )
+                                            .when(!self.stats.is_empty(), |column| {
+                                                column.child(self.stats_chips_row(
+                                                    scale,
+                                                    palette.chip_bg,
+                                                    palette.chip_text,
+                                                ))
+                                            }),
                                     ),
                             )
                             .child(controls),
@@ -685,6 +757,214 @@ impl OsdOverlay {
                             .h(px(3.0 * scale))
                             .rounded_full()
                             .bg(rgba(0xFFFFFF24))
+                            .child(
+                                div()
+                                    .w(px(fill_w))
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(accent),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 扩展信息 chip 行：每个统计项一个小圆角 chip（温度 / 风扇 / 电量等）。
+    /// 无数据时返回空行（不占高度）。
+    fn stats_chips_row(&self, scale: f32, bg: Rgba, text_color: Rgba) -> gpui::Div {
+        let mut row = div().flex().flex_wrap().items_center().gap(px(5.0 * scale));
+        for (label, value) in &self.stats {
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(18.0 * scale))
+                    .px(px(8.0 * scale))
+                    .rounded_full()
+                    .bg(bg)
+                    .child(
+                        div()
+                            .text_size(px(9.5 * scale))
+                            .text_color(text_color)
+                            .child(format!("{label} {value}")),
+                    ),
+            );
+        }
+        row
+    }
+
+    /// Smooth 胶囊：参考 fursonek/Smooth 的胶囊浮窗——玻璃底色（backdrop + tint 层级）、
+    /// 顶部高光、亮边描边与阴影；配色分浅色 / 深色两套，随系统主题切换；
+    /// 内容在标题 / 副标题下增加扩展信息 chip 行。
+    #[allow(clippy::too_many_arguments)]
+    fn smooth_pill_view(
+        &self,
+        scale: f32,
+        expand_t: f32,
+        content_alpha: f32,
+        controls: gpui::Div,
+        bar_fill_ratio: f32,
+        bar_label: String,
+        accent: Rgba,
+        base_opacity: f32,
+    ) -> AnyElement {
+        let pill_w = 520.0 * scale;
+        let stats_extra = if self.stats.is_empty() { 0.0 } else { 20.0 * scale };
+        let pill_h = (84.0 * scale) + stats_extra;
+        let width = pill_h + (pill_w - pill_h) * expand_t.clamp(0.0, 1.0);
+        let alpha = base_opacity * (0.35 + 0.65 * (expand_t * 2.2).clamp(0.0, 1.0));
+        let palette = smooth_pill_palette(self.dark);
+        let radius = pill_h * 0.5;
+        let track_inset = radius + 8.0 * scale;
+        let track_w = (pill_w - 2.0 * track_inset).max(0.0);
+        let fill_w = track_w * bar_fill_ratio.clamp(0.0, 1.0);
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .relative()
+                    .w(px(width))
+                    .h(px(pill_h))
+                    .rounded(px(radius))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(palette.rim)
+                    .shadow_lg()
+                    // 玻璃底色层：与灵动胶囊相同，子层必须自带圆角并裁切高光，
+                    // 否则 GPUI 会把渐变背景绘制成矩形。
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .w_full()
+                            .h_full()
+                            .rounded(px(radius))
+                            .overflow_hidden()
+                            .opacity(alpha)
+                            .bg(linear_gradient(
+                                180.0,
+                                linear_color_stop(palette.top, 0.0),
+                                linear_color_stop(palette.bottom, 1.0),
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.0))
+                                    .top(px(0.0))
+                                    .w_full()
+                                    .h(px(pill_h * 0.5))
+                                    .rounded(px(radius))
+                                    .overflow_hidden()
+                                    .bg(linear_gradient(
+                                        180.0,
+                                        linear_color_stop(palette.sheen, 0.0),
+                                        linear_color_stop(rgba(0xFFFFFF00), 1.0),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(radius))
+                            .right(px(radius))
+                            .top(px(1.0))
+                            .h(px(1.0))
+                            .bg(palette.highlight),
+                    )
+                    .child(
+                        div()
+                            .size_full()
+                            .opacity(content_alpha)
+                            .pl(px(14.0 * scale))
+                            .pr(px(18.0 * scale))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0 * scale))
+                            .child(
+                                // 左侧：圆角 logo chip + 标题 / 副标题 / 扩展信息 chip 行
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0 * scale))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(40.0 * scale))
+                                            .h(px(40.0 * scale))
+                                            .rounded(px(12.0 * scale))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(palette.chip_bg)
+                                            .border_1()
+                                            .border_color(palette.rim)
+                                            .child(logo_vector::dragon_logo(28.0 * scale)),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0 * scale))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0 * scale))
+                                                    .child(
+                                                        div()
+                                                            .text_color(palette.text)
+                                                            .text_size(px(13.5 * scale))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .line_clamp(1)
+                                                            .text_ellipsis()
+                                                            .child(self.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_color(palette.subtext)
+                                                            .text_size(px(9.0 * scale))
+                                                            .child(bar_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(palette.subtext)
+                                                    .text_size(px(10.0 * scale))
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
+                                                    .child(self.subtitle.clone()),
+                                            )
+                                            .when(!self.stats.is_empty(), |column| {
+                                                column.child(self.stats_chips_row(
+                                                    scale,
+                                                    palette.chip_bg,
+                                                    palette.chip_text,
+                                                ))
+                                            }),
+                                    ),
+                            )
+                            .child(controls),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(6.0 * scale))
+                            .left(px((pill_w - track_w) * 0.5))
+                            .w(px(track_w))
+                            .h(px(3.0 * scale))
+                            .rounded_full()
+                            .bg(palette.chip_bg)
                             .child(
                                 div()
                                     .w(px(fill_w))
@@ -873,7 +1153,25 @@ pub(super) fn strip_osd_window_chrome(window: &Window) {
 
 #[cfg(test)]
 mod osd_tests {
-    use super::{format_media_time, live_media_position, osd_anim_state};
+    use super::{
+        capsule_palette, format_media_time, live_media_position, osd_anim_state,
+        smooth_pill_palette,
+    };
+
+    #[test]
+    fn smooth_pill_palette_switches_between_light_and_dark() {
+        let dark = smooth_pill_palette(true);
+        let light = smooth_pill_palette(false);
+        assert_ne!(dark.top, light.top);
+        assert_ne!(dark.text, light.text);
+        assert_ne!(dark.rim, light.rim);
+        // 深色玻璃用浅色文字，浅色玻璃用深色文字。
+        assert_eq!(dark.text, gpui::rgba(0xFFFFFF));
+        assert_eq!(light.text, gpui::rgba(0x1B2029FF));
+        // 灵动胶囊保持固定深色亚克力配色，不受主题影响。
+        let capsule = capsule_palette();
+        assert_eq!(capsule.text, gpui::rgba(0xFFFFFF));
+    }
 
     #[test]
     fn osd_expands_from_center_fades_text_and_reverses_on_exit() {

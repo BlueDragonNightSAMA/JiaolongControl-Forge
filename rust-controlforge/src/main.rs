@@ -61,10 +61,10 @@ fn main() {
         let window_background = match material {
             config::BackdropMaterial::Mica => WindowBackgroundAppearance::MicaBackdrop,
             config::BackdropMaterial::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
-            // 亚克力与纯色都先用 Opaque 创建，首帧渲染时再由 app::backdrop 统一应用。
-            config::BackdropMaterial::Acrylic | config::BackdropMaterial::Solid => {
-                WindowBackgroundAppearance::Opaque
-            }
+            // 亚克力 / Smooth 玻璃与纯色都先用 Opaque 创建，首帧渲染时再由 app::backdrop 统一应用。
+            config::BackdropMaterial::Acrylic
+            | config::BackdropMaterial::SmoothGlass
+            | config::BackdropMaterial::Solid => WindowBackgroundAppearance::Opaque,
         };
 
         cx.open_window(

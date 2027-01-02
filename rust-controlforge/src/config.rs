@@ -167,15 +167,19 @@ pub enum OsdStyle {
     Ribbon,
     /// 灵动胶囊：圆角药丸外形，表面为亚克力半透明质感（固定，不随背景质感变化）。
     Capsule,
+    /// Smooth 胶囊：参考 fursonek/Smooth 的胶囊浮窗——玻璃底色 + 顶部高光 + 亮边，
+    /// 配色随系统深浅色切换，并支持扩展信息 chip 行。
+    SmoothPill,
 }
 
 impl OsdStyle {
-    pub const ALL: [Self; 2] = [Self::Ribbon, Self::Capsule];
+    pub const ALL: [Self; 3] = [Self::Ribbon, Self::Capsule, Self::SmoothPill];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Ribbon => "经典棱形",
             Self::Capsule => "灵动胶囊",
+            Self::SmoothPill => "Smooth 胶囊",
         }
     }
 
@@ -183,6 +187,7 @@ impl OsdStyle {
         match self {
             Self::Ribbon => "金属斜切飘带，带顶部刻度条与图标",
             Self::Capsule => "圆角药丸浮窗，亚克力半透明质感",
+            Self::SmoothPill => "Smooth 风格玻璃胶囊，深浅色自适应 + 信息 chip 行",
         }
     }
 }
@@ -473,7 +478,7 @@ impl Default for CpuConfig {
 
 /// 窗口背景材质（Windows 11 22H2 / build 22621+ 才真正生效，其余系统回退纯色）。
 ///
-/// 序列化名：`mica` / `mica_alt` / `acrylic` / `solid`。
+/// 序列化名：`mica` / `mica_alt` / `acrylic` / `smooth_glass` / `solid`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BackdropMaterial {
@@ -484,12 +489,21 @@ pub enum BackdropMaterial {
     MicaAlt,
     /// 亚克力（DWMSBT_TRANSIENTWINDOW）：桌面与后方窗口一起模糊。
     Acrylic,
+    /// Smooth 玻璃：参考 fursonek/Smooth 的「实时模糊 backdrop + 轻着色 tint」玻璃层级，
+    /// 叠层比标准亚克力更透，配色随系统深浅色即时切换。
+    SmoothGlass,
     /// 纯色：不启用系统材质。
     Solid,
 }
 
 impl BackdropMaterial {
-    pub const ALL: [Self; 4] = [Self::Mica, Self::MicaAlt, Self::Acrylic, Self::Solid];
+    pub const ALL: [Self; 5] = [
+        Self::Mica,
+        Self::MicaAlt,
+        Self::Acrylic,
+        Self::SmoothGlass,
+        Self::Solid,
+    ];
 
     /// 下拉选项显示名。
     pub fn label(self) -> &'static str {
@@ -497,12 +511,24 @@ impl BackdropMaterial {
             Self::Mica => "Mica",
             Self::MicaAlt => "Mica Alt",
             Self::Acrylic => "亚克力（半透明）",
+            Self::SmoothGlass => "Smooth 玻璃（自适应）",
             Self::Solid => "纯色",
         }
     }
 
     pub fn translucent(self) -> bool {
         self != Self::Solid
+    }
+
+    /// 下拉选项说明（外观页材质菜单）。
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Mica => "桌面壁纸的柔化采样，Windows 11 云母",
+            Self::MicaAlt => "壁纸色差更明显的云母变体",
+            Self::Acrylic => "桌面与后方窗口实时模糊，半透明",
+            Self::SmoothGlass => "实时模糊玻璃，叠层更轻透；配色随系统深浅色即时切换",
+            Self::Solid => "不启用系统材质，纯色背景",
+        }
     }
 }
 
@@ -1020,6 +1046,7 @@ impl AppConfig {
             if let Some(value) = yaml_string(osd, "Style") {
                 config.osd.style = match value.trim().to_ascii_lowercase().as_str() {
                     "capsule" | "island" | "灵动胶囊" => OsdStyle::Capsule,
+                    "smooth" | "smooth_pill" | "smoothpill" | "smooth胶囊" => OsdStyle::SmoothPill,
                     _ => OsdStyle::Ribbon,
                 };
             }
@@ -1145,5 +1172,55 @@ fn yaml_bool(value: &serde_yaml::Mapping, key: &str) -> Option<bool> {
 fn copy_yaml_string(value: &serde_yaml::Mapping, key: &str, target: &mut String) {
     if let Some(source) = yaml_string(value, key) {
         *target = source;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_material_and_osd_style_round_trip_through_json() {
+        // Smooth 玻璃 / Smooth 胶囊：新变体必须能完整序列化并读回。
+        for material in BackdropMaterial::ALL {
+            let text = serde_json::to_string(&material).expect("serialize material");
+            let parsed: BackdropMaterial =
+                serde_json::from_str(&text).expect("deserialize material");
+            assert_eq!(parsed, material);
+        }
+        assert_eq!(
+            serde_json::to_string(&BackdropMaterial::SmoothGlass).unwrap(),
+            "\"smooth_glass\""
+        );
+        for style in OsdStyle::ALL {
+            let text = serde_json::to_string(&style).expect("serialize style");
+            let parsed: OsdStyle = serde_json::from_str(&text).expect("deserialize style");
+            assert_eq!(parsed, style);
+        }
+        assert_eq!(
+            serde_json::to_string(&OsdStyle::SmoothPill).unwrap(),
+            "\"smooth_pill\""
+        );
+    }
+
+    #[test]
+    fn legacy_yaml_osd_style_maps_smooth_aliases() {
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_str("Osd:\n  Style: smooth胶囊\n").expect("yaml");
+        let Some(root) = yaml.as_mapping() else {
+            panic!("root mapping");
+        };
+        let Some(osd) = yaml_map(root, "Osd") else {
+            panic!("osd mapping");
+        };
+        let style = yaml_string(osd, "Style").expect("style string");
+        assert_eq!(
+            match style.trim().to_ascii_lowercase().as_str() {
+                "capsule" | "island" | "灵动胶囊" => OsdStyle::Capsule,
+                "smooth" | "smooth_pill" | "smoothpill" | "smooth胶囊" => OsdStyle::SmoothPill,
+                _ => OsdStyle::Ribbon,
+            },
+            OsdStyle::SmoothPill
+        );
     }
 }

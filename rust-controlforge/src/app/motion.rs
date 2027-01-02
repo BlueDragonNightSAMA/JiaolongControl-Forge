@@ -82,6 +82,8 @@ pub(super) struct UiMotion {
     marker_to: f32,
     marker_started: Option<Instant>,
     hover_key: Option<String>,
+    /// 上一个悬停图标：只允许它回落，避免全体图标一起跳动。
+    prev_hover_key: Option<String>,
     hover_started: Option<Instant>,
 }
 
@@ -108,6 +110,7 @@ impl UiMotion {
 
     pub(super) fn note_hover(&mut self, key: Option<String>) {
         if self.hover_key != key {
+            self.prev_hover_key = self.hover_key.take();
             self.hover_key = key;
             self.hover_started = Some(Instant::now());
         }
@@ -166,6 +169,9 @@ impl UiMotion {
     }
 
     /// 图标悬停微动效：轻微放大，移出时回落。
+    ///
+    /// 只有当前悬停的图标与刚移出的图标参与插值，其余图标恒为 1.0，
+    /// 避免鼠标扫过侧边栏时全体图标一起跳动。
     pub(super) fn icon_scale(
         &mut self,
         key: &str,
@@ -173,26 +179,58 @@ impl UiMotion {
         enabled: bool,
     ) -> f32 {
         if !enabled {
-            self.hover_started = None;
+            self.reset_hover();
             return 1.0;
         }
-        let hovering = self.hover_key.as_deref() == Some(key);
-        let Some(at) = self.hover_started else {
-            return if hovering { 1.12 } else { 1.0 };
-        };
-        let t = at.elapsed().as_secs_f32() * 1000.0 / ICON_MS;
-        if t < 1.0 {
-            window.request_animation_frame();
-        } else {
-            self.hover_started = None;
-        }
-        let t = ease_out(t);
-        if hovering {
-            1.0 + 0.12 * t
-        } else {
-            1.12 - 0.12 * t
+        match self.icon_anim(key) {
+            IconAnim::None => 1.0,
+            IconAnim::Up | IconAnim::Down => {
+                let hovering = self.hover_key.as_deref() == Some(key);
+                let Some(at) = self.hover_started else {
+                    return if hovering { 1.12 } else { 1.0 };
+                };
+                let t = at.elapsed().as_secs_f32() * 1000.0 / ICON_MS;
+                if t < 1.0 {
+                    window.request_animation_frame();
+                } else {
+                    self.hover_started = None;
+                    self.prev_hover_key = None;
+                }
+                let t = ease_out(t);
+                if hovering {
+                    1.0 + 0.12 * t
+                } else {
+                    1.12 - 0.12 * t
+                }
+            }
         }
     }
+
+    /// 纯逻辑：某个图标当前应播放的动效种类。
+    /// Up = 正在悬停放大；Down = 刚移出正在回落；None = 不参与动画。
+    fn icon_anim(&self, key: &str) -> IconAnim {
+        if self.hover_key.as_deref() == Some(key) {
+            return IconAnim::Up;
+        }
+        if self.prev_hover_key.as_deref() == Some(key) && self.hover_started.is_some() {
+            return IconAnim::Down;
+        }
+        IconAnim::None
+    }
+
+    /// 关闭动效或动画结束后的复位：清空回落状态，所有图标回到 1.0。
+    fn reset_hover(&mut self) {
+        self.hover_started = None;
+        self.prev_hover_key = None;
+    }
+}
+
+/// 图标悬停动效种类（供测试与 icon_scale 使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IconAnim {
+    None,
+    Up,
+    Down,
 }
 
 #[cfg(test)]
@@ -216,5 +254,35 @@ mod tests {
         motion.note_marker(120.0);
         let mid = motion.marker_value(true);
         assert!(mid >= 40.0 && mid <= 120.0);
+    }
+
+    #[test]
+    fn icon_hover_animates_only_hovered_and_previous_icon() {
+        let mut motion = UiMotion::default();
+        motion.note_hover(Some("nav-Cpu".into()));
+        assert_eq!(motion.icon_anim("nav-Cpu"), IconAnim::Up);
+        assert_eq!(motion.icon_anim("nav-Gpu"), IconAnim::None);
+        assert_eq!(motion.icon_anim("nav-Fan"), IconAnim::None);
+
+        // 悬停移到 GPU：CPU 只允许回落，其余图标仍不动。
+        motion.note_hover(Some("nav-Gpu".into()));
+        assert_eq!(motion.icon_anim("nav-Gpu"), IconAnim::Up);
+        assert_eq!(motion.icon_anim("nav-Cpu"), IconAnim::Down);
+        assert_eq!(motion.icon_anim("nav-Fan"), IconAnim::None);
+
+        // 移出侧边栏：旧图标回落，其他图标不动。
+        motion.note_hover(None);
+        assert_eq!(motion.icon_anim("nav-Gpu"), IconAnim::Down);
+        assert_eq!(motion.icon_anim("nav-Cpu"), IconAnim::None);
+    }
+
+    #[test]
+    fn icon_hover_without_animation_resets_everything() {
+        let mut motion = UiMotion::default();
+        motion.note_hover(Some("nav-Cpu".into()));
+        motion.note_hover(Some("nav-Gpu".into()));
+        motion.reset_hover();
+        assert_eq!(motion.icon_anim("nav-Gpu"), IconAnim::None);
+        assert_eq!(motion.icon_anim("nav-Cpu"), IconAnim::None);
     }
 }
