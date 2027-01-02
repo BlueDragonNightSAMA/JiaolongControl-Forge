@@ -48,13 +48,6 @@ mod windows_impl {
         })
     }
 
-    pub fn set_volume(percent: u8) -> Result<(), String> {
-        let ep = endpoint_volume()?;
-        let level = f32::from(percent.min(100)) / 100.0;
-        unsafe { ep.SetMasterVolumeLevelScalar(level, &GUID::zeroed()) }
-            .map_err(|e| format!("设置系统音量失败: {e}"))
-    }
-
     pub fn set_mute(muted: bool) -> Result<(), String> {
         let ep = endpoint_volume()?;
         unsafe { ep.SetMute(muted, &GUID::zeroed()) }.map_err(|e| format!("设置静音状态失败: {e}"))
@@ -68,18 +61,6 @@ pub fn get_volume() -> Result<VolumeState, String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("系统音量仅支持 Windows".into())
-    }
-}
-
-pub fn set_volume(percent: u8) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        windows_impl::set_volume(percent)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = percent;
         Err("系统音量仅支持 Windows".into())
     }
 }

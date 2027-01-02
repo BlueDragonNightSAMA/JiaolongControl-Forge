@@ -20,7 +20,7 @@ use crate::modules::system_info::{
 };
 pub(crate) use brand::ensure_brand_assets;
 use gpui::{
-    canvas, div, img, point, prelude::*, px, rgb, AppContext, Bounds, Context, FocusHandle,
+    canvas, div, img, point, prelude::*, px, rgb, AppContext, Bounds, Context, Div, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Render, ScrollHandle, SharedString, Size,
     Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
@@ -171,18 +171,12 @@ pub struct ControlForgeApp {
     gpu_mode_selected: Option<u8>,
     selected_kb_color: Option<String>,
     selected_kb_brightness: Option<u8>,
-    osd_volume: Option<(u8, bool)>,
     osd_polling: bool,
     osd_last_locks: Option<(bool, bool)>,
     osd_last_performance: Option<u8>,
     osd_last_extra_locks: Option<(Option<bool>, Option<bool>)>,
     /// 系统深浅色监听循环是否已启动。
     theme_watch_started: bool,
-    media_session: Option<crate::modules::media_session::MediaSessionSnapshot>,
-    media_session_message: String,
-    media_session_polling: bool,
-    media_session_loading: bool,
-    last_media_key: Option<String>,
     keyboard_hook_listening: bool,
     keyboard_hook_last_lock: Option<(
         crate::modules::keyboard_hook::KeyboardEvent,
@@ -350,17 +344,11 @@ impl ControlForgeApp {
             gpu_mode_selected: None,
             selected_kb_color: None,
             selected_kb_brightness: None,
-            osd_volume: None,
             osd_polling: false,
             osd_last_locks: None,
             osd_last_performance: None,
             osd_last_extra_locks: None,
             theme_watch_started: false,
-            media_session: None,
-            media_session_message: "正在等待系统媒体会话…".into(),
-            media_session_polling: false,
-            media_session_loading: false,
-            last_media_key: None,
             keyboard_hook_listening: false,
             keyboard_hook_last_lock: None,
             hotkey_listening: false,
@@ -429,7 +417,6 @@ impl ControlForgeApp {
         if !extreme_performance {
             app.start_telemetry_polling(cx);
             app.start_osd_polling(cx);
-            app.start_media_session_polling(cx);
             app.start_keyboard_hook(cx);
             app.refresh_system_info(cx);
             if !start_in_tray {
@@ -1243,9 +1230,6 @@ impl ControlForgeApp {
         {
             self.refresh_lock_states(cx);
         }
-        if page == Page::Osd {
-            self.refresh_osd_volume(cx);
-        }
         if matches!(
             page,
             Page::Dashboard | Page::Cpu | Page::Gpu | Page::RyzenSmu | Page::Fan
@@ -1255,22 +1239,6 @@ impl ControlForgeApp {
             self.telemetry_sampler.stop();
         }
         cx.notify();
-    }
-
-    fn refresh_osd_volume(&mut self, cx: &mut Context<Self>) {
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(crate::modules::audio::get_volume());
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(volume)) = receiver.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.osd_volume = Some((volume.volume_percent, volume.muted));
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
     }
 
     fn start_osd_polling(&mut self, cx: &mut Context<Self>) {
@@ -1345,120 +1313,9 @@ impl ControlForgeApp {
         .detach();
     }
 
-    fn start_media_session_polling(&mut self, cx: &mut Context<Self>) {
-        if self.media_session_polling {
-            return;
-        }
-        self.media_session_polling = true;
-        cx.spawn(async move |this, cx| {
-            let mut watcher: Option<crate::modules::media_session::MediaSessionWatcher> = None;
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(500))
-                    .await;
-                let Ok((keep_alive, need_watcher)) = this.update(cx, |this, _| {
-                    if this.extreme_performance {
-                        this.media_session_polling = false;
-                        this.media_session_loading = false;
-                        return (false, false);
-                    }
-                    let needed = (this.config.osd.enabled && this.config.osd.show_media)
-                        || this.page == Page::Osd;
-                    (true, needed)
-                }) else {
-                    break;
-                };
-                if !keep_alive {
-                    break;
-                }
-                if !need_watcher {
-                    watcher = None;
-                    continue;
-                }
-                if watcher.is_none() {
-                    watcher = Some(crate::modules::media_session::MediaSessionWatcher::start());
-                }
-                let update = watcher.as_ref().and_then(|w| w.try_next());
-                let Some(update) = update else {
-                    continue;
-                };
-                let keep_running = this
-                    .update(cx, |this, cx| {
-                        if this.extreme_performance {
-                            this.media_session_polling = false;
-                            return false;
-                        }
-                        match update {
-                            crate::modules::media_session::MediaUpdate::Session(Some(session)) => {
-                                let key = format!(
-                                    "{}|{}|{}",
-                                    session.title, session.artist, session.source_app_id
-                                );
-                                let changed = this.last_media_key.as_ref() != Some(&key);
-                                this.last_media_key = Some(key);
-                                this.media_session_message = format!(
-                                    "{} · {} · {}",
-                                    session.title,
-                                    if session.artist.is_empty() {
-                                        "未知艺术家"
-                                    } else {
-                                        session.artist.as_str()
-                                    },
-                                    if session.playing {
-                                        "正在播放"
-                                    } else {
-                                        "已暂停"
-                                    }
-                                );
-                                this.media_session = Some(session.clone());
-                                if changed
-                                    && session.playing
-                                    && this.config.osd.enabled
-                                    && this.config.osd.show_media
-                                {
-                                    let artist = if session.artist.is_empty() {
-                                        "正在播放".to_owned()
-                                    } else {
-                                        session.artist.clone()
-                                    };
-                                    this.show_osd_media(
-                                        session.title.clone(),
-                                        artist,
-                                        session.playing,
-                                        session.position_ms,
-                                        session.duration_ms,
-                                        Some(session.sampled_at),
-                                        cx,
-                                    );
-                                }
-                            }
-                            crate::modules::media_session::MediaUpdate::Session(None) => {
-                                this.media_session = None;
-                                this.last_media_key = None;
-                                this.media_session_message = "当前没有可显示的媒体会话".into();
-                            }
-                            crate::modules::media_session::MediaUpdate::Error(error) => {
-                                this.media_session_message = error;
-                            }
-                        }
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_running {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
     fn start_keyboard_hook(&mut self, cx: &mut Context<Self>) {
         let monitoring = !self.extreme_performance;
         crate::modules::keyboard_hook::set_monitoring(monitoring);
-        crate::modules::keyboard_hook::set_volume_suppression(
-            monitoring && self.config.osd.enabled && self.config.osd.suppress_native_volume_osd,
-        );
         if self.keyboard_hook_listening {
             return;
         }
@@ -1468,174 +1325,90 @@ impl ControlForgeApp {
             use futures::StreamExt;
 
             while let Some(event) = events.next().await {
-                let (monitoring, enabled, suppress_volume) = this
-                    .update(cx, |this, _| {
-                        (
-                            !this.extreme_performance,
-                            this.config.osd.enabled,
-                            this.config.osd.suppress_native_volume_osd,
-                        )
-                    })
-                    .unwrap_or((false, false, false));
+                let (monitoring, enabled) = this
+                    .update(cx, |this, _| (!this.extreme_performance, this.config.osd.enabled))
+                    .unwrap_or((false, false));
                 if !monitoring || !enabled {
                     continue;
                 }
 
-                match event {
-                    crate::modules::keyboard_hook::KeyboardEvent::VolumeUp
-                    | crate::modules::keyboard_hook::KeyboardEvent::VolumeDown
-                    | crate::modules::keyboard_hook::KeyboardEvent::VolumeMute => {
-                        if suppress_volume {
-                            let _ = this.update(cx, |this, cx| match event {
-                                crate::modules::keyboard_hook::KeyboardEvent::VolumeUp => {
-                                    this.set_osd_volume(2, cx)
-                                }
-                                crate::modules::keyboard_hook::KeyboardEvent::VolumeDown => {
-                                    this.set_osd_volume(-2, cx)
-                                }
-                                crate::modules::keyboard_hook::KeyboardEvent::VolumeMute => {
-                                    this.toggle_osd_mute(cx)
-                                }
-                                _ => {}
-                            });
-                            continue;
-                        }
-
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(120))
-                            .await;
-                        let (sender, receiver) = futures::channel::oneshot::channel();
-                        std::thread::spawn(move || {
-                            let _ = sender.send(crate::modules::audio::get_volume());
-                        });
-                        if let Ok(Ok(volume)) = receiver.await {
-                            let _ = this.update(cx, |this, cx| {
-                                if this.extreme_performance
-                                    || !this.config.osd.enabled
-                                    || !this.config.osd.show_volume
-                                {
-                                    return;
-                                }
-                                this.osd_volume = Some((volume.volume_percent, volume.muted));
-                                this.show_osd_volume(volume.volume_percent, volume.muted, cx);
-                                cx.notify();
-                            });
-                        }
-                    }
-                    lock_event => {
-                        let is_lock = matches!(
-                            lock_event,
-                            crate::modules::keyboard_hook::KeyboardEvent::CapsLock
-                                | crate::modules::keyboard_hook::KeyboardEvent::NumLock
-                                | crate::modules::keyboard_hook::KeyboardEvent::ScrollLock
-                        );
-                        if !is_lock {
-                            continue;
-                        }
-                        let debounce = this
-                            .update(cx, |this, _| {
-                                let now = std::time::Instant::now();
-                                if this.keyboard_hook_last_lock.is_some_and(
-                                    |(last_event, last_at)| {
-                                        last_event == lock_event
-                                            && now.duration_since(last_at)
-                                                < std::time::Duration::from_millis(300)
-                                    },
-                                ) {
-                                    false
-                                } else {
-                                    this.keyboard_hook_last_lock = Some((lock_event, now));
-                                    true
-                                }
-                            })
-                            .unwrap_or(false);
-                        if !debounce {
-                            continue;
-                        }
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(120))
-                            .await;
-                        let _ = this.update(cx, |this, cx| {
-                            if this.extreme_performance
-                                || !this.config.osd.enabled
-                                || !this.config.osd.show_lock_keys
-                            {
-                                return;
-                            }
-                            let (title, index) = match lock_event {
-                                crate::modules::keyboard_hook::KeyboardEvent::CapsLock => {
-                                    ("大写锁定", Some(0))
-                                }
-                                crate::modules::keyboard_hook::KeyboardEvent::NumLock => {
-                                    ("数字锁定", Some(1))
-                                }
-                                crate::modules::keyboard_hook::KeyboardEvent::ScrollLock => {
-                                    ("滚动锁定", None)
-                                }
-                                _ => return,
-                            };
-                            let Some(is_on) =
-                                crate::modules::keyboard_hook::current_lock_state(lock_event)
-                            else {
-                                return;
-                            };
-                            if let Some(index) = index {
-                                this.lock_states[index] = Some(is_on);
-                            }
-                            let caps = crate::modules::keyboard_hook::current_lock_state(
-                                crate::modules::keyboard_hook::KeyboardEvent::CapsLock,
-                            );
-                            let num = crate::modules::keyboard_hook::current_lock_state(
-                                crate::modules::keyboard_hook::KeyboardEvent::NumLock,
-                            );
-                            if let (Some(caps), Some(num)) = (caps, num) {
-                                this.osd_last_locks = Some((caps, num));
-                            }
-                            this.show_osd_message(
-                                format!("{title} · {}", if is_on { "已开启" } else { "已关闭" }),
-                                this.config.osd.duration_ms,
-                                cx,
-                            );
-                            cx.notify();
-                        });
-                    }
+                let lock_event = event;
+                let is_lock = matches!(
+                    lock_event,
+                    crate::modules::keyboard_hook::KeyboardEvent::CapsLock
+                        | crate::modules::keyboard_hook::KeyboardEvent::NumLock
+                        | crate::modules::keyboard_hook::KeyboardEvent::ScrollLock
+                );
+                if !is_lock {
+                    continue;
                 }
-            }
-        })
-        .detach();
-    }
-
-    fn set_osd_volume(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let current = self.osd_volume.map(|value| value.0).unwrap_or(50);
-        let target = (current as i32 + delta).clamp(0, 100) as u8;
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let result = crate::modules::audio::set_volume(target)
-                .and_then(|_| crate::modules::audio::get_volume());
-            let _ = sender.send(result);
-        });
-        cx.spawn(async move |this, cx| {
-            let result = receiver
-                .await
-                .unwrap_or_else(|_| Err("音量操作任务中断".into()));
-            let _ = this.update(cx, |this, cx| {
-                this.notice = Some(match result {
-                    Ok(volume) => {
-                        this.osd_volume = Some((volume.volume_percent, volume.muted));
-                        let message = format!(
-                            "系统音量：{}%{}",
-                            volume.volume_percent,
-                            if volume.muted { "（静音）" } else { "" }
-                        );
-                        if this.config.osd.enabled && this.config.osd.show_volume {
-                            this.show_osd_volume(volume.volume_percent, volume.muted, cx);
+                let debounce = this
+                    .update(cx, |this, _| {
+                        let now = std::time::Instant::now();
+                        if this.keyboard_hook_last_lock.is_some_and(
+                            |(last_event, last_at)| {
+                                last_event == lock_event
+                                    && now.duration_since(last_at)
+                                        < std::time::Duration::from_millis(300)
+                            },
+                        ) {
+                            false
+                        } else {
+                            this.keyboard_hook_last_lock = Some((lock_event, now));
+                            true
                         }
-                        message
+                    })
+                    .unwrap_or(false);
+                if !debounce {
+                    continue;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.extreme_performance
+                        || !this.config.osd.enabled
+                        || !this.config.osd.show_lock_keys
+                    {
+                        return;
                     }
-                    Err(error) => error,
+                    let (title, index) = match lock_event {
+                        crate::modules::keyboard_hook::KeyboardEvent::CapsLock => {
+                            ("大写锁定", Some(0))
+                        }
+                        crate::modules::keyboard_hook::KeyboardEvent::NumLock => {
+                            ("数字锁定", Some(1))
+                        }
+                        crate::modules::keyboard_hook::KeyboardEvent::ScrollLock => {
+                            ("滚动锁定", None)
+                        }
+                        _ => return,
+                    };
+                    let Some(is_on) =
+                        crate::modules::keyboard_hook::current_lock_state(lock_event)
+                    else {
+                        return;
+                    };
+                    if let Some(index) = index {
+                        this.lock_states[index] = Some(is_on);
+                    }
+                    let caps = crate::modules::keyboard_hook::current_lock_state(
+                        crate::modules::keyboard_hook::KeyboardEvent::CapsLock,
+                    );
+                    let num = crate::modules::keyboard_hook::current_lock_state(
+                        crate::modules::keyboard_hook::KeyboardEvent::NumLock,
+                    );
+                    if let (Some(caps), Some(num)) = (caps, num) {
+                        this.osd_last_locks = Some((caps, num));
+                    }
+                    this.show_osd_message(
+                        format!("{title} · {}", if is_on { "已开启" } else { "已关闭" }),
+                        this.config.osd.duration_ms,
+                        cx,
+                    );
+                    cx.notify();
                 });
-                cx.notify();
-            });
+            }
         })
         .detach();
     }
@@ -1862,59 +1635,11 @@ impl ControlForgeApp {
         );
     }
 
-    fn toggle_osd_mute(&mut self, cx: &mut Context<Self>) {
-        let muted = self.osd_volume.map(|value| value.1).unwrap_or(false);
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let result = crate::modules::audio::set_mute(!muted)
-                .and_then(|_| crate::modules::audio::get_volume());
-            let _ = sender.send(result);
-        });
-        cx.spawn(async move |this, cx| {
-            let result = receiver
-                .await
-                .unwrap_or_else(|_| Err("静音操作任务中断".into()));
-            let _ = this.update(cx, |this, cx| {
-                this.notice = Some(match result {
-                    Ok(volume) => {
-                        this.osd_volume = Some((volume.volume_percent, volume.muted));
-                        let message = if volume.muted {
-                            "系统已静音".into()
-                        } else {
-                            "已取消静音".into()
-                        };
-                        if this.config.osd.enabled && this.config.osd.show_volume {
-                            this.show_osd_volume(volume.volume_percent, volume.muted, cx);
-                        }
-                        message
-                    }
-                    Err(error) => error,
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn show_osd_preview(&mut self, cx: &mut Context<Self>) {
         if !self.config.osd.enabled {
             self.notice = Some("请先启用 OSD 屏幕显示".into());
             cx.notify();
             return;
-        }
-        if self.config.osd.show_media {
-            if let Some(session) = &self.media_session {
-                self.show_osd_media(
-                    session.title.clone(),
-                    session.artist.clone(),
-                    session.playing,
-                    session.position_ms,
-                    session.duration_ms,
-                    Some(session.sampled_at),
-                    cx,
-                );
-                return;
-            }
         }
         if let Some((caps, num)) = self.osd_last_locks {
             self.show_osd_message(
@@ -1940,10 +1665,6 @@ impl ControlForgeApp {
                 self.config.osd.duration_ms,
                 cx,
             );
-            return;
-        }
-        if let Some((volume, muted)) = self.osd_volume {
-            self.show_osd_volume(volume, muted, cx);
             return;
         }
         self.show_osd_message(
@@ -1984,53 +1705,6 @@ impl ControlForgeApp {
             OsdInteraction::None,
             stats,
             duration_ms,
-            cx,
-        );
-    }
-
-    fn show_osd_volume(&self, volume: u8, muted: bool, cx: &mut Context<Self>) {
-        self.show_osd_content(
-            "音量".into(),
-            if muted {
-                format!("{volume}% · 已静音")
-            } else {
-                format!("{volume}%")
-            },
-            OsdInteraction::Volume {
-                percent: volume,
-                muted,
-            },
-            Vec::new(),
-            self.config.osd.duration_ms,
-            cx,
-        );
-    }
-
-    fn show_osd_media(
-        &self,
-        title: String,
-        artist: String,
-        playing: bool,
-        position_ms: Option<u64>,
-        duration_ms: Option<u64>,
-        sampled_at: Option<std::time::Instant>,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_osd_content(
-            title,
-            if artist.is_empty() {
-                "正在播放".into()
-            } else {
-                artist
-            },
-            OsdInteraction::Media {
-                playing,
-                position_ms,
-                duration_ms,
-                sampled_at,
-            },
-            Vec::new(),
-            self.config.osd.duration_ms,
             cx,
         );
     }
@@ -2090,9 +1764,7 @@ impl ControlForgeApp {
             })
             .unwrap_or_else(|| Bounds::centered(None, window_size, cx));
         let accent = match interaction {
-            OsdInteraction::Volume { .. } => 0x3B82F6,
             OsdInteraction::Keyboard { .. } => 0x8A2BE2,
-            OsdInteraction::Media { .. } => 0x22D3EE,
             OsdInteraction::None => 0x34D399,
         };
         let opacity = self.config.osd.opacity;
@@ -2130,7 +1802,6 @@ impl ControlForgeApp {
                     anim_duration: std::time::Duration::from_millis(u64::from(animation_ms)),
                     hold_duration: std::time::Duration::from_millis(u64::from(hold_ms)),
                     closing: false,
-                    dragging_volume: false,
                 })
             },
         )
@@ -2512,190 +2183,151 @@ impl ControlForgeApp {
         .detach();
     }
 
+    /// 风扇页（合并视图）：风扇曲线在上方，手动转速与最高转速控制在下方。
     fn fan_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let telemetry = self.telemetry.as_ref();
-        let max_fan = telemetry.and_then(|value| value.max_fan_enabled);
-        let manual_speed = self.config.fan.manual_speed_rpm;
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
+        self.fan_curve_page(available, cx)
+            .child(self.fan_manual_speed_panel(cx))
+            .child(self.fan_max_speed_panel(cx))
+    }
+
+    /// 手动转速：调整并应用固定转速，或恢复设备自动控制。
+    fn fan_manual_speed_panel(&self, cx: &mut Context<Self>) -> Div {
+        self.panel()
+            .gap_2()
+            .child(self.section_label(Icon::Fan, "手动转速"))
             .child(
                 div()
-                    .grid()
-                    .grid_cols(if available >= 780. { 4 } else { 2 })
+                    .flex()
+                    .flex_wrap()
                     .gap_2()
-                    .child(self.parameter_tile(
-                        "CPU 风扇",
-                        format_rpm(telemetry.and_then(|value| value.cpu_fan_rpm)),
-                    ))
-                    .child(self.parameter_tile(
-                        "GPU 风扇",
-                        format_rpm(telemetry.and_then(|value| value.gpu_fan_rpm)),
-                    ))
                     .child(
-                        self.parameter_tile(
-                            "最高转速",
-                            max_fan
-                                .map(|enabled| if enabled { "已开启" } else { "已关闭" })
-                                .unwrap_or("无法读取"),
-                        ),
+                        div()
+                            .id("manual-fan-speed-down")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.fan.manual_speed_rpm =
+                                    this.config.fan.manual_speed_rpm.saturating_sub(100);
+                                cx.notify();
+                            }))
+                            .child("− 100 RPM"),
                     )
-                    .child(self.parameter_tile("手动目标转速", format!("{manual_speed} RPM"))),
-            )
-            .child(
-                self.panel()
-                    .gap_2()
-                    .child(self.section_label(Icon::Fan, "手动转速"))
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("manual-fan-speed-down")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .border_1()
-                                    .border_color(self.border_color())
-                                    .bg(self.sidebar_color())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.config.fan.manual_speed_rpm =
-                                            this.config.fan.manual_speed_rpm.saturating_sub(100);
-                                        cx.notify();
-                                    }))
-                                    .child("− 100 RPM"),
-                            )
-                            .child(
-                                div()
-                                    .id("manual-fan-speed-up")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .border_1()
-                                    .border_color(self.border_color())
-                                    .bg(self.sidebar_color())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.config.fan.manual_speed_rpm =
-                                            (this.config.fan.manual_speed_rpm + 100).min(6800);
-                                        cx.notify();
-                                    }))
-                                    .child("+ 100 RPM"),
-                            )
-                            .child(
-                                div()
-                                    .id("manual-fan-speed-apply")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .bg(self.accent_color())
-                                    .text_color(self.on_accent())
-                                    .cursor_pointer()
-                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let speed = this.config.fan.manual_speed_rpm;
-                                        let config = this.config.fan.clone();
-                                        let app_config = this.config.clone();
-                                        this.run_hardware_action(
-                                            "应用手动风扇转速",
-                                            move || {
-                                                app_config.save()?;
-                                                crate::modules::fan_control::set_manual_speed(
-                                                    speed, config,
-                                                )
-                                            },
-                                            cx,
-                                        );
-                                    }))
-                                    .child("应用手动转速"),
-                            )
-                            .child(
-                                div()
-                                    .id("manual-fan-release")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .border_1()
-                                    .border_color(self.border_color())
-                                    .bg(self.sidebar_color())
-                                    .cursor_pointer()
-                                    .when(self.hardware_action_pending, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_hardware_action(
-                                            "释放手动风扇转速",
-                                            crate::modules::fan_control::stop,
-                                            cx,
+                            .id("manual-fan-speed-up")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.fan.manual_speed_rpm =
+                                    (this.config.fan.manual_speed_rpm + 100).min(6800);
+                                cx.notify();
+                            }))
+                            .child("+ 100 RPM"),
+                    )
+                    .child(
+                        div()
+                            .id("manual-fan-speed-apply")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(9.))
+                            .bg(self.accent_color())
+                            .text_color(self.on_accent())
+                            .cursor_pointer()
+                            .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let speed = this.config.fan.manual_speed_rpm;
+                                let config = this.config.fan.clone();
+                                let app_config = this.config.clone();
+                                this.run_hardware_action(
+                                    "应用手动风扇转速",
+                                    move || {
+                                        app_config.save()?;
+                                        crate::modules::fan_control::set_manual_speed(
+                                            speed, config,
                                         )
-                                    }))
-                                    .child("恢复自动控制"),
-                            ),
-                    ),
-            )
-            .child(
-                self.panel()
-                    .flex_row()
-                    .flex_wrap()
-                    .justify_between()
-                    .items_center()
-                    .child(self.section_label(Icon::Bolt, "最高转速"))
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child("应用手动转速"),
+                    )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("fan-max-on")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .bg(self.sidebar_color())
-                                    .hover(|d| d.bg(self.tinted()))
-                                    .cursor_pointer()
-                                    .when(self.fan_control_pending, |this| this.opacity(0.5))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.set_max_fan(true, cx)),
-                                    )
-                                    .child("开启"),
-                            )
-                            .child(
-                                div()
-                                    .id("fan-max-off")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(9.))
-                                    .border_1()
-                                    .border_color(self.border_color())
-                                    .bg(self.sidebar_color())
-                                    .cursor_pointer()
-                                    .when(self.fan_control_pending, |this| this.opacity(0.5))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.set_max_fan(false, cx)),
-                                    )
-                                    .child("恢复设备控制"),
-                            ),
+                            .id("manual-fan-release")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .cursor_pointer()
+                            .when(self.hardware_action_pending, |this| this.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_hardware_action(
+                                    "释放手动风扇转速",
+                                    crate::modules::fan_control::stop,
+                                    cx,
+                                )
+                            }))
+                            .child("恢复自动控制"),
                     ),
             )
+    }
+
+    /// 最高转速：散热应急时强制风扇全速，或交还设备控制。
+    fn fan_max_speed_panel(&self, cx: &mut Context<Self>) -> Div {
+        self.panel()
+            .flex_row()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .child(self.section_label(Icon::Bolt, "最高转速"))
             .child(
-                self.panel()
-                    .flex_row()
+                div()
+                    .flex()
                     .flex_wrap()
-                    .justify_between()
-                    .items_center()
-                    .child(self.section_label(Icon::Curve, "自动风扇控制"))
-                    .child(self.step_button(
-                        "open-curve",
-                        "编辑风扇曲线",
-                        |this, cx| {
-                            this.sections.select(Page::Fan, Section::FanCurve);
-                            cx.notify();
-                        },
-                        cx,
-                    )),
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("fan-max-on")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .bg(self.sidebar_color())
+                            .hover(|d| d.bg(self.tinted()))
+                            .cursor_pointer()
+                            .when(self.fan_control_pending, |this| this.opacity(0.5))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.set_max_fan(true, cx)),
+                            )
+                            .child("开启"),
+                    )
+                    .child(
+                        div()
+                            .id("fan-max-off")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(self.border_color())
+                            .bg(self.sidebar_color())
+                            .cursor_pointer()
+                            .when(self.fan_control_pending, |this| this.opacity(0.5))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.set_max_fan(false, cx)),
+                            )
+                            .child("恢复设备控制"),
+                    ),
             )
     }
 
@@ -3283,7 +2915,7 @@ impl ControlForgeApp {
             )
     }
 
-    fn fan_curve_page(&mut self, available: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn fan_curve_page(&mut self, available: f32, cx: &mut Context<Self>) -> Div {
         let curve = if self.fan_curve_gpu_selected {
             self.config.fan.gpu_curve.clone()
         } else {
@@ -4750,7 +4382,6 @@ impl ControlForgeApp {
             }
             "animation.ui_follow_system" => self.config.animation.ui_animation = None,
             "osd.enabled" => self.config.osd.enabled = !self.config.osd.enabled,
-            "osd.show_volume" => self.config.osd.show_volume = !self.config.osd.show_volume,
             "osd.show_lock_keys" => {
                 self.config.osd.show_lock_keys = !self.config.osd.show_lock_keys
             }
@@ -4765,11 +4396,6 @@ impl ControlForgeApp {
             }
             "osd.show_fn_lock" => self.config.osd.show_fn_lock = !self.config.osd.show_fn_lock,
             "osd.show_touchpad" => self.config.osd.show_touchpad = !self.config.osd.show_touchpad,
-            "osd.show_media" => self.config.osd.show_media = !self.config.osd.show_media,
-            "osd.suppress_native_volume_osd" => {
-                self.config.osd.suppress_native_volume_osd =
-                    !self.config.osd.suppress_native_volume_osd
-            }
             "fan.merge_curves" => {
                 self.config.fan.merge_curves = !self.config.fan.merge_curves;
                 crate::modules::fan_control::update_config(self.config.fan.clone());
@@ -4813,11 +4439,6 @@ impl ControlForgeApp {
             }
             _ => return,
         }
-        crate::modules::keyboard_hook::set_volume_suppression(
-            !self.extreme_performance
-                && self.config.osd.enabled
-                && self.config.osd.suppress_native_volume_osd,
-        );
         self.notice = match self.config.save() {
             Ok(()) => Some("设置已保存".into()),
             Err(error) => Some(format!("保存设置失败：{error}")),
@@ -5818,7 +5439,7 @@ impl ControlForgeApp {
         match self.config.save() {
             Ok(()) => {
                 self.notice = Some(if self.extreme_performance {
-                    "极致性能模式已启用：界面遥测、背景图与媒体监听已停止，自动风扇控制保持运行"
+                    "极致性能模式已启用：界面遥测与背景图已停止，自动风扇控制保持运行"
                         .into()
                 } else {
                     "极致性能模式已关闭：正在恢复实时遥测与界面功能".into()
@@ -5839,7 +5460,6 @@ impl ControlForgeApp {
                     self.telemetry_message =
                         "极致性能模式：后台低占用运行，自动风扇控制保持开启".into();
                     crate::modules::keyboard_hook::set_monitoring(false);
-                    crate::modules::keyboard_hook::set_volume_suppression(false);
                     self.start_extreme_tray_telemetry();
                     // 极致性能模式启用后直接收起到任务栏托盘，减少界面占用；
                     // 需要关闭时从托盘“显示主窗口”打开控制台再切换。
@@ -5853,7 +5473,6 @@ impl ControlForgeApp {
                     ));
                     self.start_telemetry_polling(cx);
                     self.start_osd_polling(cx);
-                    self.start_media_session_polling(cx);
                     self.start_keyboard_hook(cx);
                     self.refresh_system_info(cx);
                 }
@@ -6797,10 +6416,7 @@ impl Render for ControlForgeApp {
             Page::Cpu => self.cpu_page(available, cx).into_any_element(),
             Page::Gpu => self.gpu_page(available, cx).into_any_element(),
             Page::RyzenSmu => self.ryzen_smu_page(available, cx).into_any_element(),
-            Page::Fan => match section {
-                Some(Section::FanCurve) => self.fan_curve_page(available, cx).into_any_element(),
-                _ => self.fan_page(available, cx).into_any_element(),
-            },
+            Page::Fan => self.fan_page(available, cx).into_any_element(),
             Page::Battery => self.battery_page(available, cx).into_any_element(),
             Page::Keyboard => self.keyboard_page(available, cx).into_any_element(),
             Page::Osd => self.osd_page(available, cx).into_any_element(),
@@ -6852,7 +6468,7 @@ impl Render for ControlForgeApp {
                                     cx,
                                 ))
                             })
-                            .when(section == Some(Section::Limits), |d| {
+                            .when(self.page == Page::RyzenSmu, |d| {
                                 d.child(
                                     div()
                                         .flex_shrink_0()

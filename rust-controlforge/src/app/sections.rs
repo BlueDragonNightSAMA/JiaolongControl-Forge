@@ -3,29 +3,21 @@ use gpui::Div;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Section {
-    Cores,
-    Limits,
-    Telemetry,
     Graphics,
     Tuning,
     Alerts,
     Layout,
-    Preview,
     Startup,
     General,
     Animation,
     Performance,
-    FanControls,
-    FanCurve,
 }
 use Section::*;
 
 // Keep the last section per page for the current session only.
 #[derive(Default)]
 pub(super) struct Selection {
-    smu: usize,
     gpu: usize,
-    fan: usize,
     osd: usize,
     settings: usize,
 }
@@ -35,15 +27,6 @@ impl Selection {
         page: Page,
     ) -> Option<(&'static str, &'static [(Section, &'static str)], usize)> {
         Some(match page {
-            Page::RyzenSmu => (
-                "Ryzen SMU",
-                &[
-                    (Cores, "核心调节"),
-                    (Limits, "功耗与限制"),
-                    (Telemetry, "实时监控"),
-                ],
-                self.smu,
-            ),
             Page::Gpu => (
                 "图形处理器",
                 &[(Graphics, "显卡与频率"), (Tuning, "曲线与偏移")],
@@ -51,27 +34,18 @@ impl Selection {
             ),
             Page::Osd => (
                 "OSD 屏幕显示",
-                &[
-                    (Alerts, "提示内容"),
-                    (Layout, "位置与效果"),
-                    (Preview, "音量与媒体"),
-                ],
+                &[(Alerts, "提示内容"), (Layout, "位置与效果")],
                 self.osd,
             ),
             Page::Settings => (
                 "系统设置",
                 &[
-                    (Startup, "启动设置"),
-                    (General, "常规设置"),
+                    (General, "常规"),
+                    (Startup, "启动"),
+                    (Performance, "性能与托盘"),
                     (Animation, "动画"),
-                    (Performance, "性能模式"),
                 ],
                 self.settings,
-            ),
-            Page::Fan => (
-                "风扇",
-                &[(FanControls, "风扇控制"), (FanCurve, "风扇曲线")],
-                self.fan,
             ),
             _ => return None,
         })
@@ -87,9 +61,7 @@ impl Selection {
             return;
         };
         match page {
-            Page::RyzenSmu => self.smu = index,
             Page::Gpu => self.gpu = index,
-            Page::Fan => self.fan = index,
             Page::Settings => self.settings = index,
             Page::Osd => self.osd = index,
             _ => {}
@@ -351,7 +323,6 @@ impl ControlForgeApp {
                 }),
         );
         self.section_stack()
-            .child(self.smu_mini_telemetry(available))
             .child(
                 self.panel()
                     .flex_row()
@@ -651,114 +622,18 @@ impl ControlForgeApp {
         )
     }
 
+    /// Ryzen SMU 页（合并视图）：迷你遥测 + 功耗与限制 + 核心调节。
+    /// 原「实时监控 / 功耗与限制 / 核心调节」三个页签合并为单页精简展示。
     pub(super) fn ryzen_smu_page(&self, available: f32, cx: &mut Context<Self>) -> Div {
         let banner = self.pawnio_banner(cx);
-        match self.sections.current(Page::RyzenSmu) {
-            Some(Cores) => {
-                let mut stack = self.section_stack();
-                if let Some(b) = banner {
-                    stack = stack.child(b);
-                }
-                return stack.child(self.smu_cores(available, cx));
-            }
-            Some(Limits) => {
-                let mut stack = self.section_stack();
-                if let Some(b) = banner {
-                    stack = stack.child(b);
-                }
-                return stack
-                    .child(self.smu_mini_telemetry(available))
-                    .child(self.smu_limits(available, cx));
-            }
-            _ => {}
+        let mut stack = self.section_stack();
+        if let Some(b) = banner {
+            stack = stack.child(b);
         }
-        let t = self.telemetry.as_ref();
-        let cpu = self.cpu_power_history.iter().copied().collect::<Vec<_>>();
-        let temp = self
-            .telemetry_history
-            .iter()
-            .map(|v| v.0)
-            .collect::<Vec<_>>();
-        let color = self.accent_color();
-        self.section_stack()
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(3)
-                    .gap_2()
-                    .child(
-                        self.parameter_tile(
-                            "频率",
-                            format_mhz(t.and_then(|v| v.cpu_frequency_mhz)),
-                        ),
-                    )
-                    .child(self.parameter_tile(
-                        "使用率",
-                        format_percent(t.and_then(|v| v.cpu_usage_percent)),
-                    ))
-                    .child(
-                        self.parameter_tile("电压", format_volts(t.and_then(|v| v.cpu_voltage_v))),
-                    ),
-            )
-            .child(
-                self.option_grid(available).gap_4().children(
-                    [
-                        (
-                            "封装功耗",
-                            format_watts(t.and_then(|v| v.cpu_package_power_watts)),
-                            cpu,
-                            150.,
-                            "0–150 W",
-                        ),
-                        (
-                            "CPU 温度",
-                            format_celsius(t.and_then(|v| v.cpu_temperature_c)),
-                            temp,
-                            110.,
-                            "0–110 °C",
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(label, value, history, limit, range)| {
-                        let grid = self.border_color();
-                        self.panel()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(self.heading(label))
-                                    .child(self.caption(range)),
-                            )
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(value),
-                            )
-                            .child(
-                                canvas(
-                                    |_, _, _| {},
-                                    move |rect, _, window, _| {
-                                        let mut lines = PathBuilder::stroke(px(1.));
-                                        for n in 0..=4 {
-                                            let y = rect.top() + rect.size.height * (n as f32 / 4.);
-                                            lines.move_to(point(rect.left(), y));
-                                            lines.line_to(point(rect.right(), y));
-                                        }
-                                        if let Ok(path) = lines.build() {
-                                            window.paint_path(path, grid);
-                                        }
-                                        paint_sparkline(rect, &history, limit, color, window)
-                                    },
-                                )
-                                .w_full()
-                                .h(px(160.)),
-                            )
-                    }),
-                ),
-            )
-            .child(self.caption(self.telemetry_message.clone()))
+        stack
+            .child(self.smu_mini_telemetry(available))
+            .child(self.smu_limits(available, cx))
+            .child(self.smu_cores(available, cx))
     }
     fn toggle_group(
         &self,
@@ -861,24 +736,6 @@ impl ControlForgeApp {
                         cx,
                     ),
                     o.enabled,
-                ))
-                .child(group(
-                    self.toggle_group(
-                        available,
-                        Icon::Display,
-                        "声音与媒体",
-                        &[
-                            ("osd.show_volume", "音量指示", o.show_volume),
-                            ("osd.show_media", "媒体播放提示", o.show_media),
-                            (
-                                "osd.suppress_native_volume_osd",
-                                "隐藏 Windows 音量弹窗",
-                                o.suppress_native_volume_osd,
-                            ),
-                        ],
-                        cx,
-                    ),
-                    o.enabled,
                 )),
             Some(Layout) => {
                 let style_panel = self
@@ -891,7 +748,6 @@ impl ControlForgeApp {
                                 let selected = o.style == style;
                                 let id = match style {
                                     OsdStyle::Ribbon => "osd-style-ribbon",
-                                    OsdStyle::Capsule => "osd-style-capsule",
                                     OsdStyle::SmoothPill => "osd-style-smooth-pill",
                                 };
                                 self.cell()
@@ -926,7 +782,7 @@ impl ControlForgeApp {
                         ),
                     )
                     .child(self.caption(
-                        "灵动胶囊采用亚克力半透明质感；Smooth 胶囊参考 fursonek/Smooth 的玻璃层级（底色 tint + 顶部高光 + 亮边描边），配色随系统深浅色即时切换；三类样式均支持「附带温度 / 风扇 / 电量」扩展信息 chip 行。位置、缩放、不透明度与时长沿用下方设置。",
+                        "Smooth 胶囊参考 fursonek/Smooth 的玻璃层级（底色 tint + 顶部高光 + 亮边描边），配色随系统深浅色即时切换；两类样式均支持「附带温度 / 风扇 / 电量」扩展信息 chip 行。位置、缩放、不透明度与时长沿用下方设置。",
                     ));
                 let mut position = self
                     .panel()
@@ -1021,73 +877,10 @@ impl ControlForgeApp {
                         ),
                 )
             }
-            _ => page
-                .child(
-                    self.panel()
-                        .child(self.section_label(Icon::Controls, "系统音量"))
-                        .child(
-                            self.osd_volume
-                                .map(|(v, m)| format!("{v}%{}", if m { " · 已静音" } else { "" }))
-                                .unwrap_or_else(|| "正在读取音量…".into()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(self.step_button(
-                                    "volume-down",
-                                    "音量 −5",
-                                    |this, cx| this.set_osd_volume(-5, cx),
-                                    cx,
-                                ))
-                                .child(self.step_button(
-                                    "volume-up",
-                                    "音量 +5",
-                                    |this, cx| this.set_osd_volume(5, cx),
-                                    cx,
-                                ))
-                                .child(self.step_button(
-                                    "mute",
-                                    "切换静音",
-                                    Self::toggle_osd_mute,
-                                    cx,
-                                )),
-                        ),
-                )
-                .child(
-                    self.panel()
-                        .child(self.section_label(Icon::Display, "媒体播放"))
-                        .child(self.media_session_message.clone())
-                        .child(
-                            div().flex().flex_wrap().gap_2().children(
-                                [
-                                    ("prev", "上一曲"),
-                                    ("playpause", "播放 / 暂停"),
-                                    ("next", "下一曲"),
-                                ]
-                                .into_iter()
-                                .map(|(cmd, label)| {
-                                    self.step_button(
-                                        cmd,
-                                        label,
-                                        move |this, cx| {
-                                            this.run_hardware_action(
-                                                label,
-                                                move || {
-                                                    crate::modules::oem::send_media_command(cmd)
-                                                },
-                                                cx,
-                                            )
-                                        },
-                                        cx,
-                                    )
-                                }),
-                            ),
-                        ),
-                ),
+            _ => page,
         }
     }
+
     /// 「设置 → 常规设置」页签：原独立的「常规设置」页（设备快捷开关）合并至此。
     pub(super) fn general_settings_body(&self, available: f32, cx: &mut Context<Self>) -> Div {
         let lock_items = [
@@ -1717,7 +1510,7 @@ impl ControlForgeApp {
                 .panel()
                 .child(self.section_label(Icon::Bolt, "极致性能模式"))
                 .child(self.caption(
-                    "极速启动并自动应用已启用的 CPU、GPU、SMU 与风扇曲线配置；随后关闭界面遥测、背景图、OSD 与媒体监听，在后台低占用休眠，同时保持自动风扇控制持续运行。",
+                    "极速启动并自动应用已启用的 CPU、GPU、SMU 与风扇曲线配置；随后关闭界面遥测、背景图与 OSD，在后台低占用休眠，同时保持自动风扇控制持续运行。",
                 ))
                 .child(
                     self.cell()

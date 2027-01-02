@@ -16,7 +16,6 @@ pub enum KeyboardEvent {
 
 static EVENTS: OnceLock<Mutex<Option<UnboundedSender<KeyboardEvent>>>> = OnceLock::new();
 static MONITORING: AtomicBool = AtomicBool::new(false);
-static SUPPRESS_VOLUME: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
 pub(super) mod win_ffi {
@@ -27,7 +26,7 @@ pub(super) mod win_ffi {
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use super::{KeyboardEvent, EVENTS, MONITORING, SUPPRESS_VOLUME};
+    use super::{KeyboardEvent, EVENTS, MONITORING};
     use std::{
         ffi::c_void,
         ptr,
@@ -168,7 +167,6 @@ mod windows_impl {
 
     pub(super) fn stop() {
         MONITORING.store(false, Ordering::SeqCst);
-        SUPPRESS_VOLUME.store(false, Ordering::SeqCst);
         if let Some(lock) = THREAD.get() {
             if let Ok(mut guard) = lock.lock() {
                 if let Some(handle) = guard.take() {
@@ -212,11 +210,6 @@ mod windows_impl {
                     }
                 }
             }
-            if matches!(data.vk_code, VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE)
-                && SUPPRESS_VOLUME.load(Ordering::Relaxed)
-            {
-                return 1;
-            }
         }
         unsafe { CallNextHookEx(HOOK.load(Ordering::Relaxed), code, w_param, l_param) }
     }
@@ -254,10 +247,6 @@ pub fn start() -> UnboundedReceiver<KeyboardEvent> {
 
 pub fn set_monitoring(enabled: bool) {
     MONITORING.store(enabled, Ordering::SeqCst);
-}
-
-pub fn set_volume_suppression(enabled: bool) {
-    SUPPRESS_VOLUME.store(enabled, Ordering::SeqCst);
 }
 
 pub fn stop() {

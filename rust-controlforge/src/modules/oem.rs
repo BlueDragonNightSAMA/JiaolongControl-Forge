@@ -84,16 +84,6 @@ pub fn set_keyboard_brightness(level: u8) -> Result<(), String> {
     set_oem_value(18, &[level.min(3)])
 }
 
-pub fn send_media_command(command: &str) -> Result<(), String> {
-    let vk = match command {
-        "prev" => 0xB1,
-        "next" => 0xB0,
-        "playpause" => 0xB3,
-        _ => return Err("未知媒体控制命令".into()),
-    };
-    tap_virtual_key(vk, false)
-}
-
 pub fn set_cpu_max_frequency(mhz: u32) -> Result<(), String> {
     run_powercfg(&format!(
         "/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCFREQMAX {mhz}"

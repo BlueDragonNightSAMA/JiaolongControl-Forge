@@ -165,20 +165,19 @@ pub enum OsdStyle {
     /// 经典棱形金属飘带（原有样式）。
     #[default]
     Ribbon,
-    /// 灵动胶囊：圆角药丸外形，表面为亚克力半透明质感（固定，不随背景质感变化）。
-    Capsule,
     /// Smooth 胶囊：参考 fursonek/Smooth 的胶囊浮窗——玻璃底色 + 顶部高光 + 亮边，
     /// 配色随系统深浅色切换，并支持扩展信息 chip 行。
+    /// 已移除的灵动胶囊（capsule / island）在旧配置中映射到此样式。
+    #[serde(alias = "capsule", alias = "island")]
     SmoothPill,
 }
 
 impl OsdStyle {
-    pub const ALL: [Self; 3] = [Self::Ribbon, Self::Capsule, Self::SmoothPill];
+    pub const ALL: [Self; 2] = [Self::Ribbon, Self::SmoothPill];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Ribbon => "经典棱形",
-            Self::Capsule => "灵动胶囊",
             Self::SmoothPill => "Smooth 胶囊",
         }
     }
@@ -186,7 +185,6 @@ impl OsdStyle {
     pub fn description(self) -> &'static str {
         match self {
             Self::Ribbon => "金属斜切飘带，带顶部刻度条与图标",
-            Self::Capsule => "圆角药丸浮窗，亚克力半透明质感",
             Self::SmoothPill => "Smooth 风格玻璃胶囊，深浅色自适应 + 信息 chip 行",
         }
     }
@@ -197,15 +195,12 @@ impl OsdStyle {
 pub struct OsdConfig {
     pub enabled: bool,
     pub style: OsdStyle,
-    pub show_volume: bool,
     pub show_lock_keys: bool,
     pub show_keyboard_backlight: bool,
     pub show_performance_mode: bool,
     pub show_perf_telemetry: bool,
     pub show_fn_lock: bool,
     pub show_touchpad: bool,
-    pub show_media: bool,
-    pub suppress_native_volume_osd: bool,
     pub animation_ms: u32,
     pub duration_ms: u32,
     pub poll_interval_ms: u32,
@@ -221,15 +216,12 @@ impl Default for OsdConfig {
         Self {
             enabled: true,
             style: OsdStyle::Ribbon,
-            show_volume: true,
             show_lock_keys: true,
             show_keyboard_backlight: true,
             show_performance_mode: true,
             show_perf_telemetry: true,
             show_fn_lock: true,
             show_touchpad: true,
-            show_media: true,
-            suppress_native_volume_osd: false,
             animation_ms: 480,
             duration_ms: 2000,
             poll_interval_ms: 1000,
@@ -1045,20 +1037,18 @@ impl AppConfig {
             copy_osd_bool!("Enabled", enabled);
             if let Some(value) = yaml_string(osd, "Style") {
                 config.osd.style = match value.trim().to_ascii_lowercase().as_str() {
-                    "capsule" | "island" | "灵动胶囊" => OsdStyle::Capsule,
-                    "smooth" | "smooth_pill" | "smoothpill" | "smooth胶囊" => OsdStyle::SmoothPill,
+                    // 灵动胶囊（capsule/island）已移除，旧配置映射到 Smooth 胶囊。
+                    "capsule" | "island" | "灵动胶囊" | "smooth" | "smooth_pill" | "smoothpill"
+                    | "smooth胶囊" => OsdStyle::SmoothPill,
                     _ => OsdStyle::Ribbon,
                 };
             }
-            copy_osd_bool!("ShowVolume", show_volume);
             copy_osd_bool!("ShowLockKeys", show_lock_keys);
             copy_osd_bool!("ShowKeyboardBacklight", show_keyboard_backlight);
             copy_osd_bool!("ShowPerformanceMode", show_performance_mode);
             copy_osd_bool!("ShowPerfTelemetry", show_perf_telemetry);
             copy_osd_bool!("ShowFnLock", show_fn_lock);
             copy_osd_bool!("ShowTouchpad", show_touchpad);
-            copy_osd_bool!("ShowMedia", show_media);
-            copy_osd_bool!("SuppressNativeVolumeOsd", suppress_native_volume_osd);
             if let Some(value) = yaml_number(osd, "AnimationMs") {
                 config.osd.animation_ms = value.clamp(200, 3000) as u32;
             }
@@ -1213,8 +1203,9 @@ mod tests {
         let style = yaml_string(osd, "Style").expect("style string");
         assert_eq!(
             match style.trim().to_ascii_lowercase().as_str() {
-                "capsule" | "island" | "灵动胶囊" => OsdStyle::Capsule,
-                "smooth" | "smooth_pill" | "smoothpill" | "smooth胶囊" => OsdStyle::SmoothPill,
+                // 灵动胶囊已移除，旧配置值映射到 Smooth 胶囊。
+                "capsule" | "island" | "灵动胶囊" | "smooth" | "smooth_pill" | "smoothpill"
+                | "smooth胶囊" => OsdStyle::SmoothPill,
                 _ => OsdStyle::Ribbon,
             },
             OsdStyle::SmoothPill
